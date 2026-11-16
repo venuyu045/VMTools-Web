@@ -570,7 +570,13 @@ def create_app() -> FastAPI:
     # 需要递归进 original_router 才能拿到真实 path）。
     _known_route_paths = _collect_route_paths(app.router.routes)
 
-    @app.get("/{full_path:path}")
+    # ⚠️ 2026-11-17 备案核查加固：必须同时接受 HEAD。
+    # 原写法只有 @app.get，Starlette 不对 HEAD 复用 GET 处理器 → 所有页面 HEAD 返回
+    # 405 {"detail":"Method Not Allowed"}（GET 正常 200）。接入商/工信部核查与探活监控
+    # 常用 HEAD 探首页，拿到 405 会被误判为「网站不可访问」。
+    # 用 api_route 注册 GET+HEAD：Starlette 会复用 GET 处理器处理 HEAD 并丢弃响应体，
+    # FileResponse 也原生支持 HEAD（只发头不发 body）。
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
     def spa_index(full_path: str, request: Request):
         if full_path == "api" or full_path.startswith(("api/", "static/")):
             stripped = "/" + full_path.rstrip("/")
