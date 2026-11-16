@@ -149,11 +149,23 @@ router.beforeEach(async (to) => {
   }
 })
 
-// 路由标题：原来全站 <title> 永远是 index.html 里的固定文案，
-// 多标签页无法区分、收藏/分享也没有页面标识（meta.title 已逐条写好，只是没人用）。
-router.afterEach((to) => {
-  const title = to.meta.title as string | undefined
-  document.title = title ? `${title} · VMTools` : 'VMTools · VenusYu 的网站'
+/**
+ * 备案网站名称（备案号 渝ICP备2026011793号-1）：必须逐字等于备案时填报的名称。
+ *
+ * 接入商/工信部核查的是浏览器里「实际」呈现的 document.title，不是仅 index.html
+ * 里的静态 <title>。历史上这里按路由拼成 `${title} · VMTools` 或
+ * `VMTools · VenusYu 的网站`，与备案名「VenusYu的第一个网站」不一致，
+ * 于 2026-11-10 被百度智能云通报「实际网站标题和备案网站名称不一致」并要求限期整改。
+ * 因此全站所有路由统一使用该名称，不要用 meta.title 覆盖 document.title；
+ * 各页面的区分请放在页面内部标题/面包屑里，避免再次触发备案核查。
+ */
+export const ICP_SITE_TITLE = 'VenusYu的第一个网站'
+
+// 无论从哪个路由进入（含登录页、理想乡、时装中心、管理端），浏览器标签页标题
+// 都保持与备案网站名称完全一致。原本的「按页区分标签」功能因此停用：
+// 备案合规优先，且 index.html 的 <title> 已是同一名称，两处不会互相打架。
+router.afterEach(() => {
+  document.title = ICP_SITE_TITLE
 })
 
 export default router
