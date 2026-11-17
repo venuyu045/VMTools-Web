@@ -77,6 +77,11 @@
             <span class="sev-tag" :class="r.severity">{{ sevLabel(r.severity) }}</span>
             <span class="rule-name">{{ r.name }}</span>
             <span class="rule-expr mono">{{ metricLabel(r.metric_name) }} {{ r.operator }} {{ r.threshold }}</span>
+            <!-- 持续时长 / 解除阈值：说明「为什么 90% 不再报警」，
+                 否则运维只看阈值会误以为规则失效 -->
+            <span v-if="r.sustain_seconds > 0" class="rule-sustain mono" :title="`连续越限满 ${fmtDuration(r.sustain_seconds)} 才报警；回落到 ${r.clear_threshold}% 以下才重新武装`">
+              持续 {{ fmtDuration(r.sustain_seconds) }}
+            </span>
           </div>
         </div>
       </div>
@@ -117,6 +122,16 @@ function sevLabel(s: string): string {
 function metricLabel(m: string): string {
   const map: Record<string, string> = { cpu_percent: 'CPU', memory_percent: '内存', disk_percent: '磁盘' }
   return map[m] || m
+}
+
+/** 秒 → 人类可读时长（60 分钟以上按小时显示）。 */
+function fmtDuration(seconds: number): string {
+  if (!seconds || seconds <= 0) return '0 秒'
+  if (seconds < 60) return `${Math.round(seconds)} 秒`
+  const mins = Math.round(seconds / 60)
+  if (mins < 60) return `${mins} 分钟`
+  const hours = mins / 60
+  return Number.isInteger(hours) ? `${hours} 小时` : `${hours.toFixed(1)} 小时`
 }
 
 function roleLabel(r: string): string {
@@ -223,6 +238,7 @@ onBeforeUnmount(() => {
 .alert-time { flex-shrink: 0; color: var(--text-muted); font-size: 11px; }
 .rule-name { color: var(--text-primary); }
 .rule-expr { color: var(--text-muted); font-size: 11px; }
+.rule-sustain { color: var(--info); font-size: 10px; flex-shrink: 0; padding: 1px 5px; border: 1px solid var(--border-card); }
 
 .empty { color: var(--text-muted); text-align: center; padding: 24px 0; font-size: 13px; }
 

@@ -1,4 +1,4 @@
-"""CLI tool: list QQ groups the bot has joined (prints group_openid).
+"""命令行工具：列出机器人已加入的 QQ 群（输出 group_openid）。
 
 凭据从 config.yaml 的 ``qqbot`` 段读取（app_id / app_secret），不在代码中硬编码。
 """
@@ -8,9 +8,10 @@ from vmtools_next.config import get_config
 
 
 async def main():
+    """读取群列表并打印。"""
     cfg = get_config().qqbot
     if not cfg.enabled or not cfg.app_id or not cfg.app_secret:
-        print("❌ qqbot 未启用或缺少 app_id / app_secret，请先在 config.yaml 的 qqbot 段配置后重试。")
+        print("qqbot 未启用或缺少 app_id / app_secret，请先在 config.yaml 的 qqbot 段配置后重试。")
         return
     client = QqBotClient(
         app_id=cfg.app_id,
@@ -21,7 +22,7 @@ async def main():
     await client.stop()
 
     if not groups:
-        print("❌ 机器人尚未加入任何 QQ 群")
+        print("机器人尚未加入任何 QQ 群")
         print("   请先把机器人拉进群，然后重新运行此脚本")
         return
 

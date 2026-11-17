@@ -27,6 +27,11 @@ _SENSITIVE_PATHS: tuple[tuple[str, str], ...] = (
     ("server", "database_url"),
     ("qqbot", "app_secret"),
     ("qq_connect", "app_key"),
+    # Ed25519 私钥：config.py 里该字段的注释自己就写明「私钥只能放服务端，
+    # 绝不能进客户端仓库」，但此前漏在脱敏清单外 → GET /api/config 会把
+    # 私钥明文回显给前端（进浏览器缓存 / 开发者工具 / Pinia store）。
+    # 私钥泄露 = 攻击者可伪造任意时装包签名，绕过客户端严格模式校验。
+    ("fashion", "pack_signing_key_b64"),
 )
 
 

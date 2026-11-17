@@ -746,7 +746,7 @@ class BlueMapMonitor:
             return
 
         from vmtools_next.core.qqbot_notify import broadcast
-        label = "离线了喵" if event_type == "leave" else "上线了喵"
+        label = "已离线" if event_type == "leave" else "已上线"
         msg = f"{display} {label}"
         asyncio.ensure_future(broadcast(msg, mention_openids=[qq]))
 

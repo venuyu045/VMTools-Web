@@ -67,16 +67,23 @@ _bluemap_monitor: "BlueMapMonitor" = None
 _scan_queue_manager: "ScanQueueManager" = None
 
 
-async def _alert_notify_callback(name: str, severity: str, message: str, value: float) -> None:
-    """告警触发回调：Socket.IO 推送前端时间线/通知 + QQ 群广播（若 QQ Bot 启用）。
+async def _alert_notify_callback(name: str, severity: str, message: str,
+                                 value: float, metric_name: str) -> None:
+    """告警触发回调：推前端时间线，并按配置决定是否发到 QQ 群。
 
     由 AlertEngine 在规则命中时调用（main.py lifespan 注册）。
+    磁盘占用这类长期高位指标只记网页告警，不再往群里刷；
+    前端告警时间线与 Socket.IO 推送始终保留，不丢信息。
+
+    静音的粒度是**指标 + 严重级别**：``muted_alert_metrics`` 里列出的指标
+    只拦 warning（预警），critical（严重）一律突破静音发群 —— 磁盘写满、
+    内存耗尽这类真会损坏数据的事故，不能被「降噪」连带静默掉。
     """
+    # Socket.IO 推送与 QQ 群广播要分开 try，否则前端 emit 一失败就顺带
+    # 把群通知也跳过了（原实现共用一个 try，问题被掩盖）。
     try:
         import time as _time
         from vmtools_next.data.db import sio
-        from vmtools_next.core.qqbot_notify import broadcast
-        from vmtools_next.infra.alerts import zh_severity
         payload = {
             "timestamp": _time.time(),
             "name": name,
@@ -85,9 +92,26 @@ async def _alert_notify_callback(name: str, severity: str, message: str, value: 
             "value": value,
         }
         await sio.emit("alert", payload)
-        await broadcast(f"⚠️ [监控告警·{zh_severity(severity)}] {message}")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("告警 Socket.IO 推送失败: {}", exc)
+
+    try:
+        from vmtools_next.core.qqbot_notify import broadcast
+        from vmtools_next.infra.alerts import zh_severity
+        # 按指标静音群推送：网页告警照常记录，只是不往 QQ 群发。
+        # critical 不受静音限制，见函数文档说明。
+        if metric_name in get_config().qqbot.muted_alert_metrics and severity != "critical":
+            logger.info("告警 {}（{} 级）按配置不推送 QQ 群", name, severity)
+            return
+        await broadcast(
+            f"[监控告警·{zh_severity(severity)}] {message}",
+            # critical 走高优先级独立配额：普通配额被玩家上下线等低价值事件
+            # 吃光时，磁盘写满级别的告警不能被一起丢弃。
+            priority="high" if severity == "critical" else "normal",
+        )
+    except Exception as exc:
+        # 原来这里直接 pass，QQ 发送失败时没有任何线索，改为留日志
+        logger.warning("告警通知发送失败: {}", exc)
 
 
 def get_pool() -> MccSessionPool | MineflayerSessionPool:
@@ -173,7 +197,17 @@ async def lifespan(app: FastAPI):
 
     # 2. Database
     init_db()
-    logger.info("Database initialized: {}", config.server.database_url)
+    # 日志里不能直接打印 database_url：PostgreSQL 部署时形如
+    # postgresql://user:password@host/db，口令会明文落进保留 30 天的日志文件。
+    # API 层（api/routers/config.py）早已把该字段脱敏，日志层这里补齐。
+    from urllib.parse import urlsplit as _urlsplit
+    _db_url = config.server.database_url or ""
+    try:
+        _u = _urlsplit(_db_url)
+        _db_desc = f"{_u.scheme}://{_u.hostname or ''}{_u.path}" if _u.scheme else "sqlite"
+    except Exception:
+        _db_desc = "unknown"
+    logger.info("Database initialized: {}", _db_desc)
 
     # 3. Session Pools — BOTH engines coexist: each instance routes by its own bot_engine.
     #    The "primary" engine is decided by config (used as the fallback pool for bot
@@ -241,15 +275,21 @@ async def lifespan(app: FastAPI):
         logger.debug("Config directory not found, hot-reload disabled")
 
     # 6. Monitor & Alerts
-    _monitor = MonitorCollector()
-    await _monitor.start()
-    _alert_engine = AlertEngine()
-    _alert_engine.add_default_rules()
-    _alert_engine.set_metrics_provider(_monitor.get_latest)
-    # 告警触发 → QQ 群广播 + Socket.IO 推送（前端告警时间线/通知）
-    _alert_engine.set_callback(_alert_notify_callback)
-    await _alert_engine.start()
-    logger.info("Monitor & Alert Engine started")
+    # 配置项 monitor.collect_interval_seconds / alert_check_interval_seconds / enabled
+    # 之前完全没被读取（恒用默认 10s / 30s，monitor.enabled=false 也照样采集），
+    # 运维改配置文件看不到任何效果。这里改为真正生效。
+    if config.monitor.enabled:
+        _monitor = MonitorCollector(interval_seconds=config.monitor.collect_interval_seconds)
+        await _monitor.start()
+        _alert_engine = AlertEngine(check_interval=config.monitor.alert_check_interval_seconds)
+        _alert_engine.add_default_rules()
+        _alert_engine.set_metrics_provider(_monitor.get_latest)
+        # 告警触发 → QQ 群广播 + Socket.IO 推送（前端告警时间线/通知）
+        _alert_engine.set_callback(_alert_notify_callback)
+        await _alert_engine.start()
+        logger.info("Monitor & Alert Engine started")
+    else:
+        logger.info("Monitor disabled by config (monitor.enabled=false), metrics collection skipped")
 
     # 7. Socket.IO event handlers (import triggers @sio.event registration)
     import vmtools_next.api.socketio_handlers  # noqa: F401

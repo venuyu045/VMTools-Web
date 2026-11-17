@@ -49,7 +49,13 @@ def setup_logging(log_dir: str = "logs", debug: bool = False) -> None:
     # httpx/httpcore log EVERY outbound HTTP request at INFO; the BlueMap monitor
     # polls players.json/markers.json for 3 worlds every few seconds, which flooded
     # /tmp/vmtools.log to 3.3GB / 19M lines. Keep only WARNING+ from these.
-    for _noisy in ("httpx", "httpcore", "urllib3", "hpack", "h2"):
+    #
+    # ⚠️ websockets 必须一起静音（安全修复）：basicConfig(level=0) 会把根 logger
+    # 设成 NOTSET，websockets.client 因此生效在 DEBUG；它的 protocol.py 会对
+    # **每一个发出的帧**打 `> %s` 日志，其中包括 QQ 网关的 identify 帧 ——
+    # 该帧正文含 `"token": "QQBot <access_token>"`。结果 access_token 明文前缀
+    # 落进保留 30 天的日志文件。加到 WARNING 即可彻底消除这条泄露路径。
+    for _noisy in ("httpx", "httpcore", "urllib3", "hpack", "h2", "websockets"):
         logging.getLogger(_noisy).setLevel(logging.WARNING)
 
     # Remove default handler

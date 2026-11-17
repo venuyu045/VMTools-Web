@@ -276,6 +276,48 @@ class QqBotConfig(BaseModel):
     notify_on_stop: bool = True
     notify_on_crash: bool = True
     notify_on_chat: bool = False
+    # 不推送到 QQ 群的监控告警指标。磁盘占用长期处于高位时会反复触发，
+    # 默认只静音群消息，网页告警时间线与指标采集不受影响。
+    # 想恢复群提醒：在 config.yaml 的 qqbot 段把该列表清空即可，
+    # 也可用环境变量 VMT_QQBOT__MUTED_ALERT_METRICS 覆盖。
+    #
+    # ⚠️ 静音不是「彻底不发」：critical（严重）级别始终会突破静音发群，
+    #    否则磁盘写满、内存耗尽这类真会导致数据损坏的事故会被静默掉。
+    #    本列表只拦 warning 级别的预警（例如磁盘刚到 97%）。
+    muted_alert_metrics: list[str] = Field(default_factory=lambda: ["disk_percent"])
+
+    # ── 群指令权限（安全）────────────────────────────────────────
+    # 背景：`/list add` / `/list del` 会直接改写 bluemap_cache.bot_list_json，
+    # 而原实现**没有任何身份校验**：机器人所在的任意群、任意成员（包括与服务器
+    # 无关、只是把机器人拉进群的人）都能改这份全局名单，进而影响前端的
+    # 「这个玩家是谁的机器人」展示。
+    #
+    # 鉴权分两层（写指令两道都要过，只读指令只过第一道）：
+    #   ① 群白名单 —— 哪些群可以使用指令
+    #   ② 群内角色 —— 写指令要求发送者是群主/管理员
+    #
+    # 角色来源：GROUP_AT_MESSAGE_CREATE 事件的 author.member_role 字段
+    # （取值 member / admin / owner），由 QQ 平台填写，无法被客户端伪造。
+    # 注意：不需要调用 /v2/groups/{id}/members 接口 —— 该接口目前是内邀能力，
+    # 普通机器人调用会返回 11253「应用无接口访问权限」。直接用事件字段即可。
+    #
+    # 默认值（allow_readonly_by_default=True + command_groups 为空）：
+    #   · 只读指令（/list、/mspt、/help）：机器人所在的**任何群**都能用
+    #   · 写指令（/list add、/list del）：**一律拒绝**，必须显式配置
+    # 想收紧只读指令：把 allow_readonly_by_default 设为 false 并填 command_groups。
+    allow_readonly_by_default: bool = True
+    # 允许使用指令的群 openid（留空 + allow_readonly_by_default=True 时，
+    # 只读指令对所有群开放；一旦填了值，就只对列表内的群开放）
+    command_groups: list[str] = Field(default_factory=list)
+    # 允许执行写指令的群 openid（必须显式配置，默认空 = 写指令全关）
+    command_admin_groups: list[str] = Field(default_factory=list)
+    # 允许执行写指令的群内角色（member / admin / owner）。
+    # 默认 ["admin", "owner"]：群主和管理员可以改名单，普通成员不行。
+    # 若只想让群主能改，改成 ["owner"]。
+    command_admin_roles: list[str] = Field(default_factory=lambda: ["admin", "owner"])
+    # 额外放行的成员 openid（可选，用于「不是群管理员但需要授权」的场景）。
+    # 留空即完全依赖群内角色判断，无需手工抄 openid。
+    command_admin_openids: list[str] = Field(default_factory=list)
 
 
 class QqConnectConfig(BaseModel):

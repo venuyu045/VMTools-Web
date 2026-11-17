@@ -56,7 +56,12 @@ def get_metrics(count: int = Query(default=100, ge=1, le=500), user=Depends(requ
 
 @router.get("/alerts")
 def get_alerts(user=Depends(require_admin)):
-    """Get alert rules (admin only)."""
+    """Get alert rules (admin only).
+
+    返回持续时长（sustain_seconds）与解除阈值（clear_threshold）：
+    这两个字段决定了「为什么磁盘 90% 不再报警」，不返回的话前端
+    「告警规则」页只看得到阈值，运维会误以为规则没生效。
+    """
     try:
         from vmtools_next.main import get_alert_engine
         engine = get_alert_engine()
@@ -69,6 +74,9 @@ def get_alerts(user=Depends(require_admin)):
                     "threshold": r.threshold,
                     "severity": r.severity,
                     "enabled": r.enabled,
+                    "sustain_seconds": r.sustain_seconds,
+                    "clear_threshold": r.clear_threshold,
+                    "cooldown_seconds": r.cooldown_seconds,
                 }
                 for r in engine._rules
             ]

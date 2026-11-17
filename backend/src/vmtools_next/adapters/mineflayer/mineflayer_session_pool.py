@@ -350,7 +350,7 @@ class MineflayerSessionPool:
                 try:
                     from vmtools_next.core import qqbot_notify
                     await qqbot_notify.broadcast(
-                        f"[{bot_id}] 主手武器 {weapon} 耐久仅剩 {round(ratio * 100)}%，自动攻击已停止，请及时更换武器！"
+                        f"[{bot_id}] 主手武器 {weapon} 耐久剩 {round(ratio * 100)}%，已停止自动攻击，需要更换武器"
                     )
                 except Exception as exc:
                     logger.warning("QQ durability notify failed for %s: %s", bot_id, exc)

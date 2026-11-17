@@ -107,10 +107,12 @@ mineflayer:
 
 # ── 系统监控 ─────────────────────────────────────────────────
 monitor:
-  enabled: true
-  collect_interval_seconds: 10
-  alert_check_interval_seconds: 30
-  # 预留：webhook / SMTP 通知暂未接入（当前告警走 QQ 群广播 + Socket.IO）
+  enabled: true                    # false = 完全不采集指标、不评估告警
+  collect_interval_seconds: 10     # 指标采样间隔（秒）
+  alert_check_interval_seconds: 30 # 告警规则评估间隔（秒）
+  # 预留：webhook / SMTP 通知暂未接入
+  # 告警统一通过 Socket.IO 推前端；是否再往 QQ 群发由 qqbot.muted_alert_metrics 控制。
+  # 默认磁盘告警的 warning 级只记前端、不刷群；critical 级仍会发群（见下方说明）。
   webhook_url: ""
   email_smtp_host: ""
 
@@ -133,10 +135,55 @@ qqbot:
   sandbox: false
   notify_groups: []              # 通知群 openid 列表
   mention_openids: []
-  notify_on_start: true
-  notify_on_stop: true
-  notify_on_crash: true
-  notify_on_chat: false
+  notify_on_start: true          # 后端启动时发上线提醒
+  notify_on_stop: true           # 后端停止时发下线提醒
+  notify_on_crash: true          # 实例掉线时发提醒
+  notify_on_chat: false          # 转发游戏内聊天到群（原样转发玩家发言）
+  # 不往 QQ 群推的告警指标（只拦 warning 级预警；critical 级始终发群）。
+  # 前端告警时间线与告警历史始终完整保留，静音只影响 QQ 群这一路。
+  # 也可用环境变量 VMT_QQBOT__MUTED_ALERT_METRICS 覆盖。
+  # 值必须是数组字面量：[] 表示不静音，["cpu_percent"] 表示改静音 CPU。
+  # 不能加引号、也不能留空，否则会被当成字符串导致启动校验失败。
+  muted_alert_metrics: ["disk_percent"]
+
+  # 内置告警阈值（改这里需要同步 infra/alerts.py 的 add_default_rules）：
+  #   CPU 长时间满载   >= 99.5% 且累计 15 分钟   critical
+  #   内存占用极高     >= 97%   且累计 10 分钟   warning
+  #   内存即将耗尽     >= 99%   且累计 5 分钟    critical
+  #   磁盘空间即将耗尽 >= 97%   且累计 60 分钟   warning（静音群）
+  #   磁盘空间耗尽     >= 99%   且累计 10 分钟   critical（发群）
+  # 每条规则报过之后会锁存，直到指标回落到解除阈值（disk 90% / mem 90% / cpu 90%）
+  # 以下才重新武装，因此「长期停在 90%+」不会反复刷群。
+
+  # ── 群指令权限（安全）────────────────────────────────────────
+  # /list add 与 /list del 会直接改写全局机器人名单（bluemap_cache.bot_list_json），
+  # 必须限权。鉴权分两层：
+  #   ① 群白名单 —— 决定该群能否使用指令
+  #   ② 群内角色 —— 仅写指令需要，要求发送者是群主或管理员
+  #
+  # 角色取自 GROUP_AT_MESSAGE_CREATE 事件的 author.member_role
+  # （member / admin / owner），由 QQ 平台填写，客户端无法伪造。
+  # 无需手工抄 openid，也无需调用群成员列表接口（那是内邀能力，普通机器人
+  # 调用会返回 11253「应用无接口访问权限」）。
+  #
+  # 默认行为（升级后即此行为）：
+  #   · 只读指令 /list、/mspt、/help → 机器人所在的**任何群**都能用
+  #   · 写指令 /list add、/list del   → **一律拒绝**，直到你填 command_admin_groups
+  #
+  # 想收紧只读指令：把 allow_readonly_by_default 设为 false 并填 command_groups。
+  allow_readonly_by_default: true
+  # 允许使用指令的群 openid。留空 = 只读指令对所有群开放（受上面开关控制）；
+  # 一旦填了值，就只对列表内的群开放。用 adapters/qqbot/list_groups.py 可查 openid。
+  command_groups: []
+  # 允许执行写指令的群 openid。**必须显式填写**，默认空 = 写指令全关。
+  command_admin_groups: []
+  # 允许执行写指令的群内角色：member / admin / owner。
+  # 默认 ["admin", "owner"]；只想让群主能改就改成 ["owner"]。
+  command_admin_roles: ["admin", "owner"]
+  # 额外放行的成员 openid（可选）。用于「不是群管理员但需要授权」的场景。
+  # 留空即完全依赖群内角色判断。成员 openid 可在后端日志里看到
+  # （收到群指令时会打印 sender= 前缀的 12 位）。
+  command_admin_openids: []
 
 # ── QQ 互联（connect.qq.com 网站应用，QQ 一键注册/登录）─────
 qq_connect:

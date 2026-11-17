@@ -1148,7 +1148,7 @@ class MccProcessManager:
         """Wait for BlueMap to confirm the player joined, then send success notification."""
         online = await self._wait_for_player_online(mc_username)
         if online:
-            # Suppress the normal "上线了喵" from BlueMap since we send "已成功重连"
+            # 屏蔽 BlueMap 常规的「已上线」通知，这里改发「重连完成」
             from vmtools_next.core.bluemap_monitor import suppress_next_join
             suppress_next_join(mc_username)
 
@@ -1283,11 +1283,11 @@ class MccProcessManager:
                 reason = re.sub(r"\x1b\[[0-9;]*m", "", reason)
                 reason = re.sub(r"\d{1,2}:\d{2}:\d{2}\s*\[.*?\]\s*", "", reason).strip()
                 if reason:
-                    msg = f"因为「{reason[:100]}」似了喵"
+                    msg = f"掉线，原因：{reason[:100]}"
                 else:
-                    msg = "似了喵（原因未知）"
+                    msg = "掉线，原因未知"
                 _asyncio.ensure_future(notify_mcc_event(name, "crashed", msg))
-                # Unregister from BlueMap to prevent duplicate "下线了喵"
+                # 从 BlueMap 注销，避免重复发下线消息
                 await self._unregister_bot_instance(instance_id)
                 await self._check_auto_reconnect(instance_id)
             except Exception:
@@ -1321,11 +1321,11 @@ class MccProcessManager:
                     try:
                         name = await self._get_instance_name(instance_id)
                         _asyncio.ensure_future(
-                            notify_mcc_event(name, "crashed", f"因为「{label}」似了喵")
+                            notify_mcc_event(name, "crashed", f"掉线，原因：{label}")
                         )
                     except Exception:
                         pass
-                    # Unregister from BlueMap to prevent duplicate "下线了喵"
+                    # 从 BlueMap 注销，避免重复发下线消息
                     await self._unregister_bot_instance(instance_id)
                     await self._check_auto_reconnect(instance_id)
                 break
@@ -1395,7 +1395,7 @@ class MccProcessManager:
                             break
                 if not qq:
                     continue
-                label = "离线了喵" if event_type == "leave" else "上线了喵"
+                label = "已离线" if event_type == "leave" else "已上线"
                 msg = f"{display} {label}"
                 logger.info("Tracked player event: {} {} -> QQ {}", player, event_type, qq)
                 _asyncio.ensure_future(broadcast(msg, mention_openids=[qq] if qq else None))

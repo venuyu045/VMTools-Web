@@ -1,6 +1,6 @@
-"""WebSocket sniffer — connect to QQ Bot gateway and print group_openid.
+"""WebSocket 抓包脚本：连上 QQ 网关后打印群消息里的发送者 openid。
 
-Run this, then @bot in the group. group_openid will appear in logs.
+运行本脚本，然后在群里 @机器人，日志里就会出现对应的 openid。
 
 凭据从 config.yaml 的 ``qqbot`` 段读取（app_id / app_secret），不在代码中硬编码。
 """
@@ -13,6 +13,7 @@ from vmtools_next.config import get_config
 
 
 async def get_token(app_id: str, app_secret: str) -> str:
+    """用应用凭据换取访问令牌。"""
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.post(
             "https://bots.qq.com/app/getAppAccessToken",
@@ -23,6 +24,7 @@ async def get_token(app_id: str, app_secret: str) -> str:
 
 
 async def get_gateway_url(token: str) -> str:
+    """用令牌换取 WebSocket 网关地址。"""
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.get(
             "https://api.sgroup.qq.com/gateway/bot",
@@ -34,17 +36,17 @@ async def get_gateway_url(token: str) -> str:
 async def main():
     cfg = get_config().qqbot
     if not cfg.enabled or not cfg.app_id or not cfg.app_secret:
-        print("❌ qqbot 未启用或缺少 app_id / app_secret，请先在 config.yaml 的 qqbot 段配置后重试。")
+        print("qqbot 未启用或缺少 app_id / app_secret，请先在 config.yaml 的 qqbot 段配置后重试。")
         sys.exit(1)
-    print(f"获取 token (app_id={cfg.app_id})...")
+    print(f"获取 token，app_id={cfg.app_id}")
     token = await get_token(cfg.app_id, cfg.app_secret)
-    print("获取网关地址...")
+    print("获取网关地址")
     ws_url = await get_gateway_url(token)
     print(f"连接 WebSocket: {ws_url}")
 
     import websockets
     async with websockets.connect(ws_url) as ws:
-        # Send identify
+        # 发送鉴权包
         identify = {
             "op": 2,
             "d": {
@@ -60,7 +62,7 @@ async def main():
         }
         await ws.send(json.dumps(identify))
 
-        print("\n✅ 已连接！现在去群里 @机器人 发任意消息，group_openid 会出现在这里:\n")
+        print("\n已连接。现在去群里 @机器人 发任意消息，openid 会出现在下面：\n")
 
         async for raw in ws:
             event = json.loads(raw)
@@ -68,31 +70,32 @@ async def main():
             d = event.get("d", {})
             t = event.get("t")
 
-            # Log group-related events - extract sender openid, NOT bot openid
+            # 记录群相关事件，取的是发送者 openid，不是机器人的
             if t in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE", "MESSAGE_CREATE"):
                 author = d.get("author", {})
                 sender_id = author.get("id") or author.get("member_openid") or author.get("user_openid", "??")
                 sender_name = author.get("username", "") or author.get("nick", "") or "??"
                 content = d.get("content", "")
-                print(f"🟢 发送者 openid={sender_id} 名称={sender_name} 消息={content[:60]}")
+                print(f"发送者 openid={sender_id} 名称={sender_name} 消息={content[:60]}")
                 print(f"   (内容中 <@xxx> 是机器人的 openid，忽略它)")
-            
+
             if d.get("author", {}).get("id"):
-                print(f"🔍 发送者 openid: {d['author']['id']}")
-                
-            # Log ready event
+                print(f"发送者 openid: {d['author']['id']}")
+
+            # 记录就绪事件
             if t == "READY":
                 user = d.get("user", {})
-                print(f"👤 Bot Ready: {user.get('username', '?')} ({user.get('id', '?')})")
+                print(f"机器人已就绪: {user.get('username', '?')} ({user.get('id', '?')})")
 
-            # Heartbeat
+            # 心跳
             if op == 10:
                 interval = d["heartbeat_interval"]
-                print(f"📡 Heartbeat interval: {interval}ms")
+                print(f"心跳间隔: {interval}ms")
                 asyncio.create_task(_heartbeat(ws, interval))
 
 
 async def _heartbeat(ws, interval_ms):
+    """按网关要求的间隔发送心跳。"""
     while True:
         await asyncio.sleep(interval_ms / 1000)
         try:
@@ -105,4 +108,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n👋 Bye")
+        print("\n已退出")
