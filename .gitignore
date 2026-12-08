@@ -58,3 +58,11 @@ mineflayer-bots/launcher_accounts.json
 
 # 审查/研究产物（不进仓库）
 /research/
+
+# 运行时 / 用户数据与备份文件（不入库）
+/data/
+/uploads/
+/backend/uploads/
+/vmtools-next/
+*.bak*
+
