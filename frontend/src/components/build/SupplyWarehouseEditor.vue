@@ -150,4 +150,12 @@ defineExpose({ reload: load })
 .save-bar { display: flex; align-items: center; gap: 10px; }
 .wh-hint { font-size: 11px; color: var(--text-muted); }
 .empty { color: var(--text-muted); padding: 16px 0; text-align: center; font-size: 12px; }
+
+/* 2026-12-08 移动端：材料选择行与 XYZ 坐标行在窄屏会横向溢出，允许换行并让输入框/下拉自适应 */
+@media (max-width: 768px) {
+  .add-row { flex-wrap: wrap; }
+  .add-row :deep(.el-select) { max-width: 100%; }
+  .wh-box { flex-wrap: wrap; }
+  .box-input { flex: 1 1 64px; width: auto; min-width: 0; }
+}
 </style>

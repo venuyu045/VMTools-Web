@@ -308,6 +308,27 @@ onMounted(() => {
   border-color: #0aa3dc;
   color: #fff;
 }
+/* 2026-12-08 审查修复（暗色·明确缺陷）：注册页 QQ 按钮此前只有亮色 #12b7f5
+   满色块，缺少暗色变体——暗色主题下高亮青色块面积大且刺眼、与暖墨底不协调，
+   也与已适配的登录页不一致。补齐与 LoginView 完全一致的暗色处理（低饱和半透明
+   底 + 品牌色描边/文字），并同步 .qq-icon 暗色样式，保持两页视觉统一。 */
+[data-theme="dark"] .qq-btn,
+html.dark .qq-btn {
+  background: rgba(18, 183, 245, 0.14) !important;
+  border-color: rgba(18, 183, 245, 0.45) !important;
+  color: #6fd3fa !important;
+}
+[data-theme="dark"] .qq-btn:hover,
+html.dark .qq-btn:hover {
+  background: rgba(18, 183, 245, 0.22) !important;
+  border-color: rgba(18, 183, 245, 0.65) !important;
+  color: #9ce2ff !important;
+}
+[data-theme="dark"] .qq-icon,
+html.dark .qq-icon {
+  background: rgba(18, 183, 245, 0.9);
+  color: #0d1b22;
+}
 .qq-icon {
   display: inline-flex;
   align-items: center;

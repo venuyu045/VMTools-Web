@@ -306,8 +306,10 @@ watch(() => props.botId, () => { load() })
   font-size: 13px;
   font-weight: 600;
 }
-.status-value.sleeping { color: var(--color-accent, #d97757); }
-.status-value.busy { color: var(--color-warn, #b45309); }
+/* 2026-12-08：原用不存在的 --color-accent/--color-warn（恒回退固定色），改用真实语义变量，
+   暗色下 sleeping/busy 才能取到亮色态，避免低对比 */
+.status-value.sleeping { color: var(--accent, #d97757); }
+.status-value.busy { color: var(--warning, #b45309); }
 .status-sub {
   font-size: 10px;
   color: var(--text-muted, #83807a);
@@ -321,12 +323,14 @@ watch(() => props.botId, () => { load() })
   margin-bottom: 8px;
 }
 .result-label { color: var(--text-muted, #83807a); }
-.result-reason.ok { color: #2f9e44; }
-.result-reason.fail { color: #c92a2a; }
+/* 2026-12-08：原硬编码 #2f9e44/#c92a2a 无暗色变体，暗色卡片底上红字对比不足；改用语义色 */
+.result-reason.ok { color: var(--success, #2f9e44); }
+.result-reason.fail { color: var(--danger, #c92a2a); }
 .result-time { color: var(--text-disabled, #b0aca4); margin-left: 6px; }
 .warn-line {
   font-size: 11px;
-  color: #b45309;
+  /* 2026-12-08：文字硬编码 #b45309 暗色下偏暗，改用 --warning 语义色（background 已用低透明度暖色，两种主题均适用） */
+  color: var(--warning, #b45309);
   background: rgba(180, 83, 9, 0.08);
   border-radius: 6px;
   padding: 6px 8px;

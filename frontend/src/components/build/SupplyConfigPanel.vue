@@ -497,5 +497,14 @@ defineExpose({ reload: load })
 .perbot-sleep { border-top: 1px dashed var(--border-subtle); padding-top: 8px; margin-top: 4px; }
 .perbot-title { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
 .perbot-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
-.perbot-name { font-size: 12px; font-weight: 600; min-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7cb8ff; }
+.perbot-name { font-size: 12px; font-weight: 600; min-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent); }
+
+/* 2026-12-08 移动端：潜影盒/床坐标行（标签+XYZ 三输入+操作按钮）与头部操作区在窄屏会横向溢出，允许换行并让输入框自适应 */
+@media (max-width: 768px) {
+  .box-row,
+  .perbot-row { flex-wrap: wrap; }
+  .box-input { flex: 1 1 64px; width: auto; min-width: 0; }
+  .panel-head-actions { flex-direction: column; align-items: stretch; }
+  .tpl-actions { flex-wrap: wrap; }
+}
 </style>

@@ -173,7 +173,8 @@ onUnmounted(() => {
 .inv-bot-name {
   font-size: 13px;
   font-weight: 600;
-  color: #7cb8ff;
+  /* 2026-12-08：原硬编码 #7cb8ff（旧暗色主题蓝）在亮色卡片底上对比度极低不可读，改用语义强调色 */
+  color: var(--accent);
 }
 .inv-total { font-size: 11px; color: var(--text-muted); }
 .inv-grid {

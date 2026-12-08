@@ -301,8 +301,9 @@ window.addEventListener('keydown', onKeydown)
 
 .lx-lightbox-close {
   position: absolute;
-  top: 20px;
-  right: 24px;
+  /* 2026-12-08：灯箱覆盖整屏，关闭按钮需避让刘海/状态栏安全区，否则竖屏下可能被刘海遮挡而无法关闭 */
+  top: calc(20px + var(--safe-area-top, 0px));
+  right: calc(24px + var(--safe-area-right, 0px));
   width: 42px;
   height: 42px;
   border-radius: 50%;

@@ -513,5 +513,9 @@ onMounted(() => {
   .bot-table th,
   .bot-table td { padding: 8px 8px; font-size: 12px; }
   .sched-bots { max-width: 120px; }
+  /* 2026-12-08 移动端：.pixel-btn.mini 原 padding:3px 10px 高度仅约 24px，
+     低于 40px 触控目标，而「保存 / 删除」是表格里的关键操作，手机上极易点偏。
+     提最小高度并加大内边距（单元格随内容增高，不影响表格布局）。 */
+  .pixel-btn.mini { min-height: 40px; padding: 8px 14px; }
 }
 </style>

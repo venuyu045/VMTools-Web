@@ -38,7 +38,8 @@
           </el-form-item>
           <el-form-item label="防挂机心跳">
             <el-switch v-model="idle.anti_afk" />
-            <span style="margin-left: 6px; font-size: 12px; color: #888">
+            <!-- 2026-12-08：内联硬编码 #888 固定灰改为语义变量，暗色下随主题自适应，避免与主题不一致 -->
+            <span style="margin-left: 6px; font-size: 12px; color: var(--text-muted)">
               每
               <el-input-number v-model="idle.antiAfkMs" :min="10" :max="3600" :step="10" style="width: 90px" />
               秒转头，防服务器 AFK 判定扫不到实体

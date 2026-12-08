@@ -1685,6 +1685,9 @@ onBeforeRouteLeave(async () => {
 .cosmetic-card {
   /* ✕ 移除按钮与批量勾选框都绝对定位在卡片角上 */
   position: relative;
+  /* 2026-12-08：网格项默认 min-width:auto 会让「名称」里 white-space:nowrap 的
+     长文本把整条网格撑宽（grid blowout），移动端横向溢出；置 0 后才能正常省略号截断 */
+  min-width: 0;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: var(--bg-elevated);

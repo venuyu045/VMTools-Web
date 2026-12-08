@@ -186,6 +186,8 @@ onUnmounted(() => {
 .log-toolbar {
   display: flex;
   align-items: center;
+  /* 2026-12-08 移动端：开关+模式/详细说明+清空为横排，窄屏不换行会溢出，允许换行 */
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 8px;
 }

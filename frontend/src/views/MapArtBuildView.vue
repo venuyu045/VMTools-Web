@@ -743,6 +743,8 @@ function onBuildAlert(data: MapArtBuildAlert) {
 .bot-remove { margin-left: auto; }
 .control-bar {
   display: flex;
+  /* 2026-12-08 移动端：控制按钮 + 暂停提示为横向 flex 工具条，窄屏需换行否则按钮被挤出 */
+  flex-wrap: wrap;
   gap: 8px;
   padding: 8px 10px;
   background: var(--bg-card);

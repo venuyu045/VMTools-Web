@@ -237,4 +237,11 @@ defineExpose({ reload: loadTemplates })
 .edit-box { display: flex; align-items: center; gap: 6px; }
 .box-input { width: 90px; }
 .empty { color: var(--text-muted); padding: 16px 0; text-align: center; font-size: 12px; }
+
+/* 2026-12-08 移动端：模板行与编辑弹窗内的 XYZ 坐标行（三输入+删除）在窄屏会横向溢出，允许换行并让输入框自适应 */
+@media (max-width: 768px) {
+  .tpl-row { flex-wrap: wrap; }
+  .edit-box { flex-wrap: wrap; }
+  .box-input { flex: 1 1 64px; width: auto; min-width: 0; }
+}
 </style>

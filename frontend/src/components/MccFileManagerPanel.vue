@@ -314,8 +314,10 @@ async function handleUpload(event: Event) {
 }
 
 function onContextMenu(event: MouseEvent, file: MccFileEntry | null) {
-  contextMenuX.value = event.clientX
-  contextMenuY.value = event.clientY
+  // 2026-12-08：菜单为 position:fixed，直接用 clientX/Y 会在窄屏或靠近右/下边缘时溢出屏幕、操作项够不到；
+  // 按视口宽高夹取到可见范围内（对齐 InventoryGrid 右键菜单做法）。
+  contextMenuX.value = Math.min(event.clientX, window.innerWidth - 150)
+  contextMenuY.value = Math.min(event.clientY, window.innerHeight - 220)
   contextFile.value = file
   contextMenuVisible.value = true
 }

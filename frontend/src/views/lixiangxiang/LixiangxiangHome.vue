@@ -168,8 +168,9 @@ html[data-theme="dark"] .lx-home {
 /* 管理员后台入口（固定右下角，方形小圆角） */
 .lx-admin-entry {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  /* 2026-12-08：右下角固定悬浮入口需避让刘海屏/手势条安全区，否则会落进 Home Indicator 区域被遮挡、难点按 */
+  right: calc(20px + var(--safe-area-right, 0px));
+  bottom: calc(20px + var(--safe-area-bottom, 0px));
   z-index: 90;
   padding: 9px 18px;
   border-radius: 7px;
@@ -193,8 +194,9 @@ html[data-theme="dark"] .lx-home {
 
 @media (max-width: 768px) {
   .lx-admin-entry {
-    right: 14px;
-    bottom: 14px;
+    /* 2026-12-08：移动端同样叠加安全区内边距，保证手势条/圆角屏下可点按 */
+    right: calc(14px + var(--safe-area-right, 0px));
+    bottom: calc(14px + var(--safe-area-bottom, 0px));
     padding: 8px 14px;
     font-size: 12px;
   }
