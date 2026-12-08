@@ -395,10 +395,11 @@ class ScheduledTaskScheduler:
 
         if get_manual_work(db, bot_id) is not None:
             return True
-        # 扫描进行中/暂停
+        # 扫描排队/进行中/暂停（pending 是刚入队、调度器即将启动，必须算作"仍需在线"；
+        # 否则定时任务入队后同一 tick 就被 _maybe_shutdown_idle 判空闲下线，扫描还没跑就被打断）
         if db.query(ScanQueueModel).filter(
                 ScanQueueModel.bot_id == bot_id,
-                ScanQueueModel.status.in_(["running", "paused"]),
+                ScanQueueModel.status.in_(["pending", "running", "paused"]),
         ).first():
             return True
         # 物流进行中/暂停/排队（排队即将被调度器启动）

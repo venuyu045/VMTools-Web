@@ -39,11 +39,18 @@ _EXTRA_ENV_ALLOWLIST: frozenset[str] = frozenset()
 # 1) **配置在 `configurations/*.toml`**，不再读 `MinecraftClient.ini`（ini 只用来取账号密码）
 # 2) **MCP 是插件**（`plugins/`，官方 `mcp-server`），端口读
 #    `plugins/userdata/mcp-server/settings.toml` 的 `Port`，**不读 `MCC_MCP_PORT` 环境变量**
-# 3) **必须给 stdin 持续喂输入**：控制台读到 EOF 就退出；断线自动重连会**重新提示**
-#    Yggdrasil 账号密码，只喂一次会卡死在提示符
-# 4) **绝不能无脑先写账号密码**：配置未就绪或已连上时，那些行会被 REPL 当成聊天内容
-#    发到服务器公屏（2026-10-25 就因此泄露过账号密码）→ 必须**只在看到认证提示后**才写
+# 3) **控制台读到 stdin EOF 就退出** → 进程管理必须保持 stdin 常开（平台用 PIPE 保持打开即可，
+#    不必也不应往里写任何数据）。
+# 4) **登录一律走 `.tok` 预写缓存**（scripts/hw/mcc2_tok_seed.py）：MCC 启动时
+#    Umpk.Auth 的 TryResumeAsync 命中缓存即直接复用 token → 不弹认证提示、不回退 Mojang、
+#    **不喂密码**。**绝不能把账号密码写进 stdin** —— 配置未就绪或已连上时，那些行会被 REPL
+#    当聊天内容发到服务器公屏（2026-10-25 泄露事故根因）。
 _MCC2_BINARY_MARKERS = ("Mcc.Cli", "Mcc-2.", "mcc2")
+
+# 安全默认：禁止把账号密码写进 MCC 2.0 的 stdin。登录一律用 .tok 预写缓存
+# （scripts/hw/mcc2_tok_seed.py）。仅在没有 .tok 方案且完全知情时可临时置 True 救急，
+# 但那样密码一旦在错误时机写入就会被当聊天发到公屏——强烈不建议。
+_MCC2_ALLOW_STDIN_CREDENTIALS = False
 
 
 def _is_mcc2_binary(binary: str) -> bool:
@@ -103,9 +110,11 @@ class MccProcessManager:
         self._pending_disconnect: dict[str, str] = {}  # instance_id → disconnect line
         self._pending_reconnect: dict[str, str] = {}   # instance_id → mc_username (auto-reconnect in progress)
         self._locks: dict[str, asyncio.Lock] = {}
-        # MCC 2.0：每个实例的认证凭据缓存与实例目录（供 _feed_mcc2_credentials 用）
+        # MCC 2.0：每个实例的认证凭据缓存与实例目录（仅应急开关 _MCC2_ALLOW_STDIN_CREDENTIALS 下才会用到）
         self._mcc2_creds: dict[str, tuple[str, str]] = {}
         self._mcc2_instance_dirs: dict[str, str] = {}
+        # MCC 2.0：记录已就“认证提示”告警过的实例，避免自动重连时反复刷屏
+        self._mcc2_auth_warned: set[str] = set()
         self._started = False
         self._sentinel_id: str | None = None  # cached sentinel instance UUID
 
@@ -296,6 +305,7 @@ class MccProcessManager:
                 # MCC 2.0 需要实例目录（读 1.x ini 取账号密码）与二进制名（判断版本）
                 self._mcc2_instance_dirs[instance_id] = str(instance.instance_dir or "")
                 self._mcc2_creds.pop(instance_id, None)
+                self._mcc2_auth_warned.discard(instance_id)
 
                 # MCC 2.0 的 MCP 端口/密钥写在**插件配置**里（1.x 是读 MCC_MCP_PORT 环境变量），
                 # 每次启动前按平台记录重写，保证端口与 token 与实例记录一致。
@@ -806,38 +816,69 @@ class MccProcessManager:
                 logger.warning("MCC2 写 .env 失败 {}: {}", env_file, exc)
 
     async def _feed_mcc2_credentials(self, instance_id: str, process, line: str) -> None:
-        """按 MCC 2.0 的认证提示喂账号/密码（只在提示出现时写，避免被当聊天发出去）。
+        """MCC 2.0 认证提示处理：**默认绝不把账号密码写进 stdin**。
 
-        MCC 2.0 的经典控制台依次打印：
+        MCC 2.0 的正确登录方式是“.tok 预写缓存”（见 scripts/hw/mcc2_tok_seed.py）：
+        启动时 Umpk.Auth 的 TryResumeAsync 命中缓存即直接复用 token，**根本不会**打印认证提示。
+
+        因此，若这里真的看到 "Yggdrasil username/password" 提示，说明 `.tok` 未命中或已失效。
+        此时把密码写进 stdin 风险极高：时机不对时这些行会被 REPL 当成聊天内容发到服务器公屏
+        （2026-10-25 泄露事故的直接原因）。所以这里 **只告警、只提示重跑 seed，绝不写凭据**。
+
+        （保留 _MCC2_ALLOW_STDIN_CREDENTIALS 应急开关，默认 False；仅供极端情况临时救急。）
+
+        MCC 2.0 经典控制台会依次打印：
             [MCC] Yggdrasil username:
             [MCC] Yggdrasil password:
-        每次断线重连都会**重新打印**这两行，所以要能反复喂（不能只喂一次）。
+        自动重连时会重新打印这两行，因此用 _mcc2_auth_warned 做“每实例告警一次”去重。
         """
-        import asyncio as _asyncio
-
-        if "Yggdrasil username" not in line:
-            return
-        stdin = getattr(process, "stdin", None)
-        if stdin is None:
+        if "Yggdrasil username" not in line and "Yggdrasil password" not in line:
             return
 
-        creds = self._mcc2_creds.get(instance_id)
-        if creds is None:
-            creds = _read_mcc2_credentials(self._mcc2_instance_dirs.get(instance_id, ""))
-            self._mcc2_creds[instance_id] = creds
-        login, password = creds
-        if not login:
-            logger.warning("MCC2 {}: 认证提示出现，但读不到账号密码", instance_id[:8])
+        # ── 应急旧路径（默认关闭）：只在明确知情、且确实没有 .tok 方案时才允许 ──
+        if _MCC2_ALLOW_STDIN_CREDENTIALS:
+            stdin = getattr(process, "stdin", None)
+            if stdin is None:
+                return
+            creds = self._mcc2_creds.get(instance_id)
+            if creds is None:
+                creds = _read_mcc2_credentials(self._mcc2_instance_dirs.get(instance_id, ""))
+                self._mcc2_creds[instance_id] = creds
+            login, password = creds
+            if not login:
+                logger.warning("MCC2 {}: 认证提示出现，但读不到账号密码", instance_id[:8])
+                return
+            try:
+                stdin.write((login + "\n").encode())
+                stdin.write((password + "\n").encode())
+                await stdin.drain()
+                logger.warning(
+                    "MCC2 {}: 已按应急开关 _MCC2_ALLOW_STDIN_CREDENTIALS 写入账号凭据（不推荐）",
+                    instance_id[:8],
+                )
+            except Exception as exc:
+                logger.warning("MCC2 {}: 写凭据失败: {}", instance_id[:8], exc)
             return
 
+        # ── 安全默认路径：只告警、绝不喂密码 ──
+        if instance_id in self._mcc2_auth_warned:
+            return
+        self._mcc2_auth_warned.add(instance_id)
+        logger.error(
+            "MCC2 {}: 检测到 Yggdrasil 认证提示 → .tok 登录缓存未命中/已失效；"
+            "已拒绝向 stdin 写入任何账号密码（防公屏泄露）。请停实例后运行 "
+            "`python3 scripts/hw/mcc2_tok_seed.py --instance-dir <实例目录> --from-ini` 重新取 token，再启动。",
+            instance_id[:8],
+        )
         try:
-            # 密码走 stdin（不写 argv、不进日志）
-            stdin.write((login + "\n").encode())
-            stdin.write((password + "\n").encode())
-            await stdin.drain()
-            logger.info("MCC2 {}: 已向认证提示写入账号凭据", instance_id[:8])
-        except Exception as exc:
-            logger.warning("MCC2 {}: 写凭据失败: {}", instance_id[:8], exc)
+            await self._append_system_line(
+                instance_id,
+                "⚠️ MCC2 需要重新认证：.tok 登录缓存未命中/已失效。"
+                "已拒绝输入账号密码（防止被当聊天发到服务器公屏）。"
+                "请停实例并运行 scripts/hw/mcc2_tok_seed.py 重新取 token 后重启。",
+            )
+        except Exception:
+            pass
 
     async def _read_output_loop(self, instance_id: str, process: "asyncio.subprocess.Process | subprocess.Popen") -> None:
         """Read process stdout line by line."""
@@ -855,9 +896,8 @@ class MccProcessManager:
             content = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             content = self._sanitize_ansi(content)
             if content:
-                # MCC 2.0：看到 Yggdrasil 认证提示才喂账号密码。
-                # ⚠️ 绝不能预先写：配置未就绪或已连上时，stdin 的行会被 REPL 当成
-                #    聊天内容发到服务器公屏（2026-10-25 泄露事故）。
+                # MCC 2.0：出现 Yggdrasil 认证提示只做“安全告警”，绝不喂密码
+                # （登录走 .tok 预写缓存；详见 _feed_mcc2_credentials 的说明）。
                 if _is_mcc2_binary(getattr(process, "_vmt_binary", "")):
                     await self._feed_mcc2_credentials(instance_id, process, content)
                 try:

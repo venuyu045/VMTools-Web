@@ -61,18 +61,24 @@ const bots = ref<any[]>([])
 const sleepMap = reactive<Record<string, any>>({})
 const sleepingNow = ref('')
 let pollTimer: number | undefined
+// 性能（2026-12-06 审查修复·严重）：原实现每 3s 触发 poll，内层再对每个 bot
+// 各发一次 sleep/status 请求（N 个 bot = N+1 请求/3s），且 poll 未加在途互斥——
+// 接口一慢（或 bot 较多）就会请求叠加、越堆越多。改为：在途期间跳过本轮，
+// 并对所有 bot 的 sleep 请求并发等待，杜绝堆积（数据内容不变）。
+let polling = false
 
 async function poll() {
-  if (!props.taskId) return
+  if (!props.taskId || polling) return
+  polling = true
   try {
     const { data } = await mapArtApi.getBotsInventory(props.taskId)
     bots.value = data.bots || []
-    // 每个 bot 拉一次实时时间状态
-    for (const b of bots.value) {
-      pollSleepStatus(b.bot_id)
-    }
+    // 每个 bot 拉一次实时时间状态（并发，避免逐个等待）
+    await Promise.all(bots.value.map((b) => pollSleepStatus(b.bot_id)))
   } catch {
     /* 静默 */
+  } finally {
+    polling = false
   }
 }
 

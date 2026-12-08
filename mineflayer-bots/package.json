@@ -8,10 +8,10 @@
     "postinstall": "patch-package"
   },
   "dependencies": {
-    "mineflayer": "^4.37.1",
+    "mineflayer": "4.39.0",
     "mineflayer-pathfinder": "^2.4.0",
     "prismarine-viewer": "^1.33.0",
-    "minecraft-data": "^3.113.0",
+    "minecraft-data": "3.119.0",
     "prismarine-chunk": "^1.41.0",
     "canvas": "^3.1.0",
     "ws": "^8.0.0",

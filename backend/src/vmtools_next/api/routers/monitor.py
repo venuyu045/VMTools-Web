@@ -121,17 +121,22 @@ def monitor_health():
 def bots_summary(user=Depends(require_admin)):
     """Bot summary (admin only)."""
     try:
+        from sqlalchemy import func as _func
         from vmtools_next.data.db import get_session_factory
         from vmtools_next.data.models.logistics import MccBotModel
         Session = get_session_factory()
         db = Session()
         try:
-            bots = db.query(MccBotModel).all()
-            online = sum(1 for b in bots if b.status == "online")
+            # 性能（2026-12-06 审查修复）：原实现 .all() 拉全表再 Python 求和，
+            # 改为 SQL COUNT（两次 COUNT 也远小于 hydrate 全部 ORM 行）。
+            total = db.query(_func.count(MccBotModel.bot_id)).scalar() or 0
+            online = db.query(_func.count(MccBotModel.bot_id)).filter(
+                MccBotModel.status == "online",
+            ).scalar() or 0
             return {
-                "total": len(bots),
-                "online": online,
-                "offline": len(bots) - online,
+                "total": int(total),
+                "online": int(online),
+                "offline": int(total) - int(online),
             }
         finally:
             db.close()

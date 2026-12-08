@@ -271,13 +271,25 @@ def bot_status_overview(engine: str = "mcc",
 
     # 2) 地图画（map_art_bot_assignments + map_art_tasks）
     from vmtools_next.data.models.build_map_art import MapArtBotAssignment, MapArtTask
-    assigns = db.query(MapArtBotAssignment).all()
+    # 性能（2026-12-06 审查修复）：原实现 db.query(MapArtBotAssignment).all() 全表
+    # 载入所有历史任务的全部分配，再在 Python 里按 running 任务过滤——assignments
+    # 行数 ≈ 任务数 × bot 数，状态页每 5s 轮询都全表 hydrate，随历史线性变慢。
+    # 改为 SQL 层 JOIN 只取「任务 running + 分配未释放」的行（对齐 _get_bot_current_task
+    # 的 state != "released" 口径）。
+    assigns = (
+        db.query(MapArtBotAssignment)
+        .join(MapArtTask, MapArtTask.task_id == MapArtBotAssignment.task_id)
+        .filter(
+            MapArtTask.status == "running",
+            MapArtBotAssignment.state != "released",
+        )
+        .all()
+    )
     running_tasks: dict[str, MapArtTask] = {}
     if assigns:
         task_ids = {a.task_id for a in assigns}
         for t in db.query(MapArtTask).filter(
             MapArtTask.task_id.in_(task_ids),
-            MapArtTask.status == "running",
         ).all():
             running_tasks[t.task_id] = t
     for a in assigns:

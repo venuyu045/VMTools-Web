@@ -162,8 +162,13 @@ class WarehouseScanner:
         self._current_index = start_index
 
         # Build queue
+        # 性能（2026-12-06 审查修复）：build_scan_queue 是 O(容器数 × 巷道数) 的纯 CPU
+        # 计算，原在 async start_scan 里同步执行——大仓（数万容器 × 数十巷道）会阻塞
+        # 事件循环数百 ms~数秒，拖慢所有 WebSocket 进度推送与心跳。改到线程池执行。
         if aisle_lines:
-            self._scan_queue = self.build_scan_queue(container_positions, aisle_lines)
+            self._scan_queue = await asyncio.to_thread(
+                self.build_scan_queue, container_positions, aisle_lines,
+            )
         else:
             self._scan_queue = sorted(container_positions, key=lambda p: (p[1], p[0], p[2]))
 

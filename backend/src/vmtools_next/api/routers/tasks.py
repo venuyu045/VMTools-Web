@@ -147,6 +147,150 @@ def _resolve_engine_safe(db: Session, bot_id: str) -> str:
         return "unknown"
 
 
+def _resolve_engines_bulk(db: Session, bot_ids) -> dict[str, str]:
+    """批量解析 bot 引擎（一次查询，语义等价于逐个 ``resolve_bot_engine``）。
+
+    性能：``resolve_bot_engine`` 每次都会查一次 ``mcc_instances``；
+    「任务中心」聚合在循环里逐 run / 逐 bot 调用会退化成 N+1。此处一次性
+    取回所有实例的 ``bot_engine``，未命中实例的 bot 按配置默认引擎兜底。
+    """
+    from vmtools_next.data.models.mcc_remote import MccInstanceModel
+    from vmtools_next.config import get_config
+
+    ids = {str(b) for b in bot_ids if b}
+    found: dict[str, str] = {}
+    if ids:
+        rows = db.query(
+            MccInstanceModel.bot_id, MccInstanceModel.bot_engine,
+        ).filter(
+            MccInstanceModel.bot_id.in_(ids),
+            MccInstanceModel.deleted_at.is_(None),
+        ).all()
+        for bot_id, engine in rows:
+            if bot_id and engine and bot_id not in found:
+                found[bot_id] = engine
+
+    mf_cfg = get_config().mineflayer
+    default_engine = getattr(mf_cfg, "default_engine", "mcc") or "mcc"
+    if default_engine not in ("mcc", "mineflayer"):
+        default_engine = "mcc"
+    return {bid: found.get(bid, default_engine) for bid in ids}
+
+
+def _dt_ts(dt) -> float:
+    """把可空 datetime 安全转成时间戳用于排序（None/异常一律 0.0）。"""
+    try:
+        return dt.timestamp() if dt is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _batch_current_tasks(db: Session) -> dict[str, dict]:
+    """批量计算每个 bot 的“当前系统工作”，语义与
+    ``mcc_bot._get_bot_current_task`` 一致（优先级：手动 > 物流 > 地图画 > 仓库扫描）。
+
+    整批一次预取（常量次 SQL），彻底消除「任务管理 / 状态总览」页逐 bot N+1。
+    """
+    from vmtools_next.data.models.warehouse import ScanQueueModel, WarehouseModel
+
+    task_by_bot: dict[str, dict] = {}
+
+    # 0) 手动标记「工作中」（优先级最高）
+    for b in db.query(MccBotModel).filter(MccBotModel.manual_working.is_(True)).all():
+        if b.bot_id:
+            name = (b.manual_task_name or "").strip() or "手动工作"
+            task_by_bot[b.bot_id] = {
+                "type": "manual", "name": name, "status": "running", "progress": None,
+            }
+
+    # 1) 物流运行：每个 bot 只取最近一条 running/paused（对齐 started_at desc）
+    runs = db.query(LogisticsTaskRunModel).filter(
+        LogisticsTaskRunModel.status.in_(["running", "paused"]),
+    ).all()
+    if runs:
+        latest_run: dict[str, LogisticsTaskRunModel] = {}
+        for r in runs:
+            if not r.bot_id:
+                continue
+            prev = latest_run.get(r.bot_id)
+            if prev is None or _dt_ts(r.started_at) > _dt_ts(prev.started_at):
+                latest_run[r.bot_id] = r
+        tpl_ids = {r.template_id for r in latest_run.values() if r.template_id}
+        tpl_names: dict[str, str] = {}
+        if tpl_ids:
+            for t in db.query(LogisticsTaskTemplateModel).filter(
+                LogisticsTaskTemplateModel.template_id.in_(tpl_ids)
+            ).all():
+                tpl_names[t.template_id] = t.name or t.template_id
+        for bot_id, r in latest_run.items():
+            if bot_id in task_by_bot:
+                continue
+            task_by_bot[bot_id] = {
+                "type": "logistics",
+                "name": f"物流·{tpl_names.get(r.template_id, r.template_id)}",
+                "status": r.status,
+                "progress": r.progress,
+            }
+
+    # 2) 地图画：只取「任务仍在运行 + 分配未释放」的最新一条分配
+    assigns = (
+        db.query(MapArtBotAssignment)
+        .join(MapArtTask, MapArtTask.task_id == MapArtBotAssignment.task_id)
+        .filter(
+            MapArtTask.status == "running",
+            MapArtBotAssignment.state != "released",
+        )
+        .all()
+    )
+    if assigns:
+        task_ids = {a.task_id for a in assigns}
+        running_tasks: dict[str, MapArtTask] = {
+            t.task_id: t
+            for t in db.query(MapArtTask).filter(MapArtTask.task_id.in_(task_ids)).all()
+        }
+        latest_assign: dict[str, MapArtBotAssignment] = {}
+        for a in assigns:
+            if not a.bot_id or a.task_id not in running_tasks:
+                continue
+            prev = latest_assign.get(a.bot_id)
+            if prev is None or (a.id or 0) > (prev.id or 0):
+                latest_assign[a.bot_id] = a
+        for bot_id, a in latest_assign.items():
+            if bot_id in task_by_bot:
+                continue
+            task = running_tasks[a.task_id]
+            progress = None
+            if a.blocks_total:
+                progress = round(a.blocks_placed / a.blocks_total * 100, 1)
+            task_by_bot[bot_id] = {
+                "type": "mapart", "name": f"地图画·{task.name}",
+                "status": "running", "progress": progress,
+            }
+
+    # 3) 仓库扫描
+    scans = db.query(ScanQueueModel).filter(
+        ScanQueueModel.status.in_(["running", "paused"]),
+    ).all()
+    if scans:
+        wh_ids = {s.warehouse_id for s in scans if s.warehouse_id}
+        wh_names: dict[str, str] = {}
+        if wh_ids:
+            for w in db.query(WarehouseModel).filter(
+                WarehouseModel.warehouse_id.in_(wh_ids)
+            ).all():
+                wh_names[w.warehouse_id] = w.name or w.warehouse_id
+        for s in scans:
+            if s.bot_id and s.bot_id not in task_by_bot:
+                task_by_bot[s.bot_id] = {
+                    "type": "scan",
+                    "name": f"仓库扫描·{wh_names.get(s.warehouse_id, s.warehouse_id)}",
+                    "status": s.status,
+                    "progress": s.progress,
+                }
+
+    return task_by_bot
+
+
 def _logistics_to_task(r: LogisticsTaskRunModel, template_name: str, engine: str) -> dict:
     return {
         "type": "logistics",
@@ -218,11 +362,14 @@ def tasks_overview(
     tasks: list[dict] = []
     for t in map_art_tasks:
         tasks.append(_map_art_to_task(t, assignments_by_task.get(t.task_id, [])))
+    # 性能（2026-12-06 审查修复）：物流任务的引擎此前逐条 ``_resolve_engine_safe``
+    # 查询 DB（每次一条 SQL）→ 100 条 run 即 100 次。改为一次性批量解析。
+    logistics_engine_map = _resolve_engines_bulk(db, [r.bot_id for r in logistics_runs])
     for r in logistics_runs:
         tasks.append(_logistics_to_task(
             r,
             template_name_map.get(r.template_id, ""),
-            _resolve_engine_safe(db, r.bot_id),
+            logistics_engine_map.get(r.bot_id, "unknown"),
         ))
     for s in scan_runs:
         tasks.append({
@@ -248,8 +395,16 @@ def tasks_overview(
         })
 
     # Bot 列表（2026-08-13 任务中心仅服务 MF：只返回 mineflayer 引擎的 bot）
-    from vmtools_next.core.bot_work import get_manual_work
+    # 性能（2026-12-06 审查修复）：原先逐 bot 调 resolve_bot_engine（查 DB）与
+    # get_manual_work（查 DB）→ 2N 次 SQL。改为一次性批量解析引擎 + 从已加载
+    # 的 bots 行直接读取手动标记，零额外查询。
     bots = db.query(MccBotModel).all()
+    bot_engine_map = _resolve_engines_bulk(db, [b.bot_id for b in bots])
+    manual_map = {
+        b.bot_id: {"working": True, "name": (getattr(b, "manual_task_name", "") or "").strip() or "手动工作"}
+        for b in bots
+        if getattr(b, "manual_working", False) and b.bot_id
+    }
     bot_list = []
     running_bot_ids: set[str] = set()
     for tk in tasks:
@@ -257,13 +412,10 @@ def tasks_overview(
             for b in tk["bots"]:
                 running_bot_ids.add(b["bot_id"])
     for b in bots:
-        try:
-            engine = resolve_bot_engine(b.bot_id, db)
-        except Exception:
-            engine = "unknown"
+        engine = bot_engine_map.get(b.bot_id, "unknown")
         if engine != "mineflayer":
             continue
-        manual = get_manual_work(db, b.bot_id)
+        manual = manual_map.get(b.bot_id)
         bot_list.append({
             "bot_id": b.bot_id,
             "name": b.name or b.bot_id,
@@ -309,10 +461,15 @@ def list_manual_work(
     db: Session = Depends(get_db),
     user=Depends(require_admin),
 ):
-    """任务管理页：所有 MF bot + 手动工作标记 + 当前系统工作。"""
+    """任务管理页：所有 MF bot + 手动工作标记 + 当前系统工作。
+
+    性能（2026-12-06 审查修复）：原实现对每个 bot 分别调 ``get_manual_work``
+    与 ``_get_bot_current_task``（后者内部最多 7 次 SQL）→ 单请求约 2N~8N 次
+    查询（20 bot ≈ 40~160 次）。改为 ``_batch_current_tasks`` 一次性预取。
+    响应字段（``manual`` 的 working/name、``system_task`` 的 type/name/status/
+    progress）与修复前完全一致。
+    """
     from vmtools_next.data.models.mcc_remote import MccInstanceModel
-    from vmtools_next.core.bot_work import get_manual_work
-    from vmtools_next.api.routers.mcc_bot import _get_bot_current_task
 
     bots = db.query(MccBotModel).all()
     instances = db.query(MccInstanceModel).filter(
@@ -320,18 +477,25 @@ def list_manual_work(
     ).all()
     inst_by_bot = {i.bot_id: i for i in instances if i.bot_id}
 
+    task_by_bot = _batch_current_tasks(db)
+
     result = []
     for b in bots:
         inst = inst_by_bot.get(b.bot_id)
         engine = (getattr(inst, "bot_engine", None) or "mcc") if inst else "mcc"
         if engine != "mineflayer":
             continue
+        sys_task = task_by_bot.get(b.bot_id)
+        manual = (
+            {"working": True, "name": sys_task.get("name") or "手动工作"}
+            if (sys_task and sys_task.get("type") == "manual") else None
+        )
         result.append({
             "bot_id": b.bot_id,
             "name": b.name or b.bot_id,
             "status": b.status,  # online/offline/connecting/error
-            "manual": get_manual_work(db, b.bot_id),
-            "system_task": _get_bot_current_task(db, b.bot_id),
+            "manual": manual,
+            "system_task": sys_task,
         })
     return {"bots": result}
 

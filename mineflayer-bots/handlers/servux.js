@@ -19,6 +19,7 @@
  */
 
 const nbt = require('prismarine-nbt');
+const zlib = require('zlib');
 
 // ── 协议常量 ──
 const CHANNEL = 'servux:entity_data';
@@ -358,15 +359,15 @@ function createServuxHandlers(bot) {
     handshakePromise = new Promise((resolve) => {
       handshakeResolve = resolve;
 
-      // 握手 NBT：模仿 MiniHUD（version 为字符串 MOD_STRING）。
-      // 实测：服务器(servux-lophine)对 int version=1 的握手返回"简化NBT"(Items无组件)；
-      // 对 MiniHUD 的 string version 握手可能返回"完整NBT"(Items含组件/潜影盒内容)。
-      const verStr = 'minihud-fabric-1.21.11-26.2';
+      // 2026-12-07 修复：服务器 Servux 已升级到 servux-fabric-26.3-*（mangolophine），
+      // 其 C2S_METADATA_REQUEST 只接受【整数】version=2；旧的字符串 version
+      // （'minihud-fabric-...'）会被服务端忽略 → 握手超时 → 仓库扫描报「Servux 未就绪」。
+      // 按协议规范改为 TAG_Int version=2：
+      //   TAG_Compound(0x0a) TAG_Int(0x03) name_len(0x00,0x07) 'version' INT32(2) TAG_End(0x00)
       const metaNbt = Buffer.concat([
-        Buffer.from([0x0a, 0x08, 0x00, 0x07]),
+        Buffer.from([0x0a, 0x03, 0x00, 0x07]),
         Buffer.from('version'),
-        Buffer.from([0x00, 0x1b]),
-        Buffer.from(verStr),
+        Buffer.from([0x00, 0x00, 0x00, 0x02]),
         Buffer.from([0x00]),
       ]);
       sendPayload(Buffer.concat([writeVarInt(TYPE_C2S_METADATA_REQUEST), metaNbt]));
@@ -437,7 +438,21 @@ function createServuxHandlers(bot) {
         const posRes = longToPos(buf, offset);
         const key = `${posRes.x},${posRes.y},${posRes.z}`;
         offset = posRes.offset;
-        const parsed = await parseNbt(buf.subarray(offset));
+        // 2026-12-07 修复：新版 Servux(v2, servux-fabric-26.3-*) 返回的方块实体 NBT 是
+        // gzip 压缩的（magic 1f 8b）；旧版是明文 NBT。检测 gzip 头并解压后再解析，
+        // 否则 parseNbt 失败 → items 恒为空（扫描能跑但读不到任何物品）。
+        let rest = buf.subarray(offset);
+        try {
+          if (rest.length >= 2 && rest[0] === 0x1f && rest[1] === 0x8b) {
+            rest = zlib.gunzipSync(rest);
+          } else if (rest.length >= 6 && rest[4] === 0x1f && rest[5] === 0x8b) {
+            // 新版 Servux 在 gzip 数据前加了 4 字节大端长度前缀，跳过后再解压
+            rest = zlib.gunzipSync(rest.subarray(4));
+          }
+        } catch (e) {
+          console.error(`\x1b[31m[servux]\x1b[0m gunzip block nbt failed:`, e.message);
+        }
+        const parsed = await parseNbt(rest);
         const compoundValue = getCompoundValue(parsed);
         const items = extractItems(compoundValue);
         const entry = pending.get(key);
@@ -501,14 +516,14 @@ function createServuxHandlers(bot) {
       return { success: false, error: `Duplicate request for container at ${key}` };
     }
 
-    // 编码（v1 协议，minihud LTS/1.21.11）：
-    // C2S_BLOCK_ENTITY_REQUEST = varint(type=3) + varint(transactionId) + BlockPos(long)
-    // 注意：v1 必须带 transactionId，否则服务端读取 BlockPos 时数据不足会解码失败踢人。
+    // 2026-12-07 修复：服务器 Servux 升级到 v2（servux-fabric-26.3-*）后，
+    // C2S_BLOCK_ENTITY_REQUEST(type=3) 载荷改为【纯 BlockPos】，不再带 transactionId。
+    // 旧 v1 代码多带一个 varint transactionId，会让新版服务端解析 BlockPos 错位、直接忽略
+    // → 读取超时（Servux read timeout）。按 v2 规范只发 type + BlockPos。
     const posBuf = Buffer.alloc(8);
     posBuf.writeBigInt64BE(posToLong(x, y, z), 0);
     const payload = Buffer.concat([
       writeVarInt(TYPE_C2S_BLOCK_ENTITY_REQUEST),
-      writeVarInt(nextTxnId++),
       posBuf,
     ]);
     if (!sendPayload(payload)) {

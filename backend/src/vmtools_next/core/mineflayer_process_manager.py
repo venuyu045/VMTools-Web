@@ -40,6 +40,14 @@ _EXTRA_ENV_ALLOWLIST: frozenset[str] = frozenset()
 # 登录成功标志：bot_main.js 在 mineflayer login 事件里打印（作为 bot 真正进入服务器的确定性信号）
 LOGIN_OK_MARKER = "LOGIN_OK"
 
+# 2026-12-07：防"重启风暴"阈值。
+# 进程存活不足 _EARLY_FAIL_UPTIME 秒即退出，视为「启动即失败」——多半根本没真正 login，
+# 服务器对频繁登录限流 / 上一会话未释放时，会在握手阶段直接关 socket（表现为秒级
+# disconnected: socketClosed 且无 kicked 原因）。连续 _MAX_EARLY_FAILS 次启动即失败，
+# 判定服务器侧限流/故障，停止自动重启并告警，避免被反复踢入死循环（重启风暴）。
+_EARLY_FAIL_UPTIME = 60.0
+_MAX_EARLY_FAILS = 5
+
 
 @dataclass
 class ProcessHandle:
@@ -68,6 +76,9 @@ class MineflayerProcessManager:
         # 递增：30s→60s→120s→300s 封顶；稳定运行一段时间后重置。
         self._crash_ts: dict[str, float] = {}
         self._crash_backoff: dict[str, float] = {}
+        # 连续"启动即失败"计数（2026-12-07 防重启风暴；存活 < _EARLY_FAIL_UPTIME 即退出算一次，
+        # 连续 _MAX_EARLY_FAILS 次则停止自动重启，见 _watch_exit_loop）
+        self._early_fail_count: dict[str, int] = {}
         # 端口分配全局锁（WS/viewer 分配串行化，避免并发恢复时 socket 探测竞态互换/撞车）
         self._alloc_lock = asyncio.Lock()
         self._port_allocator = MccPortAllocator(
@@ -254,7 +265,10 @@ class MineflayerProcessManager:
                 "--mc-host", self._get_mc_host(instance),
                 "--mc-port", str(self._get_mc_port(instance)),
                 "--username", instance.mc_username or instance.instance_id,
-                "--version", instance.mc_version or "26.1",
+                # 2026-12-07：升级 mineflayer 4.39.0 + minecraft-data 3.119.0 后原生支持
+                # MC 26.3（协议 777）；实例未显式填写 mc_version 时兜底用 26.3。
+                # （旧实例若仍写 26.1/26.2，经 Velocity Via 也能连，不必强改）
+                "--version", instance.mc_version or "26.3",
             ]
 
             # 3D 查看器参数（viewer_port>0 才启用）
@@ -661,31 +675,58 @@ class MineflayerProcessManager:
         try:
             if not self._stop_requested(instance_id):
                 if await self._desired_state_is(instance_id, "running"):
-                    logger.warning(
-                        "Mineflayer bot %s crashed unexpectedly, auto-restarting (desired_state=running)",
-                        instance_id[:8],
-                    )
-                    # 重启退避：登录过于频繁/服务器限流时，立即重启会触发
-                    # 「踢→秒重启→登录频繁→再踢」死循环。固定 30s 不足（限流可能
-                    # 持续数分钟）→ 连续崩溃退避递增 30s→60s→120s→300s 封顶；
-                    # 距上次崩溃 >10min 视为稳定，重置回 30s。
                     import time as _time
                     _now = _time.time()
-                    _last_crash = self._crash_ts.get(instance_id, 0.0)
-                    if _now - _last_crash > 600:
-                        self._crash_backoff[instance_id] = 30.0
+                    # 2026-12-07 增强（根治"重启风暴"）：区分「启动即失败」与「稳定后断线」。
+                    #  - 启动即失败：存活 < _EARLY_FAIL_UPTIME 秒，通常根本没 login（服务器频繁
+                    #    登录限流时会在握手阶段直接关 socket）。用【长冷却】并递增
+                    #    （120s→240s→480s→900s），避免每 30s 重登把限流窗口越撞越满；
+                    #    连续 _MAX_EARLY_FAILS 次 → 判定服务器侧限流/故障，停止自动重启
+                    #    （desired_state→stopped）并告警，等人工确认后再手动启动。
+                    #  - 稳定后断线：存活 >= _EARLY_FAIL_UPTIME 秒，属偶发掉线，温和 30s 重连。
+                    _uptime = _now - getattr(handle, "started_at", _now)
+                    if _uptime < _EARLY_FAIL_UPTIME:
+                        _n = self._early_fail_count.get(instance_id, 0) + 1
+                        self._early_fail_count[instance_id] = _n
+                        if _n >= _MAX_EARLY_FAILS:
+                            logger.error(
+                                "Mineflayer bot %s 连续 %d 次启动即失败，停止自动重启"
+                                "（疑似服务器登录限流/故障），desired_state→stopped；请人工确认后手动启动",
+                                instance_id[:8], _n,
+                            )
+                            await self._record_event(
+                                instance_id,
+                                f"连续 {_n} 次启动即失败，已停止自动重启"
+                                f"（疑似服务器登录限流/故障），请人工确认后重新启动",
+                            )
+                            await self._update_instance_status(
+                                instance_id, status="stopped", pid=None,
+                                message="连续启动失败，自动重启已暂停（疑似服务器限流），请人工确认",
+                            )
+                            await self._sync_desired_state(instance_id, "stopped")
+                            self._early_fail_count.pop(instance_id, None)
+                            self._crash_ts[instance_id] = _now
+                            return
+                        # 长冷却：120s → 240s → 480s → 900s 封顶（远大于服务器限流窗口）
+                        _delay = min(120.0 * (2 ** (_n - 1)), 900.0)
+                        logger.warning(
+                            "Mineflayer bot %s 启动即失败(第 %d 次，存活 %.0fs<%.0fs)，长冷却 %.0fs 后再试"
+                            "（防重启风暴）",
+                            instance_id[:8], _n, _uptime, _EARLY_FAIL_UPTIME, _delay,
+                        )
                     else:
-                        self._crash_backoff[instance_id] = min(
-                            self._crash_backoff.get(instance_id, 30.0) * 2, 300.0)
+                        # 稳定运行后断线：重置早期失败计数，温和重启
+                        self._early_fail_count[instance_id] = 0
+                        _delay = 30.0
+                        logger.warning(
+                            "Mineflayer bot %s 稳定运行 %.0fs 后断线，温和 %.0fs 后重连",
+                            instance_id[:8], _uptime, _delay,
+                        )
                     self._crash_ts[instance_id] = _now
-                    _delay = self._crash_backoff[instance_id]
-                    logger.warning(
-                        "Mineflayer bot %s crash backoff: waiting %.0fs before restart "
-                        "(连续崩溃，防登录频繁被踢)",
-                        instance_id[:8], _delay,
-                    )
                     await asyncio.sleep(_delay)
-                    await self.start_instance(instance_id)
+                    # 冷却期间可能被人工 stop → 重启前再确认仍期望 running
+                    if await self._desired_state_is(instance_id, "running"):
+                        await self.start_instance(instance_id)
         except Exception as exc:
             logger.warning("Auto-restart failed for %s: %s", instance_id[:8], exc)
 

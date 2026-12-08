@@ -412,37 +412,55 @@ class ScanQueueManager:
             if engine_type == "mineflayer":
                 from vmtools_next.adapters.mineflayer.mf_minihud import MfMiniHudAdapter
                 minihud = MfMiniHudAdapter(client)
-                if not await minihud.ensure_servux(timeout_ms=4000):
-                    # bot 崩溃自动重启后，pool 里可能是指向旧进程的死连接
-                    # （TCP 已断但 is_connected 仍 True，请求超时）。重建连接重试一次。
-                    try:
-                        # 端口从旧 client 的 url 取（进程表 key 是 instance_id 不是 bot_id）
-                        port2 = None
-                        if client:
+                # 2026-12-07 修复：定时任务刚把 bot 拉起时，WS 虽已连上但游戏尚未 login，
+                # servux_handshake 方法尚未注册 → 立即判定会 "Unknown method: servux_handshake"
+                # 失败。这里耐心等待 bot 登录就绪：最多 ~180s，每 3s 重试一次 ensure_servux；
+                # 30s 仍不就绪则重建一次 WS 兜底（死连接场景）。
+                import time as _t
+                servux_ok = await minihud.ensure_servux(timeout_ms=4000)
+                if not servux_ok:
+                    _deadline = _t.time() + 180.0
+                    _next_reconnect = _t.time() + 30.0
+                    _reconnected = False
+                    while _t.time() < _deadline:
+                        client2 = pool.get_client(bot_id) if pool else None
+                        if client2 is not None and client2 is not client:
+                            client = client2
+                            minihud = MfMiniHudAdapter(client)
+                        if await minihud.ensure_servux(timeout_ms=4000):
+                            servux_ok = True
+                            break
+                        if (not _reconnected) and _t.time() >= _next_reconnect:
+                            # 30s 仍未就绪 → 重建 WS 一次（应对 bot 崩溃重启后 pool 里的死连接）
                             try:
-                                from urllib.parse import urlparse
-                                port2 = urlparse(client._ws_url).port
-                            except Exception:
-                                pass
-                        from vmtools_next.main import get_mineflayer_process_manager
-                        pm2 = get_mineflayer_process_manager()
-                        if not port2 and pm2:
-                            for iid in list(pm2._processes.keys()):
-                                if iid == bot_id or iid.startswith(bot_id) or bot_id in iid:
-                                    port2 = pm2.get_ws_port(iid)
-                                    break
-                        logger.warning("Servux not ready for {}, reconnecting to ws port {}...", bot_id, port2)
-                        if pool and port2:
-                            await pool.disconnect_bot(bot_id)
-                            await pool.connect_bot(bot_id, port=port2)
-                            client = pool.get_client(bot_id)
-                            if client:
-                                minihud = MfMiniHudAdapter(client)
-                    except Exception as re_exc:
-                        logger.warning("Reconnect attempt failed for {}: {}", bot_id, re_exc)
-                if not await minihud.ensure_servux(timeout_ms=4000):
+                                port2 = None
+                                if client:
+                                    try:
+                                        from urllib.parse import urlparse
+                                        port2 = urlparse(client._ws_url).port
+                                    except Exception:
+                                        pass
+                                from vmtools_next.main import get_mineflayer_process_manager
+                                pm2 = get_mineflayer_process_manager()
+                                if not port2 and pm2:
+                                    for iid in list(pm2._processes.keys()):
+                                        if iid == bot_id or iid.startswith(bot_id) or bot_id in iid:
+                                            port2 = pm2.get_ws_port(iid)
+                                            break
+                                logger.warning("Servux not ready for {}, reconnecting to ws port {}...", bot_id, port2)
+                                if pool and port2:
+                                    await pool.disconnect_bot(bot_id)
+                                    await pool.connect_bot(bot_id, port=port2)
+                                    client = pool.get_client(bot_id)
+                                    if client:
+                                        minihud = MfMiniHudAdapter(client)
+                                _reconnected = True
+                            except Exception as re_exc:
+                                logger.warning("Reconnect attempt failed for {}: {}", bot_id, re_exc)
+                        await asyncio.sleep(3)
+                if not servux_ok:
                     self._mark_queue_failed(
-                        db, q, "Servux 未就绪：服务器未安装 Servux 插件或握手失败")
+                        db, q, "Servux 未就绪：等待 bot 登录就绪超时（180s）")
                     await self._broadcast_queue()
                     return
             else:

@@ -214,12 +214,22 @@ def compare_projection(
         raise HTTPException(404, "Projection not found")
 
     # Get warehouse materials if warehouse_id provided
+    # 性能（2026-12-06 审查修复）：原实现拉取该仓库【全部】物料行再在 Python 端
+    # 逐个累加。改为只对本次投影涉及的材料做 SQL SUM...GROUP BY，避免大仓库全表
+    # hydrate。输出结果不变（available 只被 materials 里的 item_id 读取）。
     available: dict[str, int] = {}
     if warehouse_id:
+        from sqlalchemy import func as _func
         from vmtools_next.data.models.warehouse import MaterialItemModel
-        items = db.query(MaterialItemModel).filter(MaterialItemModel.warehouse_fk == warehouse_id).all()
-        for item in items:
-            available[item.item_id] = available.get(item.item_id, 0) + item.count
+        req_ids = {m["item_id"] for m in p["materials"] if m.get("item_id")}
+        if req_ids:
+            rows = db.query(
+                MaterialItemModel.item_id, _func.sum(MaterialItemModel.count),
+            ).filter(
+                MaterialItemModel.warehouse_fk == warehouse_id,
+                MaterialItemModel.item_id.in_(req_ids),
+            ).group_by(MaterialItemModel.item_id).all()
+            available = {item_id: int(cnt or 0) for item_id, cnt in rows}
 
     results = []
     for mat in p["materials"]:
