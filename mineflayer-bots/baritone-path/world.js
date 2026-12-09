@@ -1,23 +1,26 @@
 /**
- * world.js — baritone 风格世界模型（从 mineflayer bot 读取方块）
+ * world.js —— baritone 风格世界模型（从 mineflayer bot 读取方块）
  *
- * 移植自 baritone MovementHelper（canWalkOn / canWalkThrough / fullyPassable）：
- * 用格子世界抽象判定「某格能否站立 / 能否穿过」，供寻路器与移动执行使用。
- * 方块分类（地图画/平台场景）：
- *   - solid     ：有碰撞箱的实体方块（混凝土/石头/泥土等）→ 可站立
- *   - passable  ：可穿过的方块（空气/草丛/地毯等）
- *   - liquid    ：水/岩浆（游泳；站立判定特殊）
- *   - climbable ：梯子/藤蔓（攀爬）
+ * 移植自 baritone MovementHelper（canWalkOn / canWalkThrough / fullyPassable）并在
+ * 2026-12 参考 UMPK `MoveHelper` 做了扩展：
+ *   - 方块分类：solid（可站立）/ passable（可穿过）/ liquid（液体）/ climbable（可攀爬）
+ *   - 新增：landing 落地分类（普通地面 / 水 / 粘液块 / 干草块）供下落伤害与落水判定
+ *   - 新增：isWater / isAfloat / canLandOn 等辅助判定，供 moves.js 的落水/跳落使用
+ *
+ * 坐标语义（务必理解）：
+ *   状态空间格 (x, y, z) 中的 y 为「bot 脚所在格」。bot 站在方块 (x, y-1, z) 的顶面上。
+ *   例：bot 站在 y=68 的方块上，则脚格 y=69。
  */
 
-// 液体方块名（含后缀 _water/_lava 或纯水）
+// ────────────────────────────── 方块名集合 ──────────────────────────────
+// 液体方块名（含流动变体与气泡柱）
 const LIQUID_RE = /(water|flowing_water|lava|flowing_lava|bubble_column)/;
-// ⚠️ 2026-08-19：半格高方块（台阶 slab / 楼梯 stairs）——bot 可【走上】（0.5 格高）
-// 也可【穿过】（身体空间不阻挡）。此前被 classify 兜底归为 passable（可穿过）但
-// 不可站立 → canWalkOn(slab)=false → A* 无法在台阶/楼梯上行走 → 路径被台阶挡住
-// → no_path → bot 卡住（用户反馈"不会上半格高的楼梯被卡住"）。
+// 岩浆名（落水伤害判定要排除岩浆）
+const LAVA_RE = /(lava|flowing_lava)/;
+// 半格高方块（台阶 slab / 楼梯 stairs）：可走上（0.5 格）也可穿过（身体空间在台阶上方）
 const HALF_HEIGHT_RE = /(slab|stair|stairs)$|^(slab|stairs)/;
-// 明确可站立的方块（有完整碰撞箱的实体方块）；未命中时按 boundingBox 判断
+
+// 明确可站立的实心方块（有完整碰撞箱）。未命中时按 boundingBox 兜底判断。
 const SOLID_HINTS = new Set([
   'grass_block', 'dirt', 'stone', 'cobblestone', 'andesite', 'granite', 'diorite',
   'sand', 'sandstone', 'gravel', 'clay', 'terracotta', 'white_terracotta',
@@ -38,8 +41,12 @@ const SOLID_HINTS = new Set([
   'mud', 'packed_mud', 'mud_bricks', 'mangrove_planks', 'mangrove_log',
   'crimson_planks', 'warped_planks', 'crimson_nylium', 'warped_nylium',
   'end_stone', 'purpur_block', 'purpur_pillar', 'prismarine', 'sea_lantern',
+  // 落叶/草径/耕地等常见可站地面
+  'dirt_path', 'grass_path', 'farmland', 'podzol', 'mycelium', 'moss_block',
+  'soul_sand', 'honey_block', 'snow_block', 'packed_ice', 'blue_ice', 'ice',
 ]);
-// 明确可穿过的方块（空气/非实体）
+
+// 明确可穿过的方块（空气/非实体/可穿越装饰）
 const PASSABLE_HINTS = new Set([
   'air', 'cave_air', 'void_air', 'grass', 'tall_grass', 'fern', 'large_fern',
   'dead_bush', 'poppy', 'dandelion', 'torch', 'wall_torch', 'redstone_torch',
@@ -50,16 +57,20 @@ const PASSABLE_HINTS = new Set([
 ]);
 
 function isLiquid(name) { return LIQUID_RE.test(name || ''); }
+function isLavaName(name) { return LAVA_RE.test(name || ''); }
 function isClimbable(name) { return name === 'ladder' || name === 'vine'; }
 
 /**
  * 解析方块为 world 可用的分类对象。
  * @param {object|null} block mineflayer block（或 null=未知/未加载）
- * @returns {{name:string, solid:boolean, passable:boolean, liquid:boolean, climbable:boolean, loaded:boolean}}
+ * @returns {{name:string, solid:boolean, passable:boolean, liquid:boolean, water:boolean,
+ *            climbable:boolean, loaded:boolean}}
  */
 function classify(block) {
   if (!block) {
-    return { name: null, solid: false, passable: true, liquid: false, climbable: false, loaded: false };
+    // 未加载/未知：保守判定——不可站、不可穿（配合 pathfinder 的 chunk 预检，
+    // 避免 A* 在空 chunk 上规划踩空路径）。
+    return { name: null, solid: false, passable: false, liquid: false, water: false, climbable: false, loaded: false };
   }
   const name = block.name || '';
   const bb = block.boundingBox || 'block';
@@ -81,25 +92,25 @@ function classify(block) {
       passable = true; // 未知类型默认可穿过（避免误判为墙）
     }
   }
-  // ⚠️ 2026-08-19：半格高方块（slab/stair）可站（canWalkOn）+可穿（canWalkThrough）——
-  // 覆盖上面的分类（slab/stair 的 boundingBox 是 non-full → 被归为 passable 不可站）。
-  // bot 走上 0.5 格台阶无需跳跃（TRAVERSE 直走自动迈上），身体空间在台阶上方可穿过。
+  // 半格高方块（slab/stair）可站 + 可穿——覆盖上面的分类。
   if (HALF_HEIGHT_RE.test(name)) {
     solid = true;
     passable = true;
   }
+  const liquid = isLiquid(name);
   return {
     name,
     solid,
     passable,
-    liquid: isLiquid(name),
+    liquid,
+    water: liquid && !isLavaName(name),
     climbable: isClimbable(name),
     loaded: true,
   };
 }
 
 /**
- * world 实例：绑定 bot，提供 blockAt / canWalkOn / canWalkThrough。
+ * world 实例：绑定 bot，提供 blockAt / canWalkOn / canWalkThrough 及落地/水体判定。
  * 带 LRU 缓存（同一坐标短时重复读取免 WS/实体查询开销）。
  */
 class World {
@@ -107,18 +118,25 @@ class World {
     this.bot = bot;
     this._cache = new Map();
     this._cacheMax = 4096;
+    // vec3 构造器延迟加载（避免顶层 require 失败影响纯 mock 测试）
+    this._Vec3 = null;
   }
 
   _key(x, y, z) { return x + ',' + y + ',' + z; }
 
   clearCache() { this._cache.clear(); }
 
+  _vec3(x, y, z) {
+    if (!this._Vec3) this._Vec3 = require('vec3');
+    return new this._Vec3(x, y, z);
+  }
+
   blockAt(x, y, z) {
     const key = this._key(x, y, z);
     if (this._cache.has(key)) return this._cache.get(key);
     let b = null;
     try {
-      b = this.bot.blockAt(new (require('vec3'))(x, y, z));
+      b = this.bot.blockAt(this._vec3(x, y, z));
     } catch (e) { /* 未加载/异常 */ }
     const c = classify(b);
     if (this._cache.size > this._cacheMax) this._cache.clear();
@@ -126,32 +144,62 @@ class World {
     return c;
   }
 
-  /** 目标格 (x,y,z) 的方块顶能否站立（站在该方块上） */
+  /** 方块名（无方块返回 null），供落地分类/伤害模型使用。 */
+  nameAt(x, y, z) { return this.blockAt(x, y, z).name; }
+
+  /** 目标格 (x,y,z) 的方块顶能否站立（站在该方块上）。未加载块保守返回 false。 */
   canWalkOn(x, y, z) {
     const b = this.blockAt(x, y, z);
-    // 2026-08-16 P0-1：未加载块保守判定——不再乐观放行（原 return true 会让 A*
-    // 在空 chunk 上规划踩空路径）。配合 pathfinder.js 走廊预检（确保路径区域
-    // chunk 已加载），正常路径仍可用；未加载区域强制不可走 → A* 绕开或 no_path
-    // → 由调用方等 chunk 后重试。
     if (!b.loaded) return false;
     return b.solid;
   }
 
-  /** 目标格 (x,y,z) 的方块能否穿过（身体/头空间） */
+  /** 目标格 (x,y,z) 的方块能否穿过（身体/头空间）。未加载块保守返回 false。 */
   canWalkThrough(x, y, z) {
     const b = this.blockAt(x, y, z);
     if (!b.loaded) return false;
     return b.passable;
   }
 
-  /** 完全可穿过（可跳跃通过；液体/爬行物不算） */
+  /** 完全可穿过（可跳跃通过；液体/攀爬物不算）。 */
   fullyPassable(x, y, z) {
     const b = this.blockAt(x, y, z);
-    if (!b.loaded) return true;
+    if (!b.loaded) return false;
     return b.passable && !b.liquid && !b.climbable;
   }
 
-  /** chunk 是否已加载（粗略：blockAt 有数据） */
+  /** 是否为水（非岩浆液体）。 */
+  isWater(x, y, z) {
+    const b = this.blockAt(x, y, z);
+    return b.loaded && b.water;
+  }
+
+  /** 是否为岩浆。 */
+  isLava(x, y, z) {
+    const b = this.blockAt(x, y, z);
+    return b.loaded && b.liquid && !b.water;
+  }
+
+  /** 是否为可攀爬（梯子/藤蔓）。 */
+  isClimbableAt(x, y, z) {
+    const b = this.blockAt(x, y, z);
+    return b.loaded && b.climbable;
+  }
+
+  /**
+   * 落地判定：跳跃/下落落点「脚下」是否可以承载身体。
+   * 实心地面直接可落；水面也可落（落水由专门的下落臂计费，不按实心落地算）。
+   * 岩浆不可落。
+   */
+  canLandOn(x, y, z) {
+    const b = this.blockAt(x, y, z);
+    if (!b.loaded) return false;
+    if (b.solid) return true;
+    if (b.water) return true;
+    return false;
+  }
+
+  /** chunk 是否已加载（粗略：blockAt 有数据）。 */
   isLoaded(x, z) {
     return this.blockAt(x, 0, z).loaded;
   }

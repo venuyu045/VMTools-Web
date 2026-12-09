@@ -24,6 +24,14 @@ function setupPathfinder(bot) {
   defaultMove.allow1by1towers = false;       // 禁止 1x1 柱子上爬
   defaultMove.allowFreeMotion = false;       // 不启用自由运动模式
 
+  // ── 安全下落（参考 UMPK FallDamageModel：安全下落 3 格）──
+  // mineflayer-pathfinder 默认 maxDropDown = 4（4 格实心地面会掉 1 心）；这里收紧为 3 格，
+  // 与 UMPK「普通地面 >3 格视为致命、拒绝规划」的口径一致，避免 bot 走下 4 格台阶掉血/摔死。
+  defaultMove.maxDropDown = 3;
+  // 落水不受 3 格限制：水吸收全部下落伤害（UMPK MaxFallHeightIntoWater=20），
+  // 允许寻路规划落水路径（否则跨水/掉水池场景会 no_path）。
+  defaultMove.infiniteLiquidDropdownDistance = true;
+
   // ── 可攀爬方块 ──
   // 默认情况下 pathfinder 自动检测梯子和藤蔓
 

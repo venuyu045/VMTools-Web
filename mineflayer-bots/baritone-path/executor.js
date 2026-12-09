@@ -1,63 +1,87 @@
 /**
- * executor.js — baritone PathExecutor 的 JS 版（逐 Movement 控制键执行）
+ * executor.js —— baritone / UMPK 风格移动执行器（逐 Movement 控制键执行）
  *
- * 每个 Movement 用 mineflayer 控制键模拟：
- *   - 先 lookAt 目标格（保证 forward 语义=朝目标），再按住 forward 前进
- *   - ASCEND / PARKOUR：水平接近目标时按 jump（跳跃爬升/跨隙）——解决「不会跳」
- *   - DESCEND / DOWNWARD：forward（自然下落/走下）
- *   - PILLAR / BRIDGE → 返回 needPlace 由调用方 scaffold 兜底
+ * 相比旧版的改进：
+ *   1) 明确区分移动种类：TRAVERSE / DIAGONAL（走）、ASCEND（跳上 1 格）、
+ *      PARKOUR（疾跑跳跨空隙）、DESCEND / FALL（走下悬崖/自由下落，可能多格）；
+ *   2) 疾跑跳（PARKOUR）改为「起跳即按住 jump+sprint+forward 连续小跳」，
+ *      修复旧版「到落点 2 格内才跳」导致起跳过晚跳不过空隙的问题；
+ *   3) 下落类（DESCEND/FALL）不再按普通走处理：朝向目标水平位置、必要时前进，
+ *      持续等待「落地且 y 到位」，按体积/下落距离给足超时；
+ *   4) 到位判定对下落类要求 onGround，避免半空误判；对走/跳类沿用旧版宽容判定
+ *      （格坐标一致或水平浮点距 <1.0，且 y 偏差≤1）。
  *
- * 2026-08-18 疾跑（用户需求：>5 格纯移动自动疾跑、接近目标转走路）：
- *   - executeMovement 接收 opts.sprint（由 pathfinder.js 按剩余路径段数计算）
- *   - sprint=true 时按住 sprint 键（配合 forward 疾跑）；false 走路
- *   - 侧移 strafe 时强制关 sprint（侧移不疾跑）
- *
- * 到位判定（每 50ms）：bot 脚格 = floor(position) 与目标格一致（水平），
- * 且 y 偏差 ≤1 → 下一段。（2026-08-15 P5：用格坐标而非浮点距离，防 0.707>0.6 误判）
+ * 每个 Movement 通过 mineflayer 控制键模拟：
+ *   - 先 lookAt 目标格（保证 forward 语义=朝目标）
+ *   - forward 前进；ASCEND/PARKOUR 按需 jump；sprint 由调用方按剩余路径决定
  */
 
 const { Vec3 } = require('vec3');
 
 const TICK_MS = 50;
-const MOVE_TIMEOUT_MS = 8000;   // 单段移动超时
-const ARRIVE_Y = 1.0;           // 垂直到位容差（格）
+const ARRIVE_Y = 1.0;          // 垂直到位容差（格）
+const HORIZONTAL_ARRIVE = 1.0; // 水平浮点到位容差（格）
 
+/** 读取 bot 脚部坐标（floor 为脚格，p* 为浮点坐标）。 */
 function botFoot(bot) {
   const p = bot.entity ? bot.entity.position : null;
   if (!p) return null;
   return { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z), px: p.x, py: p.y, pz: p.z };
 }
 
+function isOnGround(bot) {
+  try { return !!(bot.entity && bot.entity.onGround); } catch (e) { return false; }
+}
+
+/** 判断移动种类。 */
+function moveKind(mv) {
+  const n = String(mv.name || '');
+  if (n.startsWith('PILLAR') || n.startsWith('BRIDGE')) return 'place';
+  if (n.startsWith('PARKOUR')) return 'parkour';
+  if (n.startsWith('ASCEND')) return 'ascend';
+  if (n === 'FALL' || n.startsWith('DESCEND') || (mv.dy < 0)) return 'descend';
+  if (n.startsWith('DIAGONAL')) return 'diagonal';
+  return 'traverse';
+}
+
 /**
  * 执行一个 movement（阻塞直到到位/超时/失败）。
- * @param {object} opts { onLog?, sprint? } — sprint=true 疾跑（>5 格长距离）
+ * @param {object} opts { onLog?, sprint? }
  * @returns {{success:boolean, reason?:string, position?:object}}
  */
 async function executeMovement(bot, mv, opts = {}) {
   const { onLog, sprint = false } = opts;
   const log = (msg) => { if (onLog) onLog(msg); };
 
+  const kind = moveKind(mv);
   // 需要搭块的移动 → 交给调用方 scaffold 兜底
-  if (mv.name.startsWith('PILLAR') || mv.name.startsWith('BRIDGE')) {
+  if (kind === 'place') {
     return { success: false, reason: 'need_place:' + mv.name, position: botFoot(bot) };
   }
 
   const to = mv.to;
-  const isAscend = mv.dy > 0;
-  const isParkour = mv.name.startsWith('PARKOUR');
-  const isDescend = mv.dy < 0;
+  const startFoot = botFoot(bot);
+  if (!startFoot) return { success: false, reason: 'no_entity' };
+  const dropBlocks = startFoot.y - to.y;   // >0 表示下落
+  // 单段超时：基础 8s；下落类按格数放大（每格 0.35s，封顶 15s）
+  let MOVE_TIMEOUT_MS = 8000;
+  if (kind === 'descend' && dropBlocks > 1) {
+    MOVE_TIMEOUT_MS = Math.min(15000, 8000 + dropBlocks * 350);
+  }
 
-  // 1) 面向目标格（forward 语义=朝目标）
+  // 1) 面向目标格（forward 语义=朝目标）。下落类若目标就在正下方，则保持当前朝向。
+  const horizontalDist = Math.hypot((to.x + 0.5) - startFoot.px, (to.z + 0.5) - startFoot.pz);
   try {
-    const fromPos = bot.entity.position;
-    await bot.lookAt(new Vec3(to.x + 0.5, fromPos.y, to.z + 0.5));
-    await sleep(120);
+    if (horizontalDist > 0.6 || kind !== 'descend') {
+      await bot.lookAt(new Vec3(to.x + 0.5, startFoot.py, to.z + 0.5));
+      await sleep(120);
+    }
   } catch (e) { /* lookAt 失败继续 */ }
 
   let arrived = false;
   let lastPos = botFoot(bot);
   let stillMs = 0;
-  let strafeAttempts = 0; // 2026-08-16 P0-1：卡住时 strafe 侧移尝试次数
+  let strafeAttempts = 0;
   const start = Date.now();
 
   const ctrl = { forward: false, back: false, left: false, right: false, jump: false, sneak: false, sprint: false };
@@ -70,41 +94,53 @@ async function executeMovement(bot, mv, opts = {}) {
   };
 
   try {
-    // 2) 前进（+ 爬升/跳跃由接近度触发；长距离疾跑）
-    // ⚠️ 2026-08-18：爬升/跳跃段强制关疾跑（疾跑+跳跃易跳过头/撞墙错位）
-    setCtrl({ forward: true, sprint: !!sprint && !isAscend && !isParkour });
+    // 2) 初始控制键
+    if (kind === 'parkour') {
+      // 疾跑跳：从起跳即按住 jump+sprint+forward（连续小跳跨越空隙）。
+      // 若目标水平距离很近（<0.6，如原地起跳），只按 jump。
+      setCtrl({ forward: true, sprint: true, jump: true });
+    } else if (kind === 'descend') {
+      // 下落类：需要前进到目标列（走到边缘），但绝不跳跃
+      setCtrl({ forward: horizontalDist > 0.6, sprint: false, jump: false });
+    } else {
+      // 走/爬升：长距离疾跑（爬升段强制关疾跑防跳过头）
+      const allowSprint = !!sprint && kind !== 'ascend';
+      setCtrl({ forward: true, sprint: allowSprint });
+    }
 
     while (Date.now() - start < MOVE_TIMEOUT_MS) {
       await sleep(TICK_MS);
       const f = botFoot(bot);
       if (!f) continue;
-      // 到位判定（2026-08-18 放宽，吸收疾跑滑行）：格坐标一致 OR 水平浮点距离 ≤1.0
-      // ——疾跑惯性/转向会导致 bot 脚部落在目标格边缘外 0.3~0.8 格（floor 后差 1 格），
-      // 原严格格坐标判定 → 永不命中 → 来回振荡 → 单段 8s 超时（用户反馈 baritone 一直 timeout）。
-      // ⚠️ 2026-08-19 边界修复：浮点回退用 <1.0（排除相邻格中心恰好 1.0 的提前到位——
-      // 原 <=1.0 在 bot 已到相邻格中心时也成立，导致每段提前 1 格）。
-      const horizontalOK = (f.x === to.x && f.z === to.z)
-        || Math.hypot(f.px - (to.x + 0.5), f.pz - (to.z + 0.5)) < 1.0;
+
+      const hDistToTarget = Math.hypot(f.px - (to.x + 0.5), f.pz - (to.z + 0.5));
+      const horizontalOK = (f.x === to.x && f.z === to.z) || hDistToTarget < HORIZONTAL_ARRIVE;
       const yOK = Math.abs(f.py - to.y) <= ARRIVE_Y;
 
-      // 爬升/跳跃（2026-08-16 P0-1 增强）：提前量从 1.1 放宽到 2.0——bot 水平接近
-      // 目标时就开始持续跳（原到 1.1 格才跳，平台边缘/低台阶处起跳过晚易撞墙），
-      // 直到 y 到位；y 到位后停止跳跃（防连续跳过头）。
-      if (isAscend || isParkour) {
-        const hDist = Math.hypot(f.px - to.x, f.pz - to.z);
-        if (hDist < 2.0 && !yOK) {
+      if (kind === 'parkour' || kind === 'ascend') {
+        // 爬升/跳跃：水平接近目标时持续跳（提前量 2.0 格），y 到位后停跳
+        if (hDistToTarget < 2.0 && !yOK) {
           setCtrl({ jump: true });
         } else if (yOK) {
           setCtrl({ jump: false });
         }
       }
 
-      if (horizontalOK && yOK) { arrived = true; break; }
+      if (kind === 'descend') {
+        // 下落类：到达目标水平列后停止前进，避免冲出落点；等待落地
+        if (hDistToTarget < 0.7) {
+          setCtrl({ forward: false });
+        } else {
+          setCtrl({ forward: true, sprint: false });
+        }
+        // 到位需「水平接近 + y 到位 + 已落地」
+        if (horizontalOK && yOK && isOnGround(bot)) { arrived = true; break; }
+      } else {
+        if (horizontalOK && yOK) { arrived = true; break; }
+      }
 
-      // 卡住检测：2s 内位置几乎没变 → 先尝试 strafe 侧移一格（2026-08-16 P0-1：
-      // 原直接判失败；侧移可绕过前方 1 格阻挡/悬崖边缘，避免频繁重规划），
-      // 侧移仍无效（累计 2 次）才判失败。
-      if (lastPos) {
+      // 卡住检测（仅非下落类；下落类本身会出现「停住等落地」）
+      if (kind !== 'descend' && lastPos) {
         const moved = Math.hypot(f.px - lastPos.px, f.py - lastPos.py, f.pz - lastPos.pz);
         if (moved < 0.05) {
           stillMs += TICK_MS;
@@ -112,16 +148,15 @@ async function executeMovement(bot, mv, opts = {}) {
             if (strafeAttempts < 2) {
               strafeAttempts++;
               stillMs = 0;
-              // 朝目标方向的一侧尝试侧移 0.6s（left/right 交替），结束后恢复 forward
               const side = strafeAttempts % 2 === 1 ? 'left' : 'right';
               try {
-                setCtrl({ forward: false, [side]: true, sprint: false }); // 侧移不疾跑
+                setCtrl({ forward: false, [side]: true, sprint: false });
                 await sleep(600);
                 setCtrl({ forward: true, [side]: false, sprint: !!sprint });
               } catch (e) { /* 侧移失败忽略 */ }
               continue;
             }
-            break; // 侧移 2 次仍卡住 → 判失败
+            break;
           }
         } else {
           stillMs = 0;
@@ -141,4 +176,4 @@ async function executeMovement(bot, mv, opts = {}) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-module.exports = { executeMovement, botFoot };
+module.exports = { executeMovement, botFoot, moveKind };

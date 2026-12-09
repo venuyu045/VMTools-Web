@@ -1,4 +1,7 @@
-/** debug_ascend.js — 诊断 ASCEND_S 从 (-3212,69,5397) 出发的合法性 */
+/**
+ * debug_ascend.js —— 诊断 ASCEND_S 从 (-3212,69,5397) 出发的合法性（适配新版 expander API）
+ * 用法：node baritone-path/debug_ascend.js
+ */
 const { World } = require('./world');
 const { allMoves } = require('./moves');
 
@@ -29,14 +32,14 @@ console.log('canWalkThrough(-3211,71,5398):', w.canWalkThrough(-3211, 71, 5398))
 console.log('canWalkThrough(-3211,70,5397):', w.canWalkThrough(-3211, 70, 5397));
 console.log('canWalkThrough(-3211,71,5397):', w.canWalkThrough(-3211, 71, 5397));
 
-// 直接测 moves
+// 直接用 expander 测移动
 const moves = allMoves();
-for (const m of moves) {
-  if (m.name === 'TRAVERSE_E') console.log('TRAVERSE_E valid:', m.valid(w, -3212, 69, 5397, 0, 0));
-  if (m.name === 'ASCEND_S') console.log('ASCEND_S valid:', m.valid(w, -3212, 69, 5397, 0, 0));
-  if (m.name === 'ASCEND_E') console.log('ASCEND_E valid:', m.valid(w, -3212, 69, 5397, 0, 0));
-  if (m.name === 'ASCEND_SE') console.log('ASCEND_SE (should not exist)');
+function expandOf(name, x, y, z) {
+  const m = moves.find(mm => mm.name === name);
+  if (!m) return `(无 ${name})`;
+  return m.expand(w, x, y, z);
 }
-// TRAVERSE_E 后 ASCEND_S
-console.log('TRAVERSE_E→(-3211,69,5397) 后 ASCEND_S valid:',
-  moves.find(m => m.name === 'ASCEND_S').valid(w, -3211, 69, 5397, 0, 0));
+console.log('TRAVERSE_E @(-3212,69,5397):', expandOf('TRAVERSE_E', -3212, 69, 5397));
+console.log('ASCEND_S   @(-3212,69,5397):', expandOf('ASCEND_S', -3212, 69, 5397));
+console.log('ASCEND_E   @(-3212,69,5397):', expandOf('ASCEND_E', -3212, 69, 5397));
+console.log('TRAVERSE_E 后 ASCEND_S @(-3211,69,5397):', expandOf('ASCEND_S', -3211, 69, 5397));
