@@ -84,6 +84,17 @@ METHOD_FIND_BED = "find_bed"
 METHOD_SLEEP_AT = "sleep_at"
 METHOD_WAKE_UP = "wake_up"
 
+# ── 打印机（投影自动建造，2026-12-08）──────────────────────────────
+# 由 mf bot 进程内运行的 printer_engine 提供；后端通过下列方法载入投影/启停/查询。
+METHOD_PRINTER_LOAD_JOB = "printer_load_job"   # 载入投影目标（支持 begin/append/commit 分块）
+METHOD_PRINTER_START = "printer_start"         # 启动打印（后台运行）
+METHOD_PRINTER_PAUSE = "printer_pause"         # 暂停
+METHOD_PRINTER_RESUME = "printer_resume"       # 继续
+METHOD_PRINTER_STOP = "printer_stop"           # 停止
+METHOD_PRINTER_STATUS = "printer_status"       # 查询进度/状态
+METHOD_PRINTER_CONFIG = "printer_config"       # 运行时更新配置
+METHOD_PRINTER_UNLOAD = "printer_unload"       # 卸载任务
+
 # ── Event names pushed by the bot process ──
 EVENT_BOT_READY = "bot_ready"
 EVENT_BOT_SPAWNED = "bot_spawned"
@@ -100,6 +111,13 @@ EVENT_CONTAINER_OPENED = "container_opened"
 EVENT_CONTAINER_CLOSED = "container_closed"
 # 睡觉状态变化（2026-08-16：永昼插件；data={is_sleeping, time_of_day, dimension, position, event}）
 EVENT_SLEEP_STATE = "sleep_state"
+
+# 打印机事件（2026-12-08）
+EVENT_PRINTER_LOADED = "printer_loaded"                  # 任务载入完成 {jobId,total,bounds}
+EVENT_PRINTER_PROGRESS = "printer_progress"              # 进度 {jobId,state,total,done,remaining,failed,missing,bounds}
+EVENT_PRINTER_COMPLETED = "printer_completed"            # 完成（data=status）
+EVENT_PRINTER_MISSING_MATERIAL = "printer_missing_material"  # 缺料 {jobId,item,count}
+EVENT_PRINTER_ERROR = "printer_error"                    # 引擎异常 {jobId,error}
 
 # ── Default timeout ──
 

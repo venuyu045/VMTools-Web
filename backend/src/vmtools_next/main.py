@@ -38,6 +38,8 @@ from vmtools_next.api.routers.tasks import router as tasks_router
 from vmtools_next.api.routers.access import router as access_router
 from vmtools_next.api.routers.fashion import router as fashion_router
 from vmtools_next.api.routers.ping import router as ping_router
+# 2026-12-08 打印机（投影自动建造）控制面
+from vmtools_next.api.routers.printer import router as printer_router
 from vmtools_next.adapters.mcc.mcc_session_pool import MccSessionPool
 from vmtools_next.adapters.mineflayer.mineflayer_session_pool import MineflayerSessionPool
 from vmtools_next.core.task_engine import TaskEngine
@@ -584,6 +586,8 @@ def create_app() -> FastAPI:
     app.include_router(lixiangxiang_router)
     app.include_router(tasks_router)
     app.include_router(access_router)
+    # 打印机控制面（依赖 printer 插件已加载）
+    app.include_router(printer_router)
     # VMT_FASHION__ENABLED（docs/fashion-api.md §11）：默认开启；关闭后不挂载时装路由
     if config.fashion.enabled:
         app.include_router(fashion_router)

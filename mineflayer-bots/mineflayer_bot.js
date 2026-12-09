@@ -21,6 +21,8 @@ const { createChatHandlers } = require('./handlers/chat');
 const { createServuxHandlers } = require('./handlers/servux');
 const { createCombatHandlers } = require('./handlers/combat');
 const { createSleepHandlers } = require('./handlers/sleep');
+// 打印机插件模块（2026-12-08）：投影驱动的自动建造，逻辑移植自 litematica-printer(Hana)
+const { createPrinterHandlers } = require('./handlers/printer');
 const {
   createSuccessResponse,
   createErrorResponse,
@@ -146,6 +148,8 @@ async function createBotProcess(options) {
   let handlers = null;
   let statusTimer = null;
   let isStopping = false;
+  // 打印机引擎清理回调（断线/停止时停掉打印循环，防后台悬挂）
+  let printerCleanup = null;
 
   // ── 核心函数: 处理 WS 消息 ──
   function handleWsMessage(ws, raw) {
@@ -291,6 +295,8 @@ async function createBotProcess(options) {
       }
       console.log(`${ANSI.yellow}[bot] disconnected:${ANSI.reset}`, rs);
       broadcast(createEvent('bot_disconnected', { reason: String(rs) }));
+      // 断线时停掉打印机循环，避免后台继续对已失效的 bot 操作
+      if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
       // 游戏连接已断开：进程不退出会导致 Python 端 _watch_exit_loop 永远等不到
       // 退出码而无法自动重启（历史 bug：bot 卡在"假在线"状态）。这里延迟退出，
       // 让 Python 端进程管理器检测到退出后按 desired_state 自动重启（含退避）。
@@ -353,11 +359,23 @@ async function createBotProcess(options) {
       // ── 4. 创建 handlers 并注册 ──
       const servuxHandlers = createServuxHandlers(bot);
       servuxHandlers._register(); // 注册 custom_payload 监听
+      // 先各自建好 handler 对象：打印机需要复用 movement/blocks/inventory 的原语
+      const movementHandlers = createMovementHandlers(bot);
+      const blockHandlers = createBlockHandlers(bot);
+      const inventoryHandlers = createInventoryHandlers(bot, { broadcast, createEvent });
+      const printerHandlers = createPrinterHandlers(bot, {
+        blockHandlers,
+        inventoryHandlers,
+        movementHandlers,
+        broadcast,
+        createEvent,
+      });
+      printerCleanup = printerHandlers.cleanup;
       handlers = {
-        ...createMovementHandlers(bot),
-        ...createBlockHandlers(bot),
+        ...movementHandlers,
+        ...blockHandlers,
         // 传入 broadcast/createEvent：容器 windowOpen/Close 自动注册事件推给 Python 端
-        ...createInventoryHandlers(bot, { broadcast, createEvent }),
+        ...inventoryHandlers,
         ...createWorldHandlers(bot),
         ...createChatHandlers(bot),
         ...servuxHandlers,
@@ -365,6 +383,8 @@ async function createBotProcess(options) {
         ...createCombatHandlers(bot, { broadcast, createEvent }),
         // 睡觉 handler（永昼：夜晚自动睡觉跳过黑夜，2026-08-16）
         ...createSleepHandlers(bot, { broadcast, createEvent }),
+        // 打印机插件方法（printer_*）
+        ...printerHandlers.methods,
       };
 
       // 注册所有方法

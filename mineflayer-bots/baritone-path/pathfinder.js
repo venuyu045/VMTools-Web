@@ -125,7 +125,12 @@ async function pathTo(bot, goalX, goalY, goalZ, opts = {}) {
       }
       const mv = path[i];
       const remaining = path.length - i;
-      const shouldSprint = remaining > 8;
+      // 疾跑跳（PARKOUR）及其前一段必须 sprint：前一段加速建立满速初速，parkour 才能带速飞跃空隙。
+      // ⚠️ 实机验证 2026-12-09：短路径 remaining>8 恒 false → 全程不疾跑，parkour 从低速起跳
+      //    跳距仅 ~2.4 格，跨不过 2 格沟（差 ~0.3 格掉沟）。这里强制 parkour 前后 sprint。
+      const curIsParkour = String(mv.name).startsWith('PARKOUR');
+      const nextIsParkour = (i + 1 < path.length) && String(path[i + 1].name).startsWith('PARKOUR');
+      const shouldSprint = remaining > 8 || curIsParkour || nextIsParkour;
       log(`[baritone] 执行 ${i + 1}/${path.length} ${mv.name} → (${mv.to.x},${mv.to.y},${mv.to.z})${shouldSprint ? ' [sprint]' : ''}`);
 
       const r = await executeMovement(bot, mv, { onLog, sprint: shouldSprint });

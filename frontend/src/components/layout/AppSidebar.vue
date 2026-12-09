@@ -189,6 +189,7 @@ const navGroups: NavGroup[] = [
       { path: '/player-alerts', label: '上下线提醒', minRole: 2 },
       { path: '/warehouses', label: '仓库管理', minRole: 2 },
       { path: '/map-art-tasks', label: '地图画建造', minRole: 2 },
+      { path: '/printer', label: '打印任务', minRole: 2 },
       { path: '/logistics/waypoints', label: '物流管理', minRole: 2 },
       { path: '/monitor', label: '系统监控', minRole: 2 },
     ],

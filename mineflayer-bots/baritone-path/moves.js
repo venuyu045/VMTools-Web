@@ -111,6 +111,11 @@ function parkourValid(world, x, y, z, dx, dz, D, yDelta, opts) {
     const mx = x + stepX * i, mz = z + stepZ * i;
     if (!world.canWalkThrough(mx, y, mz)) return false;
     if (!world.canWalkThrough(mx, y + 1, mz)) return false;
+    // 关键：中间列必须是「真空隙」——脚下 (y-1) 不可站立。
+    // ⚠️ 实机验证 2026-12-09 发现：旧版只检查中间格脚/头可穿过，平地上 y-1 是实心地面
+    //   也能通过该检查 → A* 把平地直线规划成 PARKOUR 疾跑跳 → 执行时连续跳冲过目标掉沟。
+    //   真正的疾跑跳只应跨越「下方无落点」的空隙；平地应走 TRAVERSE。
+    if (world.canLandOn(mx, y - 1, mz)) return false;
   }
   // 起跳格上方空间（跳起需要）
   if (!world.canWalkThrough(x, y + 1, z) || !world.canWalkThrough(x, y + 2, z)) return false;

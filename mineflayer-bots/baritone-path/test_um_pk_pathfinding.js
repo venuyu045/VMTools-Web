@@ -123,8 +123,10 @@ function replaySanity(world, start, path) {
   const world = makeWorld({ blocks });
   const path = findPath(world, { x: 0, y: 69, z: 0 }, 20, 69, 0, 1);
   assert(path && path.length > 0, `绕墙找到路径 len=${path ? path.length : 0}`);
-  // 路径不得站到墙体内（x=10 且 z<=10 的墙柱内格）
-  const throughWall = path && path.some(m => m.to.x === 10 && m.to.z <= 10);
+  // 路径不得站到墙体内（墙实际范围：x=10, y=69..72, z=-5..10，见上方 fillBox）。
+  // ⚠️ 原断言只判 x===10 && z<=10，未校验 y 且 z 下界错误，会把墙外北侧 z=-6（y=68，
+  //    低于墙底）误判为「穿墙」。修正为精确的墙体包围盒判定。
+  const throughWall = path && path.some(m => m.to.x === 10 && m.to.y >= 69 && m.to.y <= 72 && m.to.z >= -5 && m.to.z <= 10);
   assert(!throughWall, '绕墙路径未穿过墙体');
 }
 

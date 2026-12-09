@@ -72,6 +72,15 @@ METHOD_MOVE_TO,
     METHOD_FIND_BED,
     METHOD_SLEEP_AT,
     METHOD_WAKE_UP,
+    # 2026-12-08 打印机（投影自动建造）
+    METHOD_PRINTER_LOAD_JOB,
+    METHOD_PRINTER_START,
+    METHOD_PRINTER_PAUSE,
+    METHOD_PRINTER_RESUME,
+    METHOD_PRINTER_STOP,
+    METHOD_PRINTER_STATUS,
+    METHOD_PRINTER_CONFIG,
+    METHOD_PRINTER_UNLOAD,
     DEFAULT_CMD_TIMEOUT,
     MOVE_TIMEOUT,
     CONTAINER_TIMEOUT,
@@ -340,6 +349,52 @@ class MineflayerBridgeClient(AbstractBotAgent):
             "x": x, "y": y, "z": z, "face": face,
             "trust_down": trust_down,
         }, timeout=DEFAULT_CMD_TIMEOUT)
+
+    # ── 打印机（投影自动建造，2026-12-08）────────────────────────────
+    async def printer_load_job(self, targets=None, name: str = "printer-job",
+                               begin: bool = False, append: bool = False,
+                               commit: bool = True, config: dict = None,
+                               timeout: float = 120.0) -> dict:
+        """载入投影目标。大投影可分块：首块 begin=True，中间块 append=True，
+        最后一块 commit=True（只有 commit 时才真正生效）。
+
+        targets 元素：{x,y,z,block,item?,state?} 或 [x,y,z,block,state?,item?]。
+        """
+        params = {
+            "name": name,
+            "begin": begin,
+            "append": append,
+            "commit": commit,
+        }
+        if targets is not None:
+            params["targets"] = targets
+        if config is not None:
+            params["config"] = config
+        return await self._send_request(METHOD_PRINTER_LOAD_JOB, params, timeout=timeout)
+
+    async def printer_start(self, config: dict = None) -> dict:
+        params = {}
+        if config is not None:
+            params["config"] = config
+        return await self._send_request(METHOD_PRINTER_START, params, timeout=60.0)
+
+    async def printer_pause(self) -> dict:
+        return await self._send_request(METHOD_PRINTER_PAUSE, {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_resume(self) -> dict:
+        return await self._send_request(METHOD_PRINTER_RESUME, {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_stop(self) -> dict:
+        return await self._send_request(METHOD_PRINTER_STOP, {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_status(self) -> dict:
+        return await self._send_request(METHOD_PRINTER_STATUS, {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_config(self, config: dict) -> dict:
+        return await self._send_request(METHOD_PRINTER_CONFIG, {"config": config}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_unload(self) -> dict:
+        return await self._send_request(METHOD_PRINTER_UNLOAD, {}, timeout=DEFAULT_CMD_TIMEOUT)
 
     async def dig_block(self, x: int, y: int, z: int) -> dict:
         return await self._send_request(METHOD_DIG_BLOCK, {

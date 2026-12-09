@@ -96,8 +96,10 @@ async function executeMovement(bot, mv, opts = {}) {
   try {
     // 2) 初始控制键
     if (kind === 'parkour') {
-      // 疾跑跳：从起跳即按住 jump+sprint+forward（连续小跳跨越空隙）。
-      // 若目标水平距离很近（<0.6，如原地起跳），只按 jump。
+      // 疾跑跳：起跳即按住 jump+sprint+forward（连续小跳）。
+      // 实机验证 2026-12-09：静止/低速起跳跳距约 2.4 格，可稳定跨越 1 格空隙（需水平 2 格位移）；
+      // 跨 ≥2 格空隙需要满速疾跑（约 3 格助跑），而本分段执行器每段收尾会清空控制键与速度，
+      // parkour 段从静止起跳助跑不足，故 D=3（跨 2 格）在真实环境不可靠（已知限制，见报告）。
       setCtrl({ forward: true, sprint: true, jump: true });
     } else if (kind === 'descend') {
       // 下落类：需要前进到目标列（走到边缘），但绝不跳跃
@@ -115,16 +117,23 @@ async function executeMovement(bot, mv, opts = {}) {
 
       const hDistToTarget = Math.hypot(f.px - (to.x + 0.5), f.pz - (to.z + 0.5));
       const horizontalOK = (f.x === to.x && f.z === to.z) || hDistToTarget < HORIZONTAL_ARRIVE;
-      const yOK = Math.abs(f.py - to.y) <= ARRIVE_Y;
+      // 爬升类目标比当前高 1 格：若沿用 ARRIVE_Y=1.0，脚 y 与目标 y 天然差 1 会被误判「已到位」，
+      // 导致不跳/停住（实机验证 2026-12-09：上 1 格台阶超时卡住）。爬升类收紧到 0.5。
+      const yTol = kind === 'ascend' ? 0.5 : ARRIVE_Y;
+      const yOK = Math.abs(f.py - to.y) <= yTol;
 
-      if (kind === 'parkour' || kind === 'ascend') {
-        // 爬升/跳跃：水平接近目标时持续跳（提前量 2.0 格），y 到位后停跳
-        if (hDistToTarget < 2.0 && !yOK) {
-          setCtrl({ jump: true });
+      if (kind === 'ascend') {
+        // 爬升 1 格：始终前进；接近目标且尚未跳上去时保持 jump，跳上去后停跳。
+        // ⚠️ setCtrl 会把未指定的键重置为 false，所以这里必须显式带 forward:true，
+        //    否则一按 jump 就把 forward 关掉 → 原地跳不前进 → 永远上不去（实机验证 2026-12-09）。
+        if (hDistToTarget < 1.5 && !yOK) {
+          setCtrl({ forward: true, sprint: false, jump: true });
         } else if (yOK) {
-          setCtrl({ jump: false });
+          setCtrl({ forward: true, sprint: false, jump: false });
         }
       }
+      // parkour：保持初始 setCtrl({forward:true,sprint:true,jump:true}) 的连续跳，
+      // 循环内不重置（否则 yOK 一满足就关掉 forward 导致停在沟边/掉沟）。
 
       if (kind === 'descend') {
         // 下落类：到达目标水平列后停止前进，避免冲出落点；等待落地
@@ -134,6 +143,9 @@ async function executeMovement(bot, mv, opts = {}) {
           setCtrl({ forward: true, sprint: false });
         }
         // 到位需「水平接近 + y 到位 + 已落地」
+        if (horizontalOK && yOK && isOnGround(bot)) { arrived = true; break; }
+      } else if (kind === 'parkour') {
+        // 疾跑跳跨越：必须落到对岸且已落地才算到位（避免半空经过目标上方误判）
         if (horizontalOK && yOK && isOnGround(bot)) { arrived = true; break; }
       } else {
         if (horizontalOK && yOK) { arrived = true; break; }
