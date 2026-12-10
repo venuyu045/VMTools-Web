@@ -51,13 +51,7 @@ function createSleepHandlers(bot, ctx = {}) {
       bot._client.on('update_time', (pkt) => {
         try {
           if (pkt && Array.isArray(pkt.clockUpdates) && bot.time) {
-            // 诊断日志（首次观察真实时钟内容，确认后移除）
-            const clocks = pkt.clockUpdates.map(c => ({
-              id: c.id,
-              tt: typeof c.totalTicks === 'bigint' ? c.totalTicks.toString() : String(c.totalTicks),
-              rate: c.rate,
-            }));
-            console.log(`[update_time] age=${JSON.stringify(pkt.age)} clocks=${JSON.stringify(clocks)}`);
+            // 2026-12-10：移除逐包诊断日志（服务器 update_time 高频下发会刷屏）；时间修正逻辑保留
             // 世界时钟：优先 id=0，否则第一个
             const clock = pkt.clockUpdates.find(c => c.id === 0) || pkt.clockUpdates[0];
             if (clock && clock.totalTicks != null) {
