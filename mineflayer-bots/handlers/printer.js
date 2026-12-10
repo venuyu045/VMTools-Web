@@ -64,6 +64,10 @@ function createPrinterHandlers(bot, deps = {}) {
     if ('verifyTimeoutMs' in c) c.verifyTimeoutMs = clampInt(c.verifyTimeoutMs, 1, 5000, 300);
     if ('stallTimeoutMs' in c) c.stallTimeoutMs = clampInt(c.stallTimeoutMs, 0, 600000, 20000);
     if ('stallAction' in c) c.stallAction = (c.stallAction === 'skip' ? 'skip' : 'fail');
+    if ('stairFacingMode' in c) c.stairFacingMode = (c.stairFacingMode === 'stand' ? 'stand' : 'none');
+    if ('stairMoveTimeoutMs' in c) c.stairMoveTimeoutMs = clampInt(c.stairMoveTimeoutMs, 100, 60000, 4000);
+    if ('stairSettleMs' in c) c.stairSettleMs = clampInt(c.stairSettleMs, 0, 5000, 120);
+    if ('assumeMoveAvailable' in c) c.assumeMoveAvailable = !!c.assumeMoveAvailable;
     if ('reconcileOnStart' in c) c.reconcileOnStart = !!c.reconcileOnStart;
     if ('autoAdvance' in c) c.autoAdvance = !!c.autoAdvance;
     if ('allowReplace' in c) c.allowReplace = !!c.allowReplace;

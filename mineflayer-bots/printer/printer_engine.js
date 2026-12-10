@@ -70,6 +70,15 @@ const DEFAULT_OPTIONS = {
   stateMismatchMax: 4,
   // 是否用玩家朝向(yaw)控制楼梯等方块的朝向；关闭则 face=AUTO、朝向不保证（更快但准确率低，作对照用）
   controlFacing: true,
+  // 楼梯朝向策略：'none'（默认，保持旧行为）| 'stand'（站位策略：移到目标朝向的背面同高，
+  // 再 lookAt 放置，使放置瞬间 yaw=目标朝向 → stairs facing 正确）。不改旧行为，需显式开启。
+  stairFacingMode: 'none',
+  // 站位策略下单次移动的超时（ms）
+  stairMoveTimeoutMs: 4000,
+  // 站位到位后、放置前的稳定等待（ms），等 yaw/位置同步
+  stairSettleMs: 120,
+  // R2：显式假定移动原语可用（测试/自定义移动用）。默认 false 时按 bot.pathfinder 是否就绪判断。
+  assumeMoveAvailable: false,
   // 停滞超时（ms）：任务仍在 running 但「done/skipped/failed 计数」长时间无变化（如只剩
   // bot 自身站位格、或唯一剩余目标长期不可达）时触发收尾，避免永久 running。0 = 关闭。
   stallTimeoutMs: 20000,
@@ -147,6 +156,7 @@ class PrinterEngine {
     // 停滞超时检测：进度签名（done+skipped+failed）与最后一次变化的时间
     this._stallSig = -1;
     this._stallRefAt = 0;
+    this._standFallbackWarned = false;
     // 主循环是否在运行。避免用「Promise 是否 settled」判断（Node 无法直接查），
     // 修复「第一次任务完成后 _loopPromise 未置空 → 第二次 start 不再启动循环 → done 永远 0」。
     this._loopRunning = false;
@@ -176,6 +186,7 @@ class PrinterEngine {
     this._loopRunning = false;
     this._stallSig = -1;
     this._stallRefAt = 0;
+    this._standFallbackWarned = false;
 
     for (const [key, t] of job.targets.entries()) {
       this.remaining.set(key, t);
@@ -367,6 +378,45 @@ class PrinterEngine {
     return t.x === fx && t.z === fz && (t.y === fy || t.y === fy + 1);
   }
 
+  /**
+   * 计算楼梯「站位策略」的站位格：目标朝向的背面同高。
+   * 要朝东(facing=east)→站目标西侧；朝西→东侧；朝南→北侧；朝北→南侧。
+   * @returns {{x:number,y:number,z:number}|null}
+   */
+  _stairStandCell(t) {
+    const f = t && t.state && t.state.facing;
+    const DIR = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
+    const d = DIR[f];
+    if (!d) return null;
+    return { x: t.x - d[0], y: t.y, z: t.z - d[1] };
+  }
+
+  /** R2：是否有可用移动原语（生产 = bot.pathfinder 就绪；测试/自定义可用 assumeMoveAvailable 覆盖） */
+  _standMoveAvailable() {
+    if (this.opts.assumeMoveAvailable) return true;
+    if (!this.io || typeof this.io.moveTo !== 'function') return false;
+    const pf = this.bot && this.bot.pathfinder;
+    return !!(pf && typeof pf.setGoal === 'function');
+  }
+
+  /**
+   * R1：校验站位格是否可站——脚下实心、脚/头位可穿过(非实心)、且不是其它待放目标格。
+   * 不满足则不应进入站位策略（回退为非站位 best-effort，避免移动失败后 20s stall）。
+   */
+  _stairStandCellValid(stand, target) {
+    if (!stand) return false;
+    if (target && stand.x === target.x && stand.z === target.z && stand.y === target.y) return false;
+    const feet = this._readBlock(stand.x, stand.y, stand.z);
+    const head = this._readBlock(stand.x, stand.y + 1, stand.z);
+    const ground = this._readBlock(stand.x, stand.y - 1, stand.z);
+    if (!this._isPassable(feet.name)) return false;   // 脚位必须可穿过（非实心）
+    if (!this._isPassable(head.name)) return false;   // 头位必须可穿过
+    if (this._isPassable(ground.name)) return false;  // 脚下必须是实心（非空气/非可穿过）
+    // 不落在其它尚未完成的目标格（含本目标自身，已在上面挡掉）
+    if (this.remaining.has(positionKey(stand.x, stand.y, stand.z))) return false;
+    return true;
+  }
+
   /** 执行一个 tick，返回本 tick 有效放置数 */
   async _tick() {
     if (!this.bot || !this.bot.entity || !this.bot.entity.position) return 0;
@@ -496,6 +546,18 @@ class PrinterEngine {
     const t = cand.target;
     const key = t.key;
 
+    // 0) R2：站位模式依赖可用的移动原语（生产 = bot.pathfinder）。若不可用 → 自动回退 none 并 warn 一次，
+    //    避免「无 pathfinder 时全部楼梯 20s stall→fail」。
+    if (this.opts.stairFacingMode === 'stand' && !this._standMoveAvailable()) {
+      this.opts.stairFacingMode = 'none';
+      if (!this._standFallbackWarned) {
+        this._standFallbackWarned = true;
+        const msg = 'stairFacingMode=stand 但无可用的移动原语(bot.pathfinder/move)，已自动回退 none';
+        try { console.warn('[printer] ' + msg); } catch (e) { /* ignore */ }
+        this.io.emit && this.io.emit('printer_warn', { jobId: this.jobId, warn: 'stairFacingFallbackNoMove', message: msg });
+      }
+    }
+
     // 1) 下落方块支撑检查（对齐 mod FALLING_CHECK：下方为空气/液体 → 跳过，不热重试）
     if (isFallingBlockName(t.block)) {
       const below = this._readBlock(t.x, t.y - 1, t.z);
@@ -563,6 +625,29 @@ class PrinterEngine {
     // 对照/规避开关：关闭 controlFacing 时楼梯退回旧行为（AUTO 选面、不转头、不保证朝向）
     if (this.opts.controlFacing === false && isStairBlock(t.block)) {
       plan.face = 'AUTO'; plan.lookYaw = null; plan.lookPitch = null;
+    }
+    // 4.1) 楼梯「站位策略」（stairFacingMode='stand'）：楼梯 facing=放置瞬间玩家 yaw；
+    //   常规 place_block 会 lookAt(目标) 覆盖 yaw。这里先把 bot 移到「目标朝向的背面同高」
+    //   （朝东→站目标西侧…），再让 place_block 的 lookAt 从该侧瞄准目标——此时水平朝向恰为
+    //   目标 facing，服务器也因真实瞄准而接受命中；half 仍由点击面控制（bottom→UP / top→DOWN）。
+    if (this.opts.stairFacingMode === 'stand' && isStairBlock(t.block) && t.state && t.state.facing) {
+      const stand = this._stairStandCell(t);
+      // R1：站位格需可站（脚下实心/身位可穿/非其它待放目标）；不满足则回退非站位 best-effort
+      if (stand && this._stairStandCellValid(stand, t) && this.bot && this.bot.entity && this.bot.entity.position) {
+        const p = this.bot.entity.position;
+        const near = Math.abs(p.x - (stand.x + 0.5)) < 0.9
+          && Math.abs(p.z - (stand.z + 0.5)) < 0.9
+          && Math.abs(p.y - stand.y) < 1.8;
+        if (!near) {
+          const mv = this.io.moveTo
+            ? await this.io.moveTo({ x: stand.x, y: stand.y, z: stand.z, max_offset: 1, timeout_ms: this.opts.stairMoveTimeoutMs || 4000 })
+            : { success: false, error: 'no moveTo' };
+          if (!mv || !mv.success) { this._setCooldown(key, this.opts.failCooldownMs); return false; }
+          await sleep(this.opts.stairSettleMs == null ? 120 : this.opts.stairSettleMs);
+        }
+        plan.face = (t.state.half === 'top') ? 'DOWN' : 'UP';
+        plan.lookYaw = null; plan.lookPitch = null; // 交给 place_block 的 lookAt 决定水平朝向
+      }
     }
     // 楼梯等朝向类若解析出 yaw，先转头使放置时玩家朝向决定方块 FACING
     if (plan.lookYaw !== null && plan.lookYaw !== undefined && this.bot && typeof this.bot.look === 'function') {

@@ -456,6 +456,123 @@ async function testCase(name, fn) {
     assert.strictEqual((world.get('1,64,0') || {}).name, 'stone', '正常格应已放置');
   });
 
+  // ── T17：站位策略控制楼梯 facing（东西南北四朝向） ──
+  await testCase('T17 站位策略控制楼梯 facing（四朝向）', async () => {
+    const cases = [
+      { facing: 'east', stand: { x: -1, y: 64, z: 0 } },
+      { facing: 'west', stand: { x: 1, y: 64, z: 0 } },
+      { facing: 'south', stand: { x: 0, y: 64, z: -1 } },
+      { facing: 'north', stand: { x: 0, y: 64, z: 1 } },
+    ];
+    for (const c of cases) {
+      const world = makeWorld({});
+      // R1：站位格脚下需实心——为每个 case 的站位格下方放石头
+      world.set(`${c.stand.x},${c.stand.y - 1},${c.stand.z}`, { name: 'stone', props: {} });
+      const log = [];
+      const target = { x: 0, y: 64, z: 0 };
+      const botPos = { x: 5, y: 64, z: 0 };
+      const dirToFacing = (dx, dz) => {
+        if (Math.abs(dx) >= Math.abs(dz)) return dx > 0 ? 'east' : 'west';
+        return dz > 0 ? 'south' : 'north';
+      };
+      const stateFn = (face) => {
+        // 用格坐标（feet 中心=格+0.5）计算从 bot 指向目标的水平方向
+        const dx = target.x - botPos.x;
+        const dz = target.z - botPos.z;
+        return { half: face === 'DOWN' ? 'top' : 'bottom', facing: dirToFacing(dx, dz) };
+      };
+      const io = makeIo(world, new Set(['oak_stairs']), log, stateFn);
+      io.moveTo = async ({ x, y, z }) => { botPos.x = x; botPos.y = y; botPos.z = z; log.push({ move: { x, y, z } }); return { success: true }; };
+      const bot = { entity: { position: botPos } };
+      const job = new PrinterJob('T17-' + c.facing);
+      job.addTargets([[0, 64, 0, 'minecraft:oak_stairs', { facing: c.facing, half: 'bottom' }]]);
+      job.finalize();
+      const engine = new PrinterEngine(bot, io, {
+        range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, tickIntervalMs: 5, stairFacingMode: 'stand', stairSettleMs: 0,
+        assumeMoveAvailable: true,
+      });
+      engine.loadJob(job);
+      const s = await runUntilComplete(engine, 3000);
+      const place = log.find((x) => x.block);
+      const mv = log.find((x) => x.move);
+      assert.ok(mv, `[${c.facing}] 应发生站位移动`);
+      assert.deepStrictEqual(mv.move, c.stand, `[${c.facing}] 站位应为背面同高 ${JSON.stringify(c.stand)}，实际 ${JSON.stringify(mv.move)}`);
+      assert.strictEqual(place.face, 'UP', `[${c.facing}] bottom 楼梯点 UP`);
+      assert.strictEqual((world.get('0,64,0') || {}).props.facing, c.facing, `[${c.facing}] 实际 facing`);
+      assert.strictEqual(s.done, 1, `[${c.facing}] 应完成`);
+    }
+  });
+
+  // ── T18：站位策略控制楼梯 facing（half=top，face=DOWN，四朝向） ──
+  await testCase('T18 站位策略控制楼梯 facing（top 四朝向）', async () => {
+    const cases = [
+      { facing: 'east', stand: { x: -1, y: 65, z: 0 } },
+      { facing: 'west', stand: { x: 1, y: 65, z: 0 } },
+      { facing: 'south', stand: { x: 0, y: 65, z: -1 } },
+      { facing: 'north', stand: { x: 0, y: 65, z: 1 } },
+    ];
+    for (const c of cases) {
+      const world = makeWorld({});
+      world.set(`${c.stand.x},${c.stand.y - 1},${c.stand.z}`, { name: 'stone', props: {} }); // 站位脚下实心
+      const log = [];
+      const target = { x: 0, y: 65, z: 0 };
+      const botPos = { x: 5, y: 65, z: 0 };
+      const dirToFacing = (dx, dz) => {
+        if (Math.abs(dx) >= Math.abs(dz)) return dx > 0 ? 'east' : 'west';
+        return dz > 0 ? 'south' : 'north';
+      };
+      const stateFn = (face) => {
+        const dx = target.x - botPos.x;
+        const dz = target.z - botPos.z;
+        return { half: face === 'DOWN' ? 'top' : 'bottom', facing: dirToFacing(dx, dz) };
+      };
+      const io = makeIo(world, new Set(['oak_stairs']), log, stateFn);
+      io.moveTo = async ({ x, y, z }) => { botPos.x = x; botPos.y = y; botPos.z = z; log.push({ move: { x, y, z } }); return { success: true }; };
+      const bot = { entity: { position: botPos } };
+      const job = new PrinterJob('T18-' + c.facing);
+      job.addTargets([[0, 65, 0, 'minecraft:oak_stairs', { facing: c.facing, half: 'top' }]]);
+      job.finalize();
+      const engine = new PrinterEngine(bot, io, {
+        range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, tickIntervalMs: 5, stairFacingMode: 'stand', stairSettleMs: 0,
+        assumeMoveAvailable: true,
+      });
+      engine.loadJob(job);
+      const s = await runUntilComplete(engine, 3000);
+      const place = log.find((x) => x.block);
+      const mv = log.find((x) => x.move);
+      assert.ok(mv, `[${c.facing}] top 应发生站位移动`);
+      assert.deepStrictEqual(mv.move, c.stand, `[${c.facing}] top 站位 ${JSON.stringify(c.stand)}，实际 ${JSON.stringify(mv.move)}`);
+      assert.strictEqual(place.face, 'DOWN', `[${c.facing}] top 楼梯点 DOWN`);
+      assert.strictEqual((world.get('0,65,0') || {}).props.half, 'top', `[${c.facing}] half 应为 top`);
+      assert.strictEqual((world.get('0,65,0') || {}).props.facing, c.facing, `[${c.facing}] facing`);
+      assert.strictEqual(s.done, 1, `[${c.facing}] 应完成`);
+    }
+  });
+
+  // ── T19：R2 无移动原语时自动回退 stairFacingMode=none 并 warn 一次（不卡死/不误 fail） ──
+  await testCase('T19 无 pathfinder → 自动回退 none 并 warn 一次', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['oak_stairs']), log); // 有 moveTo 原语但 bot 无 pathfinder
+    const bot = { entity: { position: { x: 5, y: 64, z: 0 } } }; // 无 pathfinder
+    const job = new PrinterJob('T19');
+    job.addTargets([[0, 64, 0, 'minecraft:oak_stairs']]); // 无 state，回退后 AUTO 即可放上
+    job.finalize();
+    const engine = new PrinterEngine(bot, io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5, stairFacingMode: 'stand', assumeMoveAvailable: false,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 1, '回退 none 后应正常放上（不误 fail）');
+    assert.strictEqual(s.state, 'completed', '应完成，实际 ' + s.state);
+    assert.strictEqual(engine.opts.stairFacingMode, 'none', '应已回退为 none');
+    const warns = log.filter((e) => e && e.event === 'printer_warn');
+    assert.strictEqual(warns.length, 1, '应只 warn 一次，实际 ' + warns.length);
+  });
+
   // ── 汇总 ──
   const failed = results.filter((r) => !r.ok);
   console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`);
