@@ -10,6 +10,10 @@
 
 const { Vec3 } = require('vec3');
 
+// 2026-12-10(B2 补充)：box 扫描的默认单元格上限（≈1e6 格）。超过即按 section 分片并截断告警，
+// 避免超大 zone 一次遍历海量坐标拖垮事件循环 / 长时间无响应。可按调用参数 max_cells 覆盖。
+const DEFAULT_BOX_MAX_CELLS = 1000000;
+
 // 放置面的方向向量映射
 const FACE_VECTORS = {
   'DOWN':  new Vec3(0, -1, 0),
@@ -396,7 +400,8 @@ function createBlockHandlers(bot) {
   //   2) box：显式 box_min_x/box_max_x/... 按给定范围遍历（适合 zone 已知场景，
   //      避免绕 bot 中心遍历大量无关区块）。max_count 默认 500000，支持超大仓库。
   function scan_nearby_blocks({ radius = 16, max_count = 500000, matching = null,
-                                 box_min_x, box_max_x, box_min_y, box_max_y, box_min_z, box_max_z } = {}) {
+                                 box_min_x, box_max_x, box_min_y, box_max_y, box_min_z, box_max_z,
+                                 max_cells = null } = {}) {
     try {
       if (!bot.entity) {
         return { success: false, error: 'Bot not spawned' };
@@ -425,6 +430,69 @@ function createBlockHandlers(bot) {
         if (names.length > 0) {
           matchSet = new Set(names.map(n => String(n).includes(':') ? String(n).split(':')[1] : n));
         }
+      }
+
+      // 2026-12-10(B2 修复)：box 精确扫描分支——直接用 bot.blockAt 逐坐标判定，
+      // **不依赖 getColumn/palette 预过滤**。原因：ViaProxy(26.1↔26.3) 下
+      // `bot.world.getColumn()` 返回的 section palette 与实际方块不一致（palette 可能
+      // 不含 chest 而该坐标 blockAt 实为 chest），导致原 palette 预过滤把含容器的 section
+      // 整段跳过 → 发现 count=0。而 `bot.blockAt` 在本环境（26.1/Via 与 26.3）实测可靠
+      // （chest→stateId 3988、barrel→20743 均正确），故 box 扫描按坐标直接读方块名即可。
+      if (box_min_x !== undefined) {
+        // 2026-12-10(B2 补充·大 zone 保护)：box 逐坐标 blockAt 后，超大仓库/zone 一次遍历
+        // 过多坐标会拖慢事件循环。按 **16×16×16 section 分片** 逐片处理，并施加「单元格
+        // 上限 max_cells」（默认 DEFAULT_BOX_MAX_CELLS）保护：超过上限即停止并 truncated=true
+        // 告警（超限跳过而非无界遍历）。小 zone 仍按原逐坐标语义完整扫描。
+        const MAX_CELLS = (typeof max_cells === 'number' && max_cells > 0)
+          ? Math.floor(max_cells) : DEFAULT_BOX_MAX_CELLS;
+        const dx = maxX - minX + 1, dy = maxY - minY + 1, dz = maxZ - minZ + 1;
+        const totalCells = dx * dy * dz;
+        const boxBlocks = [];
+        let scannedCells = 0;
+        let truncated = false;
+        let shards = 0;
+        outer:
+        for (let sy = minY; sy <= maxY; sy += 16) {
+          const ey = Math.min(sy + 15, maxY);
+          for (let sz = minZ; sz <= maxZ; sz += 16) {
+            const ez = Math.min(sz + 15, maxZ);
+            for (let sx = minX; sx <= maxX; sx += 16) {
+              const ex = Math.min(sx + 15, maxX);
+              const shardCells = (ex - sx + 1) * (ey - sy + 1) * (ez - sz + 1);
+              // 单元格上限：本片会超限则停止（至少处理完一片，避免 0 进度）
+              if (scannedCells > 0 && scannedCells + shardCells > MAX_CELLS) {
+                truncated = true;
+                break outer;
+              }
+              shards++;
+              for (let wy = sy; wy <= ey; wy++) {
+                for (let wz = sz; wz <= ez; wz++) {
+                  for (let wx = sx; wx <= ex; wx++) {
+                    if (boxBlocks.length >= max_count) { truncated = truncated || (totalCells > scannedCells + 1); break outer; }
+                    scannedCells++;
+                    let blk = null;
+                    try { blk = bot.blockAt(new Vec3(wx, wy, wz)); } catch (e) { blk = null; }
+                    if (!blk || blk.type === 0 || !blk.name || blk.name === 'air' || blk.name === 'cave_air' || blk.name === 'void_air') continue;
+                    const bname = String(blk.name);
+                    const bbase = bname.includes(':') ? bname.split(':')[1] : bname;
+                    if (matchSet && !matchSet.has(bbase)) continue;
+                    boxBlocks.push({ x: wx, y: wy, z: wz, name: blk.name, type: blk.type });
+                  }
+                }
+              }
+            }
+          }
+        }
+        const sharded = totalCells > 4096;  // 大于一个 section 即按 section 分片处理
+        if (truncated) {
+          console.warn(`[scan_nearby] box 超单元格上限：已扫描 ${scannedCells}/${totalCells} 格 (max_cells=${MAX_CELLS})，结果可能不完整，建议缩小 zone 或分区扫描`);
+        }
+        return {
+          success: true, count: boxBlocks.length, blocks: boxBlocks,
+          sharded, truncated, shards,
+          scanned_cells: scannedCells, total_cells: totalCells, max_cells: MAX_CELLS,
+          warning: truncated ? `box 超单元格上限 ${MAX_CELLS}，已截断至 ${scannedCells}/${totalCells} 格` : null,
+        };
       }
 
       const registry = bot.registry || {};

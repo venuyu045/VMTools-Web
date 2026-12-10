@@ -26,6 +26,21 @@ from vmtools_next.adapters.mineflayer.mineflayer_client import MineflayerError
 router = APIRouter(prefix="/api/mcc-bots", tags=["mcc-bots"])
 
 
+def _pick_connect_port(inst, engine: str, fallback_port):
+    """2026-12-10(B3)：选择连接端口。
+
+    mineflayer 实例的桥接 WS 监听在 `ws_port`（进程管理器分配、持久化在
+    mcc_instances.ws_port），而 `mcp_port` 是 MCC MCP 端口（对 MF 无意义，常为固定的
+    33333）。原实现一律用 mcp_port，导致 bot 被踢后自动重连 / 手动 `/connect` 连到错误
+    端口失败、只能重启实例。此处在 MF 引擎下优先用 ws_port。
+    """
+    if inst is not None:
+        if engine == "mineflayer":
+            return getattr(inst, "ws_port", None) or getattr(inst, "mcp_port", None) or fallback_port
+        return getattr(inst, "mcp_port", None) or fallback_port
+    return fallback_port
+
+
 class SleepPointRequest(BaseModel):
     """永昼固定睡觉点（床的方块坐标，2026-08-16）。"""
     x: int
@@ -356,7 +371,8 @@ def bot_status_overview(engine: str = "mcc",
         except Exception:
             pass
         if mcp_port is None and inst:
-            mcp_port = inst.mcp_port
+            # 2026-12-10(B3)：MF 展示 ws_port（桥接端口），MCC 展示 mcp_port。
+            mcp_port = _pick_connect_port(inst, engine_of_bot, None)
         # 兜底：进程/实例已在运行（如 MF 实例 LOGIN_OK 后 WS 连接尚未建立，
         # 或后端重启后池未连上），但池状态不是 online/error 时，按实例状态修正，
         # 避免「实例在线却显示离线」的误报。
@@ -488,7 +504,8 @@ async def connect_bot(bot_id: str, data: MccBotConnectRequest,
 
     if inst is not None:
         host = inst.mcp_host or "127.0.0.1"
-        port = inst.mcp_port or data.port
+        # 2026-12-10(B3)：MF 用 ws_port（桥接 WS），MCC 用 mcp_port。
+        port = _pick_connect_port(inst, engine, data.port)
         token = reveal_secret(inst.mcp_auth_token_secret) or None
     else:
         # 无绑定实例：仅允许回环/私有地址，避免把后端当公网跳板

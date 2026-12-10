@@ -183,7 +183,7 @@ function buildPct(t: { placed_blocks?: number; total_blocks?: number }): number 
 }
 
 function statusLabel(s: string): string {
-  return { draft: '草稿', pending: '待启动', running: '建造中', paused: '已暂停', completed: '已完成', cancelled: '已取消' }[s] ?? s
+  return { draft: '草稿', pending: '待启动', running: '建造中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' }[s] ?? s
 }
 
 // 统计卡加载态：数据尚未就绪时显示 "--"，避免首次进入闪烁 0

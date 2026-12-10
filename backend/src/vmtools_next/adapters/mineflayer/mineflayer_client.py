@@ -416,10 +416,13 @@ class MineflayerBridgeClient(AbstractBotAgent):
         }, timeout=120.0)
 
     async def scan_nearby_blocks(self, radius: int = 16, max_count: int = 500000,
-                                  matching: str = None, box: dict = None) -> dict:
+                                  matching: str = None, box: dict = None,
+                                  max_cells: int = None) -> dict:
         params = {"radius": radius, "max_count": max_count}
         if matching:
             params["matching"] = matching
+        if max_cells:
+            params["max_cells"] = int(max_cells)
         if box:
             params.update({
                 "box_min_x": box.get("min_x"), "box_max_x": box.get("max_x"),

@@ -591,6 +591,49 @@ function mergeBots(incoming?: MapArtTaskBot[] | null, allowEmpty = false) {
 
 // ── 数据加载 ──
 
+const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
+
+/** 解析 ISO 时间戳为毫秒；无效/空 → null */
+function parseTsMs(s?: string | null): number | null {
+  if (!s) return null
+  const t = Date.parse(s)
+  return Number.isFinite(t) ? t : null
+}
+
+/**
+ * M2 修复（2026-12-10）：终态任务仅靠 REST 首次加载时，不会再有 build_progress 推送
+ * → elapsed/eta/rate 永远停在默认值（已耗时「0分0秒」、剩余「计算中…」）。
+ * 这里用 started_at / completed_at（兜底 created_at）计算已耗时与平均速率，
+ * 终态剩余时间归 0（formatEta 显示「已完成」）。若之后 socket 推送，会覆盖这些兜底值。
+ */
+function applyRestStatsFallback(d: MapArtTaskDetail) {
+  const terminal = TERMINAL_STATUSES.includes(d.status || '')
+  const placed = safeNum(task.value?.placed_blocks)
+  const total = safeNum(task.value?.total_blocks)
+  const remaining = Math.max(0, total - placed)
+
+  // 已耗时：优先 started_at → completed_at/now；无 started_at 的终态用 created_at → completed_at
+  const startedMs = parseTsMs(d.started_at) ?? (terminal ? parseTsMs(d.created_at) : null)
+  if (startedMs !== null) {
+    const endedMs = parseTsMs(d.completed_at) ?? Date.now()
+    elapsed.value = Math.max(0, Math.round((endedMs - startedMs) / 1000))
+  }
+
+  // 平均速率兜底（socket 的 net_rate 会覆盖）
+  if (elapsed.value > 0 && placed > 0) {
+    avgRate.value = placed / (elapsed.value / 60)
+  }
+
+  // 剩余时间：终态 → 0（formatEta → 已完成）；运行中无 socket 时用平均速率估算
+  if (terminal) {
+    eta.value = 0
+    netEta.value = 0
+  } else if (avgRate.value > 0 && remaining > 0) {
+    eta.value = (remaining / avgRate.value) * 60
+    netEta.value = (remaining / avgRate.value) * 60
+  }
+}
+
 async function fetchTask() {
   try {
     const { data } = await mapArtApi.getTask(taskId.value)
@@ -612,6 +655,8 @@ async function fetchTask() {
     }))
     // REST 是 Bot 成员关系的权威来源（可整体为空），但保留 socket 带来的实时字段
     mergeBots(data.bots, true)
+    // M2：REST-only（尤其终态）加载时用时间戳兜底已耗时/剩余/平均速率
+    applyRestStatsFallback(data)
     await loadAvailableBots()
   } catch (e) {
     ElMessage.error(errMsg(e, '获取任务详情失败'))
@@ -710,7 +755,7 @@ function onBuildProgress(data: MapArtBuildProgress) {
   // 终态：剩余时间归零展示（formatEta 会显示「已完成」），避免停在最后的旧值
   if (data.status && ['completed', 'failed', 'cancelled'].includes(data.status)) {
     eta.value = 0
-    netEta.value = null
+    netEta.value = 0
   }
   if (typeof data.squad_index === 'number' && data.squad_index > 0) {
     squadIndex.value = data.squad_index

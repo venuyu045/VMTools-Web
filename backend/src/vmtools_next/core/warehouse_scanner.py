@@ -62,9 +62,13 @@ class WarehouseScanner:
     """Scans containers in a warehouse using MCC MCP."""
 
     def __init__(self, mcc: MccMcpClient, minihud: AbstractMiniHudAdapter,
-                 max_concurrent: int = 16):
+                 max_concurrent: int = 16, force_open_read: bool = False):
         self._mcc = mcc
         self._minihud = minihud
+        # 2026-12-10(B1)：Servux 不可用时的 open-container 串行锁。容器打开是状态化操作，
+        # 同一 bot 同时只能开一个窗口，故兜底读取必须串行化（即使上层并发 16 也不会踩踏）。
+        self._open_lock = asyncio.Lock()
+        self._force_open_read = force_open_read
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._state = ScanState.IDLE
         self._progress_callback: Optional[ScanProgressCallback] = None
@@ -236,17 +240,101 @@ class WarehouseScanner:
         self._state = ScanState.COMPLETED
         logger.info("Scan completed: %d/%d containers scanned", scanned, total)
 
+    @staticmethod
+    def _supports_open_read(client) -> bool:
+        """客户端是否支持 open-container 读取（open + snapshot + close 三件套）。
+
+        mineflayer 桥接客户端支持；MCC MCP 客户端只有 open/close（无 get_container_snapshot），
+        故返回 False，仍走 Servux，不受影响。
+        """
+        return all(hasattr(client, m) for m in (
+            "open_container_at", "get_container_snapshot", "close_container"))
+
+    async def _read_via_open(self, x: int, y: int, z: int) -> ReadResult:
+        """2026-12-10(B1)：open-container 逐容器读取兜底（Servux 不可用时）。
+
+        流程：open_container_at → get_container_snapshot → close_container。
+        串行化（_open_lock）以避免并发开箱互相顶掉窗口；距离过远时靠近后重试一次。
+        """
+        client = self._mcc
+        async with self._open_lock:
+            try:
+                op = await client.open_container_at(x, y, z)
+            except Exception as e:
+                return ReadResult.failed(f"open-container 失败: {e}")
+            if not (isinstance(op, dict) and op.get("success")):
+                err = (op or {}).get("error", "打开容器失败") if isinstance(op, dict) else "打开容器失败"
+                # 距离过远 → 靠近后重试一次
+                try:
+                    moved = await client.move_to(x, y, z, max_offset=2, timeout_ms=8000)
+                    if isinstance(moved, dict) and moved.get("success"):
+                        op = await client.open_container_at(x, y, z)
+                except Exception:
+                    pass
+                if not (isinstance(op, dict) and op.get("success")):
+                    return ReadResult.failed(f"open-container 失败: {err}")
+            cid = op.get("container_id") if isinstance(op, dict) else None
+            if not cid:
+                return ReadResult.failed("open-container 未返回 container_id")
+            snap = None
+            try:
+                snap = await client.get_container_snapshot(cid)
+            except Exception as e:
+                return ReadResult.failed(f"读取容器快照失败: {e}")
+            finally:
+                try:
+                    await client.close_container(cid)
+                except Exception:
+                    pass
+
+        items_raw = (snap or {}).get("items", []) if isinstance(snap, dict) else []
+        items: list[MaterialStack] = []
+        for it in items_raw:
+            if not isinstance(it, dict):
+                continue
+            iid = it.get("item_id") or it.get("name") or it.get("type") or ""
+            if not iid or iid in ("minecraft:air", "air"):
+                continue
+            try:
+                cnt = int(it.get("count", it.get("amount", 0)) or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            if cnt <= 0:
+                continue
+            slot = it.get("slot", -1)
+            items.append(MaterialStack(
+                item_id=iid,
+                display_name=it.get("display_name", "") or "",
+                count=cnt,
+                slot=int(slot) if slot is not None else -1,
+            ))
+        return ReadResult.ok(items, source="open_container")
+
     async def _read_container(self, x: int, y: int, z: int) -> ReadResult:
-        """Read a single container with timeout."""
+        """Read a single container with timeout.
+
+        2026-12-10(B1)：Servux 不可用时降级为 open-container 逐容器读取（兜底），不再整体失败。
+          - force_open_read=True：直接走 open-container（跳过 Servux，避免每容器 5s 超时浪费）。
+          - 否则先走 minihud(Servux)；失败且客户端支持 open 读取时再兜底一次。
+        """
+        open_ok = self._supports_open_read(self._mcc)
+        if self._force_open_read and open_ok:
+            return await self._read_via_open(x, y, z)
         try:
-            return await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 self._minihud.read_container_items(x, y, z, timeout_ms=5000),
                 timeout=8.0,
             )
         except asyncio.TimeoutError:
-            return ReadResult.failed(f"Timeout reading container at ({x},{y},{z})")
+            result = ReadResult.failed(f"Timeout reading container at ({x},{y},{z})")
         except Exception as e:
-            return ReadResult.failed(f"Error: {e}")
+            result = ReadResult.failed(f"Error: {e}")
+        if not result.success and open_ok:
+            fb = await self._read_via_open(x, y, z)
+            if fb.success:
+                return fb
+            result.error = f"{result.error}; fallback: {fb.error}"
+        return result
 
     def get_material_summary(self) -> dict[str, int]:
         """Aggregate all scanned container contents into {item_id: count}."""

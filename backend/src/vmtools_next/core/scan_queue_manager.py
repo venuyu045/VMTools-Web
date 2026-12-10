@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -30,6 +31,151 @@ _CONTAINER_MATCHING = (
     "pink_shulker_box,gray_shulker_box,light_gray_shulker_box,cyan_shulker_box,"
     "purple_shulker_box,blue_shulker_box,brown_shulker_box,green_shulker_box,red_shulker_box,black_shulker_box"
 )
+
+# 2026-12-10(T9-M1/L4)：显式 zone 按「子盒」分片逐个 scan_nearby_blocks，每个子盒单元格
+# 上限（默认 20 万≈单次 ~0.5~1s，批间 await 让出事件循环；可由 env 覆盖）。分片 + 合并可
+# 保证**大 zone 不因单次 max_cells 截断而漏容器**，且避免 Node 侧单次同步循环阻塞数秒。
+_ZONE_SUB_BOX_CELLS = int(os.getenv("VMT_SCAN_ZONE_SUB_BOX_CELLS", "200000") or 200000)
+
+# 2026-12-10(T9-M2)：降级前的登录就绪门控超时（秒）；不支持 open 兜底的客户端保留的 Servux
+# 长等待（秒）；以及是否在僵死连接时重建一次 mineflayer WS。
+_SCAN_LOGIN_READY_TIMEOUT = float(os.getenv("VMT_SCAN_LOGIN_READY_TIMEOUT", "60") or 60)
+_SERVUX_LONG_WAIT = float(os.getenv("VMT_SCAN_SERVUX_LONG_WAIT", "180") or 180)
+_SCAN_MF_RECONNECT = (os.getenv("VMT_SCAN_MF_RECONNECT", "1") or "1") not in ("0", "false", "False")
+
+
+def _iter_sub_boxes(box: dict, max_cells: int) -> list[dict]:
+    """把一个 box 拆成若干子盒（每个 ≤ max_cells 格，按 16 格 section 对齐切片）。
+
+    返回 list[dict]，每项结构与 scan_nearby_blocks 的 box 参数一致
+    （min_x/max_x/min_y/max_y/min_z/max_z）。
+    """
+    minx, maxx = int(box["min_x"]), int(box["max_x"])
+    miny, maxy = int(box["min_y"]), int(box["max_y"])
+    minz, maxz = int(box["min_z"]), int(box["max_z"])
+    cap = max(1, int(max_cells))
+    out: list[dict] = []
+    sx = minx
+    while sx <= maxx:
+        ex = min(sx + 15, maxx)
+        sz = minz
+        while sz <= maxz:
+            ez = min(sz + 15, maxz)
+            dy = maxy - miny + 1
+            col_cells = (ex - sx + 1) * dy * (ez - sz + 1)
+            if col_cells <= cap:
+                out.append({"min_x": sx, "max_x": ex, "min_y": miny, "max_y": maxy,
+                            "min_z": sz, "max_z": ez})
+            else:
+                sy = miny
+                while sy <= maxy:
+                    ey = min(sy + 15, maxy)
+                    out.append({"min_x": sx, "max_x": ex, "min_y": sy, "max_y": ey,
+                                "min_z": sz, "max_z": ez})
+                    sy = ey + 1
+            sz = ez + 1
+        sx = ex + 1
+    return out
+
+
+def _decide_discovery_outcome(positions, truncated: bool,
+                              scanned_cells=None, total_cells=None,
+                              failed_subboxes: int = 0) -> tuple[bool, str | None]:
+    """根据容器发现结果判定 (ok, error_msg)。
+
+    - failed_subboxes>0：有子盒扫描失败（掉线/Node 异常）→ 判失败（可能漏扫，T9-R1）。
+    - truncated=True：**禁止静默当全成功** → 判失败（可能漏扫）。
+    - 无容器：判失败。
+    """
+    if failed_subboxes and failed_subboxes > 0:
+        return False, f"容器发现存在 {failed_subboxes} 个扫描子盒失败（掉线/异常），可能漏扫；请重试"
+    if truncated:
+        extra = (f"（已扫描 {scanned_cells}/{total_cells} 格）"
+                 if scanned_cells is not None else "")
+        return False, f"容器发现被单元格上限截断{extra}，可能漏扫；请缩小 zone 或分区扫描"
+    if not positions:
+        return False, "未发现容器（zone 为空且 scan_nearby_blocks 无结果）"
+    return True, None
+
+
+async def _wait_ready(probe, timeout_s: float, interval_s: float = 2.0) -> bool:
+    """轮询 ``probe()``（async callable→bool）直到就绪或超时（T9-M2 登录就绪门控用）。"""
+    deadline = time.time() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            if await probe():
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        await asyncio.sleep(interval_s)
+
+
+async def _scan_zones_for_containers(zone_boxes: list[dict], client, matching: str,
+                                     max_positions: int, sub_cap: int, accept=None):
+    """按 zone 分别、再按子盒分片扫描并合并去重（T9-M1）。
+
+    返回 ``(positions, truncated, scanned_cells, total_cells, failed_subboxes)``。
+    对每个子盒单独调用 scan_nearby_blocks（批间 await 让出事件循环，T9-L4），
+    子盒 ≤ sub_cap 故**不会触发单次截断**；任一子盒意外 truncated 则整体 truncated=True。
+
+    2026-12-10(T9-R1)：子盒 `scan_nearby_blocks` 返回 ``success:false``（中途掉线/Node 异常）、
+    抛异常或返回非 dict → 计入 ``failed_subboxes``（**不得静默当空结果**），由上层判失败。
+    """
+    seen: set[tuple[int, int, int]] = set()
+    truncated = False
+    scanned_total = 0
+    total_total = 0
+    failed_subboxes = 0
+    for zb in zone_boxes:
+        for sub in _iter_sub_boxes(zb, sub_cap):
+            res = None
+            try:
+                res = await client.scan_nearby_blocks(
+                    radius=48, max_count=max_positions, matching=matching, box=sub, max_cells=sub_cap)
+            except TypeError:
+                # 兼容旧客户端签名（无 max_cells）
+                try:
+                    res = await client.scan_nearby_blocks(
+                        radius=48, max_count=max_positions, matching=matching, box=sub)
+                except Exception as e:
+                    logger.warning("zone sub-box scan failed: {}", e)
+                    failed_subboxes += 1
+                    continue
+            except Exception as e:
+                logger.warning("zone sub-box scan failed: {}", e)
+                failed_subboxes += 1
+                continue
+            if not isinstance(res, dict):
+                logger.warning("zone sub-box scan returned non-dict: {}", type(res))
+                failed_subboxes += 1
+                continue
+            if res.get("success") is False:
+                # T9-R1：子盒扫描失败（掉线/Node 异常）→ 计入失败，不得静默
+                logger.warning("zone sub-box scan success=false: {}", res.get("error"))
+                failed_subboxes += 1
+                continue
+            if res.get("truncated"):
+                truncated = True
+            try:
+                scanned_total += int(res.get("scanned_cells") or 0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                total_total += int(res.get("total_cells") or 0)
+            except (TypeError, ValueError):
+                pass
+            for b in res.get("blocks") or []:
+                if not isinstance(b, dict):
+                    continue
+                x, y, z = b.get("x"), b.get("y"), b.get("z")
+                if x is None or y is None or z is None:
+                    continue
+                if accept is not None and not accept(x, y, z):
+                    continue
+                seen.add((x, y, z))
+    return list(seen), truncated, scanned_total, total_total, failed_subboxes
 
 
 class ScanQueueManager:
@@ -307,13 +453,54 @@ class ScanQueueManager:
             await self._start_scan(queue_id)
 
     # ── 容器发现 ──
-    async def _discover_containers(self, db, qid: str, wh_id: str, client, engine_type: str) -> list[tuple[int, int, int]]:
-        """mineflayer：扫描已加载区块内全部容器（不受 ±15 格限制），按 zone 范围过滤；
-        失败回退 scan_nearby_blocks / zone 枚举。"""
+    @staticmethod
+    def _supports_open_read(client) -> bool:
+        """客户端是否支持 open-container 读取（T9-M2：不支持则保留 Servux 长等待）。"""
+        return all(hasattr(client, m) for m in (
+            "open_container_at", "get_container_snapshot", "close_container"))
+
+    async def _reconnect_ws(self, pool, bot_id: str, client):
+        """重建 mineflayer WS 连接一次（应对 pool 中僵死连接）。失败返回原 client。"""
+        try:
+            port = None
+            try:
+                from urllib.parse import urlparse
+                port = urlparse(getattr(client, "_ws_url", "") or "").port
+            except Exception:
+                port = None
+            if not port:
+                from vmtools_next.main import get_mineflayer_process_manager
+                pm = get_mineflayer_process_manager()
+                if pm:
+                    for iid in list(getattr(pm, "_processes", {}).keys()):
+                        if iid == bot_id or iid.startswith(bot_id) or bot_id in iid:
+                            port = pm.get_ws_port(iid)
+                            break
+            if pool and port:
+                await pool.disconnect_bot(bot_id)
+                await pool.connect_bot(bot_id, port=port)
+                return pool.get_client(bot_id)
+        except Exception as e:
+            logger.warning("reconnect ws failed for {}: {}", bot_id, e)
+        return client
+
+    async def _discover_containers(self, db, qid: str, wh_id: str, client, engine_type: str
+                                   ) -> tuple[list[tuple[int, int, int]], bool, int, int, int]:
+        """发现仓库容器坐标。
+
+        返回 ``(positions, truncated, scanned_cells, total_cells, failed_subboxes)``。
+        2026-12-10(T9-M1)：显式 zone **按 zone 分别 + 子盒分片**扫描并合并去重，避免「所有 zone
+        合并包围盒」在稀疏/超大场景被单次单元格上限截断而漏容器；truncated/failed_subboxes 向上
+        传递（由调用方判失败，禁止静默当全成功）。无 zone 时走半径兜底（保留 max_cells 保护）。
+        """
         from vmtools_next.data.models.warehouse import StorageZoneModel
 
         positions: list[tuple[int, int, int]] = []
         max_positions = 500000
+        truncated = False
+        scanned_cells = 0
+        total_cells = 0
+        failed_subboxes = 0
 
         zones = db.query(StorageZoneModel).filter(
             StorageZoneModel.warehouse_fk == wh_id).all()
@@ -329,49 +516,62 @@ class ScanQueueManager:
             return False
 
         if engine_type == "mineflayer":
-            # 1) 主路径：按 zone 合并包围盒 box 直扫（精确覆盖仓库范围，避免绕
-            #    bot 中心遍历 ±96 格无关区块）+ palette 快速过滤 + zone 范围过滤。
-            #    支持超大仓库（>10 万容器）：max_positions=500000 不再截断。
+            # 1) 主路径：显式 zone → 按 zone 分别 + 子盒分片扫描（不截断），合并去重。
             try:
-                box = None
-                radius = 48
                 if zones:
-                    box = {
-                        "min_x": min(zz.range_min_x for zz in zones),
-                        "max_x": max(zz.range_max_x for zz in zones),
-                        "min_y": min(zz.range_min_y for zz in zones),
-                        "max_y": max(zz.range_max_y for zz in zones),
-                        "min_z": min(zz.range_min_z for zz in zones),
-                        "max_z": max(zz.range_max_z for zz in zones),
-                    }
+                    zone_boxes = [{
+                        "min_x": zz.range_min_x, "max_x": zz.range_max_x,
+                        "min_y": zz.range_min_y, "max_y": zz.range_max_y,
+                        "min_z": zz.range_min_z, "max_z": zz.range_max_z,
+                    } for zz in zones]
+                    pos, truncated, scanned_cells, total_cells, failed_subboxes = await _scan_zones_for_containers(
+                        zone_boxes, client, _CONTAINER_MATCHING, max_positions,
+                        _ZONE_SUB_BOX_CELLS, accept=in_zones)
+                    positions = list(pos)
+                    if positions:
+                        logger.info(
+                            "Scan queue {} discovered {} containers (per-zone, zone_count={}, sub_box<= {} cells)",
+                            qid[:8], len(positions), len(zones), _ZONE_SUB_BOX_CELLS)
+                    # zone 路径结果（含失败/截断）直接返回，由调用方判定；不静默回退
+                    return positions, truncated, scanned_cells, total_cells, failed_subboxes
                 else:
-                    radius = 48
-                scan_res = await client.scan_nearby_blocks(
-                    radius=radius, max_count=max_positions, matching=_CONTAINER_MATCHING, box=box)
-                blocks = (scan_res or {}).get("blocks") or []
-                kept = [(b["x"], b["y"], b["z"]) for b in blocks if in_zones(b["x"], b["y"], b["z"])]
-                if kept:
-                    logger.info("Scan queue {} discovered {} containers (box={}, zone-filtered)",
-                                qid[:8], len(kept), "yes" if box else "no")
-                    return kept
+                    scan_res = await client.scan_nearby_blocks(
+                        radius=48, max_count=max_positions, matching=_CONTAINER_MATCHING, box=None)
+                    if isinstance(scan_res, dict):
+                        if scan_res.get("success") is False:
+                            failed_subboxes = 1  # T9-R1：半径扫描失败不静默
+                        truncated = bool(scan_res.get("truncated"))
+                        try:
+                            scanned_cells = int(scan_res.get("scanned_cells") or 0)
+                            total_cells = int(scan_res.get("total_cells") or 0)
+                        except (TypeError, ValueError):
+                            pass
+                        positions = [(b["x"], b["y"], b["z"])
+                                     for b in (scan_res.get("blocks") or [])
+                                     if in_zones(b["x"], b["y"], b["z"])]
+                    else:
+                        failed_subboxes = 1
+                    if positions:
+                        logger.info("Scan queue {} discovered {} containers (radius fallback)",
+                                    qid[:8], len(positions))
+                    return positions, truncated, scanned_cells, total_cells, failed_subboxes
             except Exception as e:
-                logger.warning("scan_nearby_blocks(box={}) failed: {}", "yes" if box else "no", e)
+                logger.warning("zone/box scan failed: {}", e)
 
             # 2) 兜底：scan_loaded_containers（遍历已加载区块）
             try:
                 scan_res = await client.scan_loaded_containers(max_count=max_positions)
                 blocks = (scan_res or {}).get("blocks") or []
-                kept = [(b["x"], b["y"], b["z"]) for b in blocks if in_zones(b["x"], b["y"], b["z"])]
-                if kept:
+                positions = [(b["x"], b["y"], b["z"]) for b in blocks if in_zones(b["x"], b["y"], b["z"])]
+                if positions:
                     logger.info("Scan queue {} discovered {} containers in loaded chunks (zone-filtered)",
-                                qid[:8], len(kept))
-                    return kept
+                                qid[:8], len(positions))
+                    return positions, False, scanned_cells, total_cells, 0
             except Exception as e:
                 logger.warning("scan_loaded_containers failed: {}", e)
 
-        # 不再做 zone 全坐标枚举兜底：超大 zone（如全物品 142×73×108 ≈112 万格）
-        # 会生成大量非容器假坐标，导致扫描器空转。发现不到就如实报错。
-        return positions
+        # 不再做 zone 全坐标枚举兜底：超大 zone 会生成大量非容器假坐标导致空转。
+        return positions, truncated, scanned_cells, total_cells, failed_subboxes
 
     # ── 启动单个扫描 ──
     async def _start_scan(self, queue_id: str) -> None:
@@ -409,60 +609,85 @@ class ScanQueueManager:
                 return
 
             # minihud 适配器 + Servux 就绪检查
+            force_open_read = False
             if engine_type == "mineflayer":
                 from vmtools_next.adapters.mineflayer.mf_minihud import MfMiniHudAdapter
                 minihud = MfMiniHudAdapter(client)
-                # 2026-12-07 修复：定时任务刚把 bot 拉起时，WS 虽已连上但游戏尚未 login，
-                # servux_handshake 方法尚未注册 → 立即判定会 "Unknown method: servux_handshake"
-                # 失败。这里耐心等待 bot 登录就绪：最多 ~180s，每 3s 重试一次 ensure_servux；
-                # 30s 仍不就绪则重建一次 WS 兜底（死连接场景）。
-                import time as _t
-                servux_ok = await minihud.ensure_servux(timeout_ms=4000)
-                if not servux_ok:
-                    _deadline = _t.time() + 180.0
-                    _next_reconnect = _t.time() + 30.0
-                    _reconnected = False
-                    while _t.time() < _deadline:
+                open_capable = self._supports_open_read(client)
+                # 2026-12-10(T9-M2)：降级前先做 **bot 登录就绪门控**，避免「刚拉起 bot、游戏未
+                #   login」时过早降级（open 也需已登录→批量失败）导致空扫。就绪判据：
+                #   inventory_snapshot 成功。僵死连接允许重建一次 WS。
+                async def _probe_ready():
+                    c = pool.get_client(bot_id) if pool else None
+                    if c is None:
+                        return False
+                    try:
+                        inv = await c.get_inventory_snapshot(0)
+                        return isinstance(inv, dict) and not inv.get("error")
+                    except Exception:
+                        return False
+
+                ready = await _wait_ready(_probe_ready, _SCAN_LOGIN_READY_TIMEOUT, interval_s=3.0)
+                if not ready and _SCAN_MF_RECONNECT:
+                    client = await self._reconnect_ws(pool, bot_id, client)
+                    if client is not None:
+                        minihud = MfMiniHudAdapter(client)
+                        open_capable = self._supports_open_read(client)
+                        ready = await _wait_ready(_probe_ready, 30.0, interval_s=3.0)
+                if not ready:
+                    logger.warning("仓库扫描 {}：bot 登录就绪等待超时，扫描中止（避免空扫）", wh_id[:8])
+                    self._mark_queue_failed(
+                        db, q, "Bot 登录未就绪，扫描中止（请确认 bot 已上线后重试）")
+                    await self._broadcast_queue()
+                    return
+
+                if open_capable:
+                    # 支持 open 兜底 → Servux 短暂尝试后降级（Pumpkin 无 Servux 场景）
+                    servux_ok = False
+                    for attempt in range(2):
+                        try:
+                            if await minihud.ensure_servux(timeout_ms=3500):
+                                servux_ok = True
+                                break
+                        except Exception as _e:
+                            logger.warning("ensure_servux error: {}", _e)
                         client2 = pool.get_client(bot_id) if pool else None
                         if client2 is not None and client2 is not client:
                             client = client2
                             minihud = MfMiniHudAdapter(client)
-                        if await minihud.ensure_servux(timeout_ms=4000):
-                            servux_ok = True
-                            break
-                        if (not _reconnected) and _t.time() >= _next_reconnect:
-                            # 30s 仍未就绪 → 重建 WS 一次（应对 bot 崩溃重启后 pool 里的死连接）
-                            try:
-                                port2 = None
-                                if client:
-                                    try:
-                                        from urllib.parse import urlparse
-                                        port2 = urlparse(client._ws_url).port
-                                    except Exception:
-                                        pass
-                                from vmtools_next.main import get_mineflayer_process_manager
-                                pm2 = get_mineflayer_process_manager()
-                                if not port2 and pm2:
-                                    for iid in list(pm2._processes.keys()):
-                                        if iid == bot_id or iid.startswith(bot_id) or bot_id in iid:
-                                            port2 = pm2.get_ws_port(iid)
-                                            break
-                                logger.warning("Servux not ready for {}, reconnecting to ws port {}...", bot_id, port2)
-                                if pool and port2:
-                                    await pool.disconnect_bot(bot_id)
-                                    await pool.connect_bot(bot_id, port=port2)
-                                    client = pool.get_client(bot_id)
-                                    if client:
-                                        minihud = MfMiniHudAdapter(client)
-                                _reconnected = True
-                            except Exception as re_exc:
-                                logger.warning("Reconnect attempt failed for {}: {}", bot_id, re_exc)
+                        if attempt < 1:
+                            await asyncio.sleep(2)
+                    if servux_ok:
+                        logger.info("仓库扫描 {}：Servux 就绪，使用 Servux 读取", wh_id[:8])
+                    else:
+                        force_open_read = True
+                        logger.warning(
+                            "仓库扫描 {}：Servux 不可用，降级为 open-container 逐容器读取（不判失败）",
+                            wh_id[:8])
+                else:
+                    # 不支持 open 兜底的客户端 → 保留 **长等待(~180s) + 死连接重建**，仍失败则判失败
+                    servux_ok = False
+                    _deadline = time.time() + _SERVUX_LONG_WAIT
+                    _next_reconnect = time.time() + 30.0
+                    _reconnected = False
+                    while time.time() < _deadline:
+                        try:
+                            if await minihud.ensure_servux(timeout_ms=4000):
+                                servux_ok = True
+                                break
+                        except Exception as _e:
+                            logger.warning("ensure_servux error: {}", _e)
+                        if (not _reconnected) and time.time() >= _next_reconnect:
+                            client = await self._reconnect_ws(pool, bot_id, client)
+                            if client is not None:
+                                minihud = MfMiniHudAdapter(client)
+                            _reconnected = True
                         await asyncio.sleep(3)
-                if not servux_ok:
-                    self._mark_queue_failed(
-                        db, q, "Servux 未就绪：等待 bot 登录就绪超时（180s）")
-                    await self._broadcast_queue()
-                    return
+                    if not servux_ok:
+                        self._mark_queue_failed(
+                            db, q, "Servux 未就绪（客户端无 open 兜底，长等待超时）")
+                        await self._broadcast_queue()
+                        return
             else:
                 from vmtools_next.adapters.mcc.mcc_minihud import MccMiniHudAdapter
                 minihud = MccMiniHudAdapter(client)
@@ -481,15 +706,23 @@ class ScanQueueManager:
                     logger.warning("Teleport to warehouse {} failed: {}", wh_id, e)
 
             # 容器坐标
-            container_positions = await self._discover_containers(db, qid, wh_id, client, engine_type)
-            if not container_positions:
-                self._mark_queue_failed(
-                    db, q, "未发现容器（zone 为空且 scan_nearby_blocks 无结果）")
+            container_positions, disc_truncated, _sc, _tc, _failed = await self._discover_containers(
+                db, qid, wh_id, client, engine_type)
+            ok, disc_err = _decide_discovery_outcome(
+                container_positions, disc_truncated, _sc, _tc, _failed)
+            if not ok:
+                # 2026-12-10(T9-M1)：truncated/无容器 均判失败，禁止静默当全成功
+                self._mark_queue_failed(db, q, disc_err or "容器发现失败")
+                try:
+                    from vmtools_next.core.warehouse_scan_service import mark_scan_failed
+                    mark_scan_failed(db, wh_id, disc_err or "容器发现失败")
+                except Exception as _e:
+                    logger.warning("mark_scan_failed 失败: {}", _e)
                 await self._broadcast_queue()
                 return
 
             from vmtools_next.core.warehouse_scanner import WarehouseScanner
-            scanner = WarehouseScanner(client, minihud)
+            scanner = WarehouseScanner(client, minihud, force_open_read=force_open_read)
 
             # 标记 running
             q.status = "running"
@@ -501,6 +734,23 @@ class ScanQueueManager:
             mark_scan_started(db, wh_id, len(container_positions))
             self._scanners[qid] = scanner
             self._started_at[qid] = time.time()
+        except Exception as e:
+            # 2026-12-10(T9-R2)：发现/启动阶段未预期异常 → 队列项置 failed 收尾，避免 running 残留。
+            logger.error("scan start failed for {}: {}", qid[:8], e)
+            try:
+                _q = locals().get("q")
+                if _q is None and qid:
+                    from vmtools_next.data.models.warehouse import ScanQueueModel as _SQM
+                    _q = db.query(_SQM).filter(_SQM.queue_id == qid).first()
+                if _q is not None:
+                    self._mark_queue_failed(db, _q, f"扫描启动异常: {e}")
+            except Exception as _ce:
+                logger.warning("cleanup after start_scan error failed: {}", _ce)
+            try:
+                await self._broadcast_queue()
+            except Exception:
+                pass
+            return
         finally:
             db.close()
 

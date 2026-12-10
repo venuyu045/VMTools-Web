@@ -20,6 +20,38 @@ from vmtools_next.infra.logging import get_logger
 logger = get_logger("task_scheduler")
 
 
+DEFAULT_LOGISTICS_ITEM_COUNT = 64
+
+
+def _resolve_logistics_item_count(tpl, wp) -> int:
+    """2026-12-10(B5)：物流取货量不再硬编码 64，按模板/参数取值。
+
+    优先级：
+      1) template.item_count（若模型后续新增该字段，forward-compat）
+      2) waypoint.item_count（同上）
+      3) waypoint.transfer_slots 若为 JSON 对象且含正整数 "count"
+      4) 默认 DEFAULT_LOGISTICS_ITEM_COUNT(64)
+    """
+    for src in (tpl, wp):
+        if src is None:
+            continue
+        v = getattr(src, "item_count", None)
+        if isinstance(v, int) and v > 0:
+            return v
+    raw = getattr(wp, "transfer_slots", None) if wp is not None else None
+    if raw:
+        try:
+            import json as _json
+            parsed = _json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                v = parsed.get("count")
+                if isinstance(v, int) and v > 0:
+                    return v
+        except Exception:
+            pass
+    return DEFAULT_LOGISTICS_ITEM_COUNT
+
+
 class TaskScheduler:
     """Manages the auto-scheduling queue for build / logistics tasks."""
 
@@ -331,7 +363,7 @@ class TaskScheduler:
                 container_y=(wp.container_y if wp else 0),
                 container_z=(wp.container_z if wp else 0),
                 item_type=(wp.item_id if wp and wp.item_id else (wp.item_name if wp else "")),
-                item_count=64,
+                item_count=_resolve_logistics_item_count(tpl, wp),
                 drop_teleport_cmd=(dp.teleport_command if dp else ""),
                 drop_x=(dp.drop_x or 0) if dp else 0,
                 drop_y=(dp.drop_y or 0) if dp else 0,
