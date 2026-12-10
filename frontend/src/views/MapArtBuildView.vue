@@ -8,7 +8,7 @@
       </div>
       <div class="header-right">
         <el-tag :type="statusTagType" :effect="isPaused ? 'dark' : 'light'">{{ statusLabel(displayStatus) }}</el-tag>
-        <span class="progress-text">{{ task?.placed_blocks ?? 0 }} / {{ task?.total_blocks ?? 0 }} 方块</span>
+        <span class="progress-text">{{ task?.placed_blocks ?? 0 }} / {{ task?.total_blocks ?? 0 }} 方块 · {{ progressPct }}%</span>
       </div>
     </div>
 
@@ -69,7 +69,8 @@
       <div class="side-panels">
         <!-- Bot 列表 -->
         <el-card class="panel" header="Bot 列表">
-          <div class="bot-manage-bar">
+          <!-- 打印机模式为单 Bot 全量建造，隐藏「增删 Bot」入口（已放弃多 Bot 协作） -->
+          <div class="bot-manage-bar" v-if="task?.build_mode !== 'printer'">
             <el-select
               v-model="selectedAddBot"
               placeholder="选择要添加的 Bot"
@@ -116,11 +117,12 @@
             </div>
             <div class="bot-meta">
               <span v-if="task?.build_mode === 'column'">列 {{ bot.column ?? '-' }} · 排 {{ bot.squadIndex ?? 1 }}</span>
+              <span v-else-if="task?.build_mode === 'printer'">打印机 · 单 Bot 全量</span>
               <span v-else>行 {{ bot.currentRow !== null && bot.currentRow >= 0 ? bot.currentRow : '-' }}</span>
               <span class="bot-pos" :title="bot.position ? `世界坐标 (${fmtPos(bot.position)})` : '位置未知'">
                 {{ bot.position ? fmtPos(bot.position) : '位置?' }}
               </span>
-              <span>{{ bot.rate.toFixed(1) }} 块/分</span>
+              <span>{{ bot.displayRate.toFixed(1) }} 块/分</span>
             </div>
           </div>
         </el-card>
@@ -165,7 +167,8 @@
           <div v-if="!materials?.length" class="empty">暂无材料需求</div>
         </el-card>
 
-        <!-- 统计 -->
+        <!-- 统计（2026-12-09：速率/剩余时间统一以 build_progress 的 net_rate/net_eta/eta_sec 为准，
+             不再前端自算 overallRate；已放/总数、进度%、当前速率、平均速率、剩余时间、整体预计齐全） -->
         <el-card class="panel" header="统计">
           <div class="stat-row">
             <span>任务状态</span>
@@ -187,24 +190,32 @@
             </span>
           </div>
           <div class="stat-row">
+            <span>已放 / 总数</span>
+            <span>{{ task?.placed_blocks ?? 0 }} / {{ task?.total_blocks ?? 0 }}</span>
+          </div>
+          <div class="stat-row">
+            <span>进度</span>
+            <span>{{ progressPct }}%</span>
+          </div>
+          <div class="stat-row">
             <span>已耗时</span>
             <span>{{ formatTime(elapsed) }}</span>
           </div>
           <div class="stat-row">
-            <span>预计剩余（整体）</span>
-            <span>{{ formatTime(eta) }}</span>
-          </div>
-          <div class="stat-row">
-            <span>净建造速率</span>
-            <span>{{ netRate }} 块/分钟</span>
-          </div>
-          <div class="stat-row">
-            <span>预计剩余（净速率）</span>
-            <span>{{ formatTime(netEta) }}</span>
+            <span>当前速率</span>
+            <span>{{ formatRate(currentRate) }} 块/分钟</span>
           </div>
           <div class="stat-row">
             <span>平均速率</span>
-            <span>{{ overallRate }} 块/分钟</span>
+            <span>{{ formatRate(avgRate) }} 块/分钟</span>
+          </div>
+          <div class="stat-row">
+            <span>剩余时间（整体）</span>
+            <span>{{ formatEta(eta) }}</span>
+          </div>
+          <div class="stat-row">
+            <span>整体预计（净速率）</span>
+            <span>{{ formatEta(netEta) }}</span>
           </div>
         </el-card>
       </div>
@@ -248,11 +259,12 @@ const task = ref<MapArtTaskDetail | null>(null)
 const bots = ref<MapArtTaskBot[]>([])
 const materials = ref<MapArtTaskMaterial[]>([])
 const elapsed = ref(0)
-const eta = ref(0)
-const overallRate = ref('0')
-// 2026-08-19：净速率统计（多Bot列式模式）
-const netRate = ref('0')
-const netEta = ref(0)
+/** 剩余时间（整体，来自 build_progress.eta_sec；null = 尚未算出 → 展示「计算中…」） */
+const eta = ref<number | null>(null)
+/** 平均速率（块/分，直接取 build_progress.net_rate，不再前端自算） */
+const avgRate = ref(0)
+/** 整体预计（净速率，来自 build_progress.net_eta） */
+const netEta = ref<number | null>(null)
 const squadIndex = ref(0)
 
 /**
@@ -317,21 +329,31 @@ interface BotRow {
   placed: number
   total: number
   rate: number
+  /** 用于展示的速率：任务未运行 / bot 非工作态时按后端口径衰减为 0 */
+  displayRate: number
   pct: number
   column: number | null
   squadIndex: number | null
   currentRow: number | null
   position: MapArtTaskBot['position']
 }
+/** bot 非工作态（离线/暂停/完成/空闲/等待）→ 速率展示为 0，不停留在旧滑窗值 */
+const INACTIVE_BOT_STATES = new Set([
+  'offline', 'paused', 'completed', 'released', 'failed', 'stopped', 'idle', 'waiting',
+])
 const botRows = computed<BotRow[]>(() => (bots.value || []).map((b) => {
   const p = botProgress(b)
+  const state = b.state || ''
+  const running = displayStatus.value === 'running'
+  const inactive = !running || INACTIVE_BOT_STATES.has(state)
   return {
     bot_id: b.bot_id,
     name: b.bot_name || b.name || b.bot_id,
-    state: b.state || '',
+    state,
     placed: p.placed,
     total: p.total,
     rate: p.rate,
+    displayRate: inactive ? 0 : p.rate,
     pct: p.pct,
     column: typeof b.column === 'number' ? b.column : null,
     squadIndex: typeof b.squad_index === 'number' ? b.squad_index : null,
@@ -339,6 +361,21 @@ const botRows = computed<BotRow[]>(() => (bots.value || []).map((b) => {
     position: b.position ?? null,
   }
 }))
+
+/** 整体进度百分比（防除零/NaN，夹在 0–100） */
+const progressPct = computed(() => {
+  const total = safeNum(task.value?.total_blocks)
+  const placed = safeNum(task.value?.placed_blocks)
+  if (total <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((placed / total) * 100)))
+})
+
+/** 当前速率 = 各 bot 实时速率之和（已按工作态衰减）；无 per-bot 数据时回落净速率 avgRate */
+const currentRate = computed(() => {
+  if (displayStatus.value !== 'running') return 0
+  const sum = botRows.value.reduce((acc, b) => acc + (b.displayRate > 0 ? b.displayRate : 0), 0)
+  return sum > 0 ? sum : avgRate.value
+})
 
 /** 列式编队展示行（build_squad_status 归一化；列号 0-based，展示用世界 X） */
 interface SquadColumnRow {
@@ -491,10 +528,38 @@ function stableColor(seed: string): string {
 }
 function botColor(botId: string): string { return stableColor(botId) }
 
-function formatTime(secs: number): string {
-  const m = Math.floor(secs / 60)
-  const s = Math.floor(secs % 60)
+/** 安全数字：非数字/NaN/Infinity/null/undefined → 0（防 NaN 展示、防除零） */
+function safeNum(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+function formatTime(secs: unknown): string {
+  const total = Math.max(0, Math.floor(safeNum(secs)))
+  const m = Math.floor(total / 60)
+  const s = total % 60
   return `${m}分 ${s}秒`
+}
+
+/** 速率展示：>=0 保留一位小数；非法/负数按 0 显示 */
+function formatRate(v: unknown): string {
+  const n = safeNum(v)
+  return (n > 0 ? n : 0).toFixed(1)
+}
+
+/**
+ * 剩余时间展示：null/NaN → 「计算中…」；<=0 时区分完成/暂停/计算中，
+ * 规避首秒 elapsed≈0、净速率为 0 时显示「0分 0秒」的抖动。
+ */
+function formatEta(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || !Number.isFinite(Number(secs))) return '计算中…'
+  const n = Number(secs)
+  if (n <= 0) {
+    if (displayStatus.value === 'completed') return '已完成'
+    if (isPaused.value) return '已暂停'
+    return '计算中…'
+  }
+  return formatTime(n)
 }
 
 /** 2026-08-19：bot 世界坐标位置显示（build_bot_status 实时推送） */
@@ -636,14 +701,17 @@ function onBuildProgress(data: MapArtBuildProgress) {
   task.value = { ...(task.value || { task_id: taskId.value }), ...patch }
   trackLiveStatus(data.status)
 
-  elapsed.value = data.elapsed_sec || 0
-  eta.value = data.eta_sec || 0
-  overallRate.value = (data.placed_blocks ?? 0) > 0 && (data.elapsed_sec ?? 0) > 0
-    ? ((data.placed_blocks as number) / ((data.elapsed_sec as number) / 60)).toFixed(1)
-    : '0'
-  // 2026-08-19：净速率 / 排号（多Bot列式模式）
-  netRate.value = (data.net_rate ?? 0) > 0 ? String(data.net_rate) : '0'
-  netEta.value = data.net_eta || 0
+  // 速率/剩余时间统一以后端 build_progress 字段为准（不再前端自算 overallRate）。
+  // 仅当字段存在时更新：终态单发事件只带 status/error，不能把已有值冲成 0/NaN。
+  if (typeof data.elapsed_sec === 'number') elapsed.value = safeNum(data.elapsed_sec)
+  if (data.eta_sec !== undefined) eta.value = data.eta_sec == null ? null : safeNum(data.eta_sec)
+  if (data.net_rate !== undefined) avgRate.value = safeNum(data.net_rate)
+  if (data.net_eta !== undefined) netEta.value = data.net_eta == null ? null : safeNum(data.net_eta)
+  // 终态：剩余时间归零展示（formatEta 会显示「已完成」），避免停在最后的旧值
+  if (data.status && ['completed', 'failed', 'cancelled'].includes(data.status)) {
+    eta.value = 0
+    netEta.value = null
+  }
   if (typeof data.squad_index === 'number' && data.squad_index > 0) {
     squadIndex.value = data.squad_index
   }

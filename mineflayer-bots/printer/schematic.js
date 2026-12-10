@@ -139,37 +139,93 @@ class PrinterJob {
   }
 }
 
+/** 方块名是否半砖 */
+function isSlabBlock(name) {
+  return normId(name).endsWith('_slab');
+}
+
+/** 方块名是否楼梯（含 *_stairs，如 oak_stairs / stone_brick_stairs） */
+function isStairBlock(name) {
+  const n = normId(name);
+  return n.endsWith('_stairs');
+}
+
+/**
+ * 水平朝向（facing）→ mineflayer bot.look 的 yaw（弧度）。
+ * MC 约定：yaw=0 朝 +Z(south)，yaw=+90° 朝 -X(west)，yaw=180° 朝 -Z(north)，yaw=-90° 朝 +X(east)。
+ * 楼梯的 FACING 属性与玩家 yaw 的关系经测试服校准后在此映射；见 docs/dev/printer优化-2026-12-09.md。
+ * @param {string} facing 'north'|'south'|'east'|'west'|'up'|'down'
+ * @returns {number|null} 弧度，未知返回 null
+ */
+const FACING_TO_YAW = {
+  south: 0,
+  west: Math.PI / 2,
+  north: Math.PI,
+  east: -Math.PI / 2,
+};
+function directionYaw(facing) {
+  const n = normId(facing);
+  return Object.prototype.hasOwnProperty.call(FACING_TO_YAW, n) ? FACING_TO_YAW[n] : null;
+}
+
 module.exports = {
   PrinterJob,
   positionKey,
   normId,
   isFallingBlockName,
+  isSlabBlock,
+  isStairBlock,
+  directionYaw,
   resolvePlacement,
 };
 
 /**
- * 根据「期望方块 + 状态」推断如何放置（点击参考面 / 是否需要朝向）。
+ * 根据「期望方块 + 状态」推断如何放置（点击参考面 / 朝向 / 次数）。
  *
- * 只对「能由点击面确定状态」的方块给确定性方案：
- *   - 半砖 slab.type: bottom→UP（点下方块顶面）；top→DOWN（点上方块底面）；double→UP（需两次，标注）
+ * 对「能由点击面 + 玩家朝向确定状态」的方块给确定性方案：
+ *   - 半砖 slab.type: bottom→UP（点下方块顶面）；top→DOWN（点上方块底面）；double→UP 放两次（先底后合并）
  *   - 柱状 axis: y→UP；x→EAST（点西邻东面）；z→SOUTH（点北邻南面）
+ *   - 楼梯 *_stairs: half=bottom→UP / half=top→DOWN，并按 facing 设置 bot.look 的 yaw，
+ *     使放置时玩家朝向决定楼梯 FACING（对齐 mod StairGuide 的 setSides + setLookDirection）。
  *
- * 对「朝向类」（楼梯/告示/方向方块 facing/rotation 等）**不假装能精确控制**：
+ * 对其余朝向类（告示/方向方块 facing/rotation 等）仍**不假装能精确控制**：
  *   返回 face='AUTO' + experimental=true + note，引擎按 AUTO 放，若状态一直不符会按
- *   stateMismatchMax 上限判失败（不死循环）。真正的朝向控制需配合 bot.look 且需实机校准。
+ *   stateMismatchMax 上限判失败（不死循环）。
  *
- * @returns {{face:string, lookYaw:number|null, lookPitch:number|null, experimental:boolean, note:string}}
+ * @returns {{face:string, lookYaw:number|null, lookPitch:number|null, passes:number, experimental:boolean, note:string}}
  */
 function resolvePlacement(blockName, state) {
   const n = normId(blockName);
   const st = state && typeof state === 'object' ? state : {};
-  const res = { face: 'AUTO', lookYaw: null, lookPitch: null, experimental: false, note: '' };
+  const res = { face: 'AUTO', lookYaw: null, lookPitch: null, passes: 1, experimental: false, note: '' };
 
   // 半砖
-  if (st.type && n.endsWith('_slab')) {
+  if (st.type && isSlabBlock(n)) {
     if (st.type === 'bottom') res.face = 'UP';
     else if (st.type === 'top') res.face = 'DOWN';
-    else if (st.type === 'double') { res.face = 'UP'; res.note = 'double-slab 需两次放置，当前按单次（可能不足）'; }
+    else if (st.type === 'double') { res.face = 'UP'; res.passes = 2; res.note = 'double-slab：先放底半砖，再放一次合并为双层'; }
+    return res;
+  }
+
+  // 楼梯：half 决定点击面，facing 决定玩家朝向（yaw）
+  if (isStairBlock(n)) {
+    if (st.half === 'top') res.face = 'DOWN';
+    else if (st.half === 'bottom') res.face = 'UP';
+    if (st.facing !== undefined && st.facing !== null) {
+      const yaw = directionYaw(st.facing);
+      if (yaw !== null) {
+        res.lookYaw = yaw;
+        res.lookPitch = 0;
+        res.experimental = false;
+        res.note = `楼梯 half=${st.half || '?'} facing=${st.facing}：点击面 ${res.face} + bot.look(${yaw.toFixed(3)})`;
+        return res;
+      }
+    }
+    // 有 half 无 facing：点击面确定，朝向交给当前 yaw（可能不符，按校验兜底）
+    if (res.face !== 'AUTO') {
+      res.experimental = true;
+      res.note = `楼梯 half=${st.half}，facing 未给/yaw 未知，仅按点击面放置`;
+    }
     return res;
   }
 
@@ -181,7 +237,7 @@ function resolvePlacement(blockName, state) {
     return res;
   }
 
-  // 朝向类：不精确控制，交给 AUTO；标注实验性
+  // 其它朝向类：不精确控制，交给 AUTO；标注实验性
   if (st.facing || st.rotation || st.orientation) {
     res.experimental = true;
     res.note = `朝向类状态(${JSON.stringify(st)})无法仅凭点击面保证，按 AUTO 放置，可能需实机校准`;

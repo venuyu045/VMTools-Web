@@ -28,9 +28,12 @@
           <el-tag :type="statusTag(row.status)">{{ statusLabel(row.status) }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="进度" width="180">
+      <el-table-column label="进度" width="220">
         <template #default="{ row }">
-          <span>{{ row.placed_blocks ?? 0 }} / {{ row.total_blocks ?? 0 }}</span>
+          <div class="list-progress">
+            <el-progress :percentage="taskPct(row)" :stroke-width="6" :show-text="false" />
+            <span class="list-progress-text">{{ row.placed_blocks ?? 0 }} / {{ row.total_blocks ?? 0 }} · {{ taskPct(row) }}%</span>
+          </div>
         </template>
       </el-table-column>
       <el-table-column label="建造模式" width="150">
@@ -80,11 +83,11 @@
           <span style="color: var(--text-muted); font-size: 12px;">投影绕 Y 轴旋转后放置在原点</span>
         </el-form-item>
         <el-form-item label="建造模式">
-          <el-select v-model="form.build_mode" style="width: 100%">
-            <el-option value="column" label="多Bot协作（列式）—— 从角开始排级推进，多 bot 并行" />
-            <el-option value="strip" label="分区独立 —— 每 bot 一块区域独立建造（旧模式）" />
+          <!-- 2026-12-09：已放弃多 Bot 协作，统一使用打印机引擎，选项只保留 printer -->
+          <el-select v-model="form.build_mode" style="width: 100%" disabled>
+            <el-option value="printer" label="打印机（printer）—— 单 Bot 全量逐格建造" />
           </el-select>
-          <span style="color: var(--text-muted); font-size: 12px;">列式：5 bot 从地图画角协作建造；分区：各 bot 负责一条带状区域</span>
+          <span style="color: var(--text-muted); font-size: 12px;">已放弃多 Bot 协作，统一使用打印机引擎建造（单 Bot 全量推进）</span>
         </el-form-item>
         <el-form-item label="选择 Bot">
           <el-select v-model="form.bot_ids" multiple placeholder="选择参与建造的 Bot">
@@ -107,11 +110,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { mapArtApi, buildModeLabel, type MapArtBuildMode, type MapArtTaskSummary } from '@/api/mapArt'
 import { botApi } from '@/api/bot'
 import { useBotStore } from '@/stores/bot'
 import { useMccInstanceStore } from '@/stores/mccInstance'
+import { useSocketIO } from '@/composables/useSocketIO'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { errMsg } from '@/utils/error'
 import SupplyTemplateManager from '@/components/build/SupplyTemplateManager.vue'
@@ -119,6 +123,9 @@ import SupplyWarehouseEditor from '@/components/build/SupplyWarehouseEditor.vue'
 
 const botStore = useBotStore()
 const mccStore = useMccInstanceStore()
+// 实时进度：列表页订阅 build_progress（按 task_id 更新对应行）+ task_queue_update，
+// 并以 5s 轮询兜底（build_progress 走 build_{task_id} 房间，列表页无需占坑也可靠刷新）
+const { on: sockOn, off: sockOff, connectAsync: sockConnectAsync } = useSocketIO()
 const tasks = ref<MapArtTaskSummary[]>([])
 const loading = ref(false)
 const showCreate = ref(false)
@@ -127,8 +134,8 @@ const uploadedPath = ref('')
 const allBots = ref<any[]>([])
 const showTemplates = ref(false) // 补货仓库模板弹窗（2026-08-14 二期）
 
-/** 契约 §四：build_mode 全链路默认 column（列式协作），创建表单也以 column 为默认 */
-const DEFAULT_BUILD_MODE: MapArtBuildMode = 'column'
+/** 2026-12-09：放弃多 Bot 协作，创建默认且仅可选打印机引擎 */
+const DEFAULT_BUILD_MODE: MapArtBuildMode = 'printer'
 
 function emptyForm() {
   return {
@@ -193,6 +200,15 @@ function statusTag(s: string): string {
   return 'info'
 }
 
+/** 列表进度百分比（防除零/NaN，夹在 0–100） */
+function taskPct(row: MapArtTaskSummary): number {
+  const total = Number(row.total_blocks ?? 0)
+  const placed = Number(row.placed_blocks ?? 0)
+  if (!Number.isFinite(total) || total <= 0) return 0
+  const p = (Number.isFinite(placed) ? placed : 0) / total
+  return Math.min(100, Math.max(0, Math.round(p * 100)))
+}
+
 async function fetchTasks() {
   loading.value = true
   try {
@@ -203,6 +219,44 @@ async function fetchTasks() {
   } finally {
     loading.value = false
   }
+}
+
+/** 轮询兜底刷新：静默执行（不显示 loading，不打扰用户） */
+async function refreshTasksSilently() {
+  try {
+    const { data } = await mapArtApi.listTasks()
+    tasks.value = data.tasks || []
+  } catch {
+    /* 轮询失败静默：下一次 socket 推送/轮询会再刷新 */
+  }
+}
+
+// ── 实时进度（socket 增量更新对应行 + 轮询兜底） ──
+const POLL_INTERVAL_MS = 5000
+let pollTimer: number | undefined
+let queueTimer: number | undefined
+
+/** build_progress：按 task_id 找到对应行，只回写进度相关字段（不动其它列） */
+function onBuildProgress(data: any) {
+  if (!data?.task_id) return
+  const idx = tasks.value.findIndex(t => t.task_id === data.task_id)
+  if (idx < 0) return
+  const row = tasks.value[idx]
+  const next: MapArtTaskSummary = { ...row }
+  if (typeof data.placed_blocks === 'number') next.placed_blocks = data.placed_blocks
+  if (typeof data.total_blocks === 'number') next.total_blocks = data.total_blocks
+  if (data.status) next.status = data.status
+  if (data.build_mode) next.build_mode = data.build_mode
+  tasks.value.splice(idx, 1, next)
+}
+
+/** task_queue_update：队列/状态变化 → 轻量刷新列表（800ms 去抖，避免连发） */
+function onQueueUpdate() {
+  if (queueTimer !== undefined) return
+  queueTimer = window.setTimeout(() => {
+    queueTimer = undefined
+    refreshTasksSilently()
+  }, 800)
 }
 
 async function onFileChange(uploadFile: any) {
@@ -219,7 +273,7 @@ async function onFileChange(uploadFile: any) {
 
 async function createTask() {
   if (!uploadedPath.value) { ElMessage.warning('请先上传 .litematic 投影文件'); return }
-  // 契约要求：bot_ids 非空（列式协作至少 1 个 bot 才可能推进）
+  // 打印机引擎至少需要 1 个 Mineflayer Bot 承接建造
   const botIds = (form.value.bot_ids || []).filter((id): id is string => !!id)
   if (!botIds.length) { ElMessage.warning('请至少选择 1 个 Mineflayer Bot'); return }
   creating.value = true
@@ -230,7 +284,7 @@ async function createTask() {
       origin_x: form.value.origin_x, origin_y: form.value.origin_y, origin_z: form.value.origin_z,
       bot_ids: botIds,
       rotation: form.value.rotation,
-      // 默认列式（DEFAULT_BUILD_MODE），表单被清空时也不落回旧的 strip
+      // 统一走打印机引擎（DEFAULT_BUILD_MODE = printer）
       build_mode: form.value.build_mode || DEFAULT_BUILD_MODE,
     })
     ElMessage.success('任务创建成功！')
@@ -252,7 +306,29 @@ async function deleteTask(taskId: string) {
   } catch { /* 取消 */ }
 }
 
-onMounted(() => { fetchTasks(); loadBots() })
+onMounted(() => {
+  fetchTasks()
+  loadBots()
+  // 实时进度：订阅 build_progress（按 task_id 更新对应行）与 task_queue_update
+  sockOn('build_progress', onBuildProgress)
+  sockOn('task_queue_update', onQueueUpdate)
+  void sockConnectAsync(8000)
+  // 兜底轮询：socket 未连接/被踢/非管理员时列表也能刷新（5s）
+  pollTimer = window.setInterval(refreshTasksSilently, POLL_INTERVAL_MS)
+})
+
+onUnmounted(() => {
+  sockOff('build_progress', onBuildProgress)
+  sockOff('task_queue_update', onQueueUpdate)
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+  if (queueTimer !== undefined) {
+    window.clearTimeout(queueTimer)
+    queueTimer = undefined
+  }
+})
 </script>
 
 <style scoped>
@@ -260,6 +336,8 @@ onMounted(() => { fetchTasks(); loadBots() })
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
 .header-actions { display: flex; gap: 8px; }
 .page-header h2 { margin: 0; font-size: 20px; }
+.list-progress { display: flex; flex-direction: column; gap: 2px; }
+.list-progress-text { font-size: 12px; color: var(--text-muted); }
 
 /* ============ 移动端适配 ============ */
 @media (max-width: 768px) {

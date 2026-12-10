@@ -4,7 +4,7 @@
  * 运行：node printer/schematic.test.js
  */
 const assert = require('assert');
-const { PrinterJob, normId, positionKey, isFallingBlockName, resolvePlacement } = require('./schematic');
+const { PrinterJob, normId, positionKey, isFallingBlockName, isSlabBlock, isStairBlock, directionYaw, resolvePlacement } = require('./schematic');
 
 const results = [];
 function t(name, fn) {
@@ -63,11 +63,41 @@ t('resolvePlacement 柱状 axis', () => {
   assert.strictEqual(resolvePlacement('oak_log', { axis: 'x' }).face, 'EAST');
   assert.strictEqual(resolvePlacement('oak_log', { axis: 'z' }).face, 'SOUTH');
 });
-t('resolvePlacement 朝向类→AUTO 且标实验性', () => {
-  const r = resolvePlacement('oak_stairs', { facing: 'east', half: 'bottom' });
+t('resolvePlacement 楼梯 bottom+facing → face UP + yaw', () => {
+  const r = resolvePlacement('minecraft:oak_stairs', { facing: 'east', half: 'bottom' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.experimental, false);
+  assert.strictEqual(r.lookYaw, directionYaw('east'));
+  assert.ok(r.lookYaw !== null && r.lookYaw !== undefined);
+});
+t('resolvePlacement 楼梯 top+facing → face DOWN + yaw', () => {
+  const r = resolvePlacement('oak_stairs', { facing: 'north', half: 'top' });
+  assert.strictEqual(r.face, 'DOWN');
+  assert.strictEqual(r.lookYaw, directionYaw('north'));
+});
+t('resolvePlacement 楼梯 无facing → face 确定但仍标实验性', () => {
+  const r = resolvePlacement('oak_stairs', { half: 'bottom' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.experimental, true);
+});
+t('resolvePlacement double 半砖 passes=2', () => {
+  const r = resolvePlacement('oak_slab', { type: 'double' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.passes, 2);
+});
+t('resolvePlacement 其他朝向类（告示）仍 AUTO 实验性', () => {
+  const r = resolvePlacement('oak_sign', { rotation: '8' });
   assert.strictEqual(r.face, 'AUTO');
   assert.strictEqual(r.experimental, true);
-  assert.ok(r.note);
+});
+t('isSlabBlock / isStairBlock / directionYaw', () => {
+  assert.strictEqual(isSlabBlock('minecraft:oak_slab'), true);
+  assert.strictEqual(isSlabBlock('stone'), false);
+  assert.strictEqual(isStairBlock('oak_stairs'), true);
+  assert.strictEqual(isStairBlock('oak_slab'), false);
+  assert.strictEqual(directionYaw('south'), 0);
+  assert.strictEqual(directionYaw('east'), -Math.PI / 2);
+  assert.strictEqual(directionYaw('unknown'), null);
 });
 t('resolvePlacement 普通方块→AUTO 非实验', () => {
   const r = resolvePlacement('stone', null);

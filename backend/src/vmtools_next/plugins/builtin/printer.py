@@ -140,6 +140,9 @@ class Plugin(IPlugin):
         self._tasks: dict[str, asyncio.Task] = {}
         self._auto_started: set[str] = set()
         self._coord_tasks: dict[str, asyncio.Task] = {}
+        # 地图画承接（2026-12-09）：bot_id → build task_id 映射，用于 printer 事件
+        # 额外按 build_{task_id} room 定向推送（全局广播保留以兼容 PrinterView）。
+        self._bot_task: dict[str, str] = {}
 
     # ── 生命周期 ──
     async def load(self, context: PluginContext) -> None:
@@ -204,6 +207,14 @@ class Plugin(IPlugin):
     async def reload(self) -> None:
         await self.load(self._context)
 
+    # ── 地图画承接：bot→task 绑定（printer 事件定向 room 推送用） ──
+    def bind_task(self, bot_id: str, task_id: str) -> None:
+        if bot_id and task_id:
+            self._bot_task[bot_id] = task_id
+
+    def unbind_task(self, bot_id: str) -> None:
+        self._bot_task.pop(bot_id, None)
+
     # ── 事件订阅 ──
     async def on_event(self, event_type: str, payload: dict) -> None:
         if not self._enabled:
@@ -213,7 +224,16 @@ class Plugin(IPlugin):
         if event_type.startswith("printer_"):
             try:
                 from vmtools_next.data.db import sio as _sio
-                await _sio.emit(event_type, payload)
+                _tid = self._bot_task.get(bot_id)
+                _pl = payload
+                if _tid:
+                    _pl = {**(payload or {}), "task_id": _tid}
+                # 全局广播：保持原行为（PrinterView 订阅全局 printer_* 不受影响）
+                await _sio.emit(event_type, _pl)
+                if _tid:
+                    # 地图画承接：额外按 build_{task_id} room 定向推送（房间成员已在 join 时 admin 门禁）
+                    await _sio.emit(event_type, _pl, room=f"build_{_tid}")
+                payload = _pl
             except Exception as exc:
                 logger.debug("emit printer socket event failed: {}", exc)
         if event_type == "printer_progress":
@@ -355,12 +375,68 @@ class Plugin(IPlugin):
             all_ok = all_ok and bool(res.get("success"))
         return {"success": all_ok, "total": len(targets), "bot_count": len(ids), "bots": results}
 
+    async def start_from_targets(self, targets: list[dict], bot_id: str | None = None,
+                                 engine_config: dict | None = None,
+                                 bot_ids: list[str] | None = None,
+                                 name: str = "mapart") -> dict:
+        """从「已是世界坐标的 targets」直接启动打印（不解析 .litematic）。
+
+        供地图画承接层（core/map_art_printer_bridge）调用：DB 的 MapArtBlockState
+        已含旋转后的世界坐标，直接喂 targets，避免重 parse 丢失旋转。
+        """
+        if not targets:
+            return {"success": False, "error": "targets 为空"}
+        ids = [b for b in (bot_ids or []) if b]
+        if not ids:
+            single = bot_id or self._config.get("bot_id") or ""
+            if single:
+                ids = [single]
+        if not ids:
+            return {"success": False, "error": "未配置 bot_id"}
+        if engine_config is None:
+            engine_config = {
+                "range": int(self._config.get("range", 4) or 4),
+                "blocksPerTick": int(self._config.get("blocksPerTick", 8) or 8),
+                "verify": bool(self._config.get("verify", True)),
+                "autoAdvance": bool(self._config.get("autoAdvance", False)),
+                "supplyContainers": list(self._config.get("supply_containers") or []),
+                "skipBlocks": list(self._config.get("skip_blocks") or []),
+                "allowReplace": bool(self._config.get("allow_replace", False)),
+            }
+        if len(ids) == 1:
+            bid = ids[0]
+            client = self._context.pool.get_client(bid) if self._context else None
+            if client is None or not client.is_connected:
+                return {"success": False, "error": f"bot {bid} 未连接"}
+            return await self._load_and_start_one(
+                bid, client, targets, engine_config, litematic_path="", use_coord=False,
+                job_name=name)
+        # 多 bot 分区（地图画弃多 bot，仅兼容保留）
+        from vmtools_next.core.printer_coordinator import partition_targets_rectangular
+        parts = partition_targets_rectangular(targets, len(ids), axis="z")
+        results = []
+        all_ok = True
+        for bid, part in zip(ids, parts):
+            client = self._context.pool.get_client(bid) if self._context else None
+            if not part or client is None or not client.is_connected:
+                results.append({"bot_id": bid, "success": False, "error": "空分区或未连接"})
+                all_ok = False
+                continue
+            res = await self._load_and_start_one(
+                bid, client, part, engine_config, litematic_path="", use_coord=False,
+                job_name=name)
+            results.append({"bot_id": bid, "success": res.get("success")})
+            all_ok = all_ok and bool(res.get("success"))
+        return {"success": all_ok, "total": len(targets), "bot_count": len(ids), "bots": results}
+
     async def _load_and_start_one(self, bot_id: str, client, targets: list[dict],
-                                  engine_config: dict, litematic_path: str, use_coord: bool) -> dict:
+                                  engine_config: dict, litematic_path: str, use_coord: bool,
+                                  job_name: str | None = None) -> dict:
         """给单个 bot 分块下发 + 启动 + （可选）启动协调器。"""
         total = len(targets)
         chunk_size = max(1000, int(self._config.get("chunk_size", 20000) or 20000))
         logger.info("下发打印任务：bot={} 目标={} 分块={}", bot_id, total, chunk_size)
+        job_title = job_name or f"litematic:{litematic_path}"
         try:
             idx = 0
             first = True
@@ -369,7 +445,7 @@ class Plugin(IPlugin):
                 is_last = (idx + chunk_size) >= total
                 res = await client.printer_load_job(
                     targets=chunk,
-                    name=f"litematic:{litematic_path}",
+                    name=job_title,
                     begin=first,
                     append=not first,
                     commit=is_last,

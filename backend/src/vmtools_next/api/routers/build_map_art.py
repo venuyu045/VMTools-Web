@@ -183,24 +183,10 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
         return False, "任务无方块数据（投影解析结果缺失），无法启动"
 
     # 2026-08-19：按 build_mode 选择协调器（column=列式协作 / strip=旧分区独立）
-    # 2026-10-28 B12 + 架构重构：build_mode 由 resolve_build_mode() 归一（唯一默认
-    #   column），协调器由 `create_coordinator()` 统一工厂按模式创建——
+    # 2026-12-09 方案B：新增 printer=打印机引擎承接（core/map_art_printer_bridge）。
     #   API 手动启动 / TaskScheduler 队列 / 定时任务三路共用本函数 → 完全同源。
-    #   注册表也只剩一张（register_coordinator），不再区分 multi/strip。
     build_mode = resolve_build_mode(task)
-    coord = create_coordinator(
-        task_id=task_id,
-        projection_data={
-            "layers": _layers,
-            "regions": {"Main": {
-                "size": {"x": task.projection_size_x, "z": task.projection_size_z},
-            }},
-        },
-        origin_x=task.origin_x,
-        origin_y=task.origin_y,
-        origin_z=task.origin_z,
-        build_mode=build_mode,
-    )
+
     # 地图画建造仅支持 mineflayer 引擎：所有 bot 必须为 MF，且只从 mineflayer pool 取 client
     from vmtools_next.main import get_pool_for_engine
     from vmtools_next.core.bot_engine import resolve_bot_engine
@@ -224,6 +210,30 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
 
     if not bot_mcps:
         return False, "没有可用的 Mineflayer Bot（未连接）"
+
+    # ── 方案B：打印机引擎承接（build_mode="printer"）──
+    if build_mode == "printer":
+        from vmtools_next.core.map_art_printer_bridge import start_map_art_task
+        try:
+            ok, msg = await start_map_art_task(task_id, db, bot_mcps)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("[%s] printer 承接启动失败", task_id)
+            return False, f"启动失败：{e}"
+        return ok, msg
+
+    coord = create_coordinator(
+        task_id=task_id,
+        projection_data={
+            "layers": _layers,
+            "regions": {"Main": {
+                "size": {"x": task.projection_size_x, "z": task.projection_size_z},
+            }},
+        },
+        origin_x=task.origin_x,
+        origin_y=task.origin_y,
+        origin_z=task.origin_z,
+        build_mode=build_mode,
+    )
 
     try:
         await coord.start(bot_mcps)
@@ -455,6 +465,11 @@ async def create_task(
     # 校验拒绝 → 任务永远无法启动（P1 修复：创建时即强校验）。
     if not data.bot_ids:
         raise HTTPException(status_code=400, detail="请至少选择 1 个 Mineflayer Bot")
+    # M5（2026-12-10 QA）：printer 承接为单 Bot 全量，创建端强制只取第 1 个（避免多选白占/进度串行覆盖）。
+    if resolve_build_mode(data.build_mode) == "printer" and len(data.bot_ids) > 1:
+        logger.warning("[map-art] printer 模式仅支持单 Bot，忽略其余 %d 个：%s",
+                       len(data.bot_ids) - 1, data.bot_ids[1:])
+        data.bot_ids = data.bot_ids[:1]
     from vmtools_next.core.bot_engine import resolve_bot_engine
     for bid in data.bot_ids:
         engine = resolve_bot_engine(bid, db)
@@ -703,6 +718,20 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
     except Exception:
         pass  # 聚合失败回退原 placed_count（保持接口可用）
 
+    # 方案B：printer 承接 —— REST 用 sweeper 实时 done 回填（P-B8：详情/列表进度正确）
+    _plive: dict = {}
+    _pb0: dict = {}
+    try:
+        _coord2 = resolve_coordinator(task_id)
+        if (_coord2 is not None and getattr(_coord2, "build_mode", None) == "printer"
+                and hasattr(_coord2, "live_progress")):
+            _plive = _coord2.live_progress() or {}
+            _pb0 = (_plive.get("bots") or [{}])[0] if _plive else {}
+            _pb_bot_id = _pb0.get("bot_id")
+    except Exception:
+        _plive = {}
+        _pb0 = {}
+
     return {
         "task_id": task.task_id,
         "name": task.name,
@@ -729,8 +758,8 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
         },
         "origin": {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z},
         "progress": {
-            "total_blocks": task.total_blocks,
-            "placed_blocks": task.placed_blocks,
+            "total_blocks": int(_plive.get("total_blocks") or task.total_blocks or 0),
+            "placed_blocks": int(_plive.get("placed_blocks") if _plive else (task.placed_blocks or 0)),
             "verified_blocks": task.verified_blocks,
         },
         "materials": [
@@ -748,8 +777,8 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
             {
                 "bot_id": b.bot_id,
                 "bot_name": b.bot_name,
-                # 运行中优先用协调器实时状态（DB 快照会过期）
-                "state": (_live.get(b.bot_id) or {}).get("state") or b.state,
+                # 运行中优先用协调器实时状态（DB 快照会过期）；printer 承接用 sweeper 实时值
+                "state": (_pb0.get("state") if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else ((_live.get(b.bot_id) or {}).get("state") or b.state)),
                 # 2026-08-19：列式协作模式扩展（旧任务无该字段，前端回退 0/1）
                 "column": (_live.get(b.bot_id) or {}).get("column", b.column_index or 0),
                 # 2026-10-28：排号取协调器实时值（列式排级推进后 DB 快照过期）
@@ -757,19 +786,19 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
                 # 2026-08-16 审查修复：region 为投影相对坐标，前端画布按世界坐标渲染
                 # （blocks 已是世界坐标）——统一转世界坐标（origin + 相对），防区域框错位。
                 "region": _region_world(b, task),
-                # 权威字段（与 WS `build_bot_status` 一致）
-                "blocks_placed": b.blocks_placed,
-                "blocks_total": b.blocks_total,
+                # 权威字段（与 WS `build_bot_status` 一致）；printer 承接用 sweeper 实时值
+                "blocks_placed": (_pb0.get("blocks_placed", b.blocks_placed) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.blocks_placed),
+                "blocks_total": (_pb0.get("blocks_total", b.blocks_total) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.blocks_total),
                 "current_row": b.current_row,
-                "place_rate": b.place_rate,
+                "place_rate": (_pb0.get("place_rate", b.place_rate) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.place_rate),
                 # ── 2026-10-28 A1 修复：后端补 `placed/total/rate` 别名 ──
                 # 前端模板（MapArtBuildView.vue）读的是 bot.placed / bot.total / bot.rate，
                 # 而本接口与 `build_bot_status` 给的是 blocks_placed/blocks_total/place_rate
                 # → 每 bot 进度恒 0%、文本 `undefined / undefined`、速率恒 0.0。
                 # 契约（重构方案 §四）：两组字段同时给，前端改不改都能显示。
-                "placed": b.blocks_placed or 0,
-                "total": b.blocks_total or 0,
-                "rate": b.place_rate or 0.0,
+                "placed": (_pb0.get("placed", b.blocks_placed or 0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.blocks_placed or 0)),
+                "total": (_pb0.get("total", b.blocks_total or 0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.blocks_total or 0)),
+                "rate": (_pb0.get("rate", b.place_rate or 0.0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.place_rate or 0.0)),
             }
             for b in bots
         ],
@@ -924,7 +953,18 @@ def _rebuild_assignments(task, db: Session) -> None:
         build_mode = resolve_build_mode(task)
         size_x = task.projection_size_x or 128
         size_z = task.projection_size_z or 128
-        if build_mode == "column":
+        if build_mode == "printer":
+            # M5：printer 承接=单 Bot 全量区域（不是 strip 分区），只保留 1 条 assignment 覆盖整张图。
+            for s in survivors:
+                s.column_index = None
+                s.region_x_start = 0
+                s.region_x_end = max(0, size_x - 1)
+                s.region_z_start = 0
+                s.region_z_end = max(0, size_z - 1)
+                s.blocks_total = size_x * size_z
+                s.blocks_placed = 0
+                s.current_row = -1
+        elif build_mode == "column":
             # 列式：按顺序分配列号（0-based，第 i 个 bot → 列 i），
             # region 字段置「整列」虚拟范围 [col, col] × [0, size_z-1]（0-based）。
             for i, s in enumerate(survivors):
@@ -975,6 +1015,10 @@ async def manage_task_bot(
     # 用户需能调整 bot 后再重启；未运行任务直接改 assignment，运行中走 coordinator）
     if task.status == "completed":
         raise HTTPException(status_code=400, detail="任务已完成，不允许操作 Bot")
+
+    # 方案B：printer 承接为单 Bot，不支持运行中增删 Bot（避免 sweeper 无 add/remove 报 500）
+    if resolve_build_mode(task) == "printer":
+        raise HTTPException(status_code=400, detail="printer 承接模式为单 Bot，不支持增删 Bot")
 
     # 2026-10-28 P4：column/strip 双模式统一取协调器（列式任务此前恒为 None →
     # 运行中增删 Bot 一律走「未运行」分支，改了 assignment 却没通知引擎）
@@ -1546,7 +1590,11 @@ async def get_task_bots_inventory(task_id: str, db: Session = Depends(get_db),
     coord = resolve_coordinator(task_id)
     if not coord:
         return {"bots": []}
-    return {"bots": await coord.get_bot_inventory()}
+    _fn = getattr(coord, "get_bot_inventory", None)
+    if _fn is None:
+        # 方案B printer 承接：sweeper 不提供背包聚合 → 返回空（前端判空跳过）
+        return {"bots": []}
+    return {"bots": await _fn()}
 
 
 @router.get("/tasks/{task_id}/blocks/placed")

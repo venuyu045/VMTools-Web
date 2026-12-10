@@ -1,0 +1,346 @@
+"""test_map_art_printer_bridge.py — 地图画→打印机承接层（方案B）确定性单测。
+
+覆盖：
+  1. build_targets：MapArtBlockState（世界坐标）→ printer targets（坐标不变、state 拆分、跳过 air）。
+  2. printer_status_to_build_payload：进度桥接口径（placed=done；rate 扣 done_baseline；
+     eta=remaining/本轮速率；elapsed<=0 不产生除零/NaN）。
+  3. MapArtSweeperCoordinator：Python 前沿爬行能把单层平地「边放边踩」建完（真实世界由
+     FakeClient 模拟「引擎放置范围内目标」）。
+
+不依赖真实 MC 服务器 / Node 引擎（纯 Python 确定性）。
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from vmtools_next.core.map_art_printer_bridge import (
+    build_targets,
+    printer_status_to_build_payload,
+    MapArtSweeperCoordinator,
+    default_engine_config,
+)
+
+
+# ───────────────────────── 1) build_targets ─────────────────────────
+def test_build_targets_from_db():
+    # 独立 sqlite 内存库，只建本次用到的表（FK 不强制）
+    from vmtools_next.data.db import Base
+    import vmtools_next.data.models.build_map_art as _m  # noqa: F401  (注册表)
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        rows = [
+            {"task_id": "t1", "x": 100, "y": 64, "z": 200, "expected_block": "minecraft:white_wool"},
+            {"task_id": "t1", "x": 101, "y": 64, "z": 200,
+             "expected_block": "minecraft:oak_stairs[facing=north,half=bottom]"},
+            {"task_id": "t1", "x": 102, "y": 64, "z": 200, "expected_block": "minecraft:air"},
+        ]
+        db.execute(_m.MapArtBlockState.__table__.insert(), rows)
+        db.commit()
+
+        targets = build_targets(db, "t1")
+        assert len(targets) == 2, "air 应被跳过"
+        by_x = {t["x"]: t for t in targets}
+        assert by_x[100]["block"] == "minecraft:white_wool"
+        assert by_x[100]["y"] == 64 and by_x[100]["z"] == 200
+        assert "state" not in by_x[100]
+        # 楼梯 state 子集透传
+        assert by_x[101]["block"] == "minecraft:oak_stairs"
+        assert by_x[101]["state"] == {"facing": "north", "half": "bottom"}
+    finally:
+        db.close()
+
+
+# ───────────────────────── 2) 进度桥接 ─────────────────────────
+class _Task:
+    task_id = "t1"
+    total_blocks = 64
+
+
+def test_payload_baseline_and_eta():
+    st = {"state": "running", "total": 64, "done": 20, "remaining": 44, "elapsedSec": 100.0}
+    p = printer_status_to_build_payload(_Task(), st, done_baseline=4, bot_id="mf-001", bot_name="MapBot")
+    # placed 用真实 done（进度条如实）
+    assert p["placed_blocks"] == 20
+    assert p["total_blocks"] == 64
+    # 速率扣基线：新增 16 块 / (100/60 min) = 9.6 块/分
+    assert abs(p["net_rate"] - 9.6) < 0.2, p["net_rate"]
+    # eta = remaining / 本轮速率 = 44 / (16/100) = 275s
+    assert abs(p["eta_sec"] - 275.0) < 1.0, p["eta_sec"]
+    assert p["net_eta"] == p["eta_sec"]
+    assert p["build_mode"] == "printer"
+    assert p["bots"][0]["placed"] == 20
+    assert p["bots"][0]["blocks_placed"] == 20
+    # 状态映射：reconciling→running 等
+    assert printer_status_to_build_payload(_Task(), {**st, "state": "reconciling"})["status"] == "running"
+    assert printer_status_to_build_payload(_Task(), {**st, "state": "stopped"})["status"] == "cancelled"
+
+
+def test_payload_zero_elapsed_no_nan():
+    st = {"state": "running", "total": 64, "done": 0, "remaining": 64, "elapsedSec": 0}
+    p = printer_status_to_build_payload(_Task(), st, done_baseline=0)
+    assert p["net_rate"] == 0.0
+    assert p["eta_sec"] == 0.0
+    assert not math.isnan(p["net_rate"]) and not math.isnan(p["eta_sec"])
+
+
+def test_payload_resume_not_inflated():
+    """断点续建：done 含大量基线时，速率不应虚高（C1 修复验证）。"""
+    st = {"state": "running", "total": 1000, "done": 900, "remaining": 100, "elapsedSec": 60.0}
+    p = printer_status_to_build_payload(_Task(), st, done_baseline=880)  # 本轮仅新增 20
+    # 新增 20 / 1min = 20 块/分（而不是 900/分）
+    assert abs(p["net_rate"] - 20.0) < 0.5, p["net_rate"]
+    assert p["placed_blocks"] == 900  # 进度条仍显示真实 900
+
+
+# ───────────────────────── 3) 前沿爬行协调器 ─────────────────────────
+class FakeClient:
+    """模拟 bot + 理想引擎：move_to 后引擎把「交互半径内」的目标变为实体。"""
+
+    def __init__(self, targets, start, rng=4, y_ground=63):
+        self.targets = targets
+        self.target_keys = {(t["x"], t["y"], t["z"]) for t in targets}
+        self.placed: set = set()
+        self.pos = list(start)
+        self.rng = rng
+        self.y_ground = y_ground
+        self.moves = []
+        xs = [t["x"] for t in targets]; zs = [t["z"] for t in targets]
+        self.minx, self.maxx = min(xs), max(xs)
+        self.minz, self.maxz = min(zs), max(zs)
+
+    def _world_name(self, x, y, z):
+        if (x, y, z) in self.placed:
+            return "stone"
+        # 北/外侧地面：y==y_ground 覆盖建造区外扩一圈
+        if y == self.y_ground and (self.minx - 2) <= x <= (self.maxx + 2) and (self.minz - 2) <= z <= (self.maxz + 2):
+            return "stone"
+        return "air"
+
+    async def get_world_block_at(self, x, y, z):
+        name = self._world_name(x, y, z)
+        return {"success": True, "exists": name != "air", "name": name}
+
+    async def get_player_state(self):
+        return {"success": True, "location": {"x": self.pos[0], "y": self.pos[1], "z": self.pos[2]}, "health": 20}
+
+    def _place_in_range(self):
+        px, py, pz = self.pos
+        for t in self.targets:
+            if (t["x"], t["y"], t["z"]) in self.placed:
+                continue
+            d = math.sqrt((px + 0.5 - t["x"] - 0.5) ** 2 + (py + 0.5 - t["y"] - 0.5) ** 2 + (pz + 0.5 - t["z"] - 0.5) ** 2)
+            if d <= self.rng and (int(px), int(py), int(pz)) != (t["x"], t["y"], t["z"]):
+                self.placed.add((t["x"], t["y"], t["z"]))
+
+    async def move_to(self, x, y, z, max_offset=0, timeout_ms=8000):
+        self.moves.append((x, y, z))
+        self.pos = [x, y, z]
+        self._place_in_range()
+        return {"success": True}
+
+    async def send_chat(self, msg):
+        return {"success": True}
+
+    async def printer_status(self):
+        total = len(self.targets)
+        done = len(self.placed)
+        return {"success": True, "status": {
+            "state": "completed" if done >= total else "running",
+            "total": total, "done": done, "remaining": max(0, total - done),
+        }}
+
+    async def printer_pause(self):
+        return {"success": True}
+
+    async def printer_resume(self):
+        return {"success": True}
+
+    async def printer_stop(self):
+        return {"success": True}
+
+
+def _flat_targets(w, h, y=64, x0=0, z0=0):
+    out = []
+    for x in range(x0, x0 + w):
+        for z in range(z0, z0 + h):
+            out.append({"x": x, "y": y, "z": z, "block": "stone", "item": "minecraft:stone"})
+    return out
+
+
+@pytest.mark.asyncio
+async def test_sweeper_crawls_and_completes_flat_plane():
+    targets = _flat_targets(6, 6)
+    client = FakeClient(targets, start=(0, 64, -1))
+    sleep = lambda s: asyncio.sleep(0)  # 快进
+    coord = MapArtSweeperCoordinator(
+        task_id="t-flat", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=120, move_interval_ms=0, persist=False, sleep=sleep,
+    )
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=10)
+    except asyncio.TimeoutError:
+        pytest.fail(f"爬行未在超时内完成：placed={len(client.placed)}/{len(targets)}")
+    assert len(client.placed) == len(targets), f"应全部建成：{len(client.placed)}/{len(targets)}"
+    assert len(client.moves) >= 1
+    assert coord._completed is True
+    assert coord._final_status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_sweeper_stop():
+    targets = _flat_targets(4, 4)
+    client = FakeClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-stop", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=120, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0),
+    )
+    await coord.start({})
+    await coord.stop()
+    assert coord._completed is True
+    assert coord._final_status == "cancelled"
+
+
+def test_default_engine_config_keys():
+    cfg = default_engine_config()
+    for k in ("range", "blocksPerTick", "verify", "autoAdvance", "reconcileOnStart"):
+        assert k in cfg
+
+
+@pytest.mark.asyncio
+async def test_find_frontier_skips_near_done_reaches_far():
+    """回归：近处大量已完成目标不应遮蔽远处未完成目标（16×16 停机根因）。"""
+    # 近处 30 个目标（全部预置为已完成）+ 远处 1 个未完成目标
+    near = [{"x": x, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"} for x in range(0, 30)]
+    far = [{"x": 30, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"}]
+    targets = near + far
+    client = FakeClient(targets, start=(0, 64, -1))
+    for t in near:  # 近处全部已完成
+        client.placed.add((t["x"], t["y"], t["z"]))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-frontier", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=120, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0),
+    )
+    stand, target = await coord._find_frontier((0.0, 64.0, -1.0))
+    assert target is not None, "近处全完成时不应误判无前沿"
+    assert target["x"] == 30, f"应找到远处未完成目标 (30,64,0)，实际 {target}"
+    assert stand is not None
+    # 已完成的近处目标应进入 done 缓存
+    assert (0, 64, 0) in coord._done_cache
+
+
+# ───────────────────────── QA 复审修复回归 ─────────────────────────
+class _StatusClient(FakeClient):
+    """可注入任意 printer_status 的假客户端（用于 S1/M2 场景）。"""
+    def __init__(self, targets, start, fixed):
+        super().__init__(targets, start)
+        self._fixed = fixed
+
+    async def printer_status(self):
+        return {"success": True, "status": dict(self._fixed)}
+
+
+@pytest.mark.asyncio
+async def test_S1_no_fake_complete_when_failed():
+    """S1：引擎 remaining==0 但有 failed 时，绝不得判 completed，也不得 placed=total。"""
+    targets = [{"x": i, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"} for i in range(4)]
+    # 仅放了 2 块（world 真值），另 2 块被占/失败；引擎报 completed + remaining=0 + failed=1
+    fixed = {"state": "completed", "total": 4, "done": 2, "remaining": 0, "failed": 1, "skipped": 0}
+    client = _StatusClient(targets, start=(0, 64, -1), fixed=fixed)
+    client.placed = {(0, 64, 0), (1, 64, 0)}  # 只有 2 块真实存在
+    coord = MapArtSweeperCoordinator(
+        task_id="tS1", task=_Task(), targets=targets, bot_id="b", bot_name="b",
+        client=client, auto_advance=False, persist=False, sleep=lambda s: asyncio.sleep(0))
+    await coord._finalize(final_status="completed", reason="引擎报完成")
+    assert coord._final_status == "failed", f"有 failed 不得判 completed，实际 {coord._final_status}"
+    p = coord.live_progress()
+    assert p["placed_blocks"] == 2, f"placed 必须用真实已放(2)，不得写 total(4)，实际 {p['placed_blocks']}"
+    assert p["placed_blocks"] != p["total_blocks"]
+
+
+@pytest.mark.asyncio
+async def test_S1_finalize_complete_only_when_truly_all():
+    """S1 正向：真实全部已放且无 failed 时才判 completed、placed=total。"""
+    targets = [{"x": i, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"} for i in range(4)]
+    fixed = {"state": "completed", "total": 4, "done": 4, "remaining": 0, "failed": 0, "skipped": 0}
+    client = _StatusClient(targets, start=(0, 64, -1), fixed=fixed)
+    client.placed = {(t["x"], 64, 0) for t in targets}
+    coord = MapArtSweeperCoordinator(
+        task_id="tS1ok", task=_Task(), targets=targets, bot_id="b", bot_name="b",
+        client=client, auto_advance=False, persist=False, sleep=lambda s: asyncio.sleep(0))
+    await coord._finalize(final_status="completed")
+    assert coord._final_status == "completed"
+    assert coord.live_progress()["placed_blocks"] == 4
+
+
+@pytest.mark.asyncio
+async def test_M2_stall_timeout_fails():
+    """M2：done 长期不增长 → 停滞超时升级 failed，不再无限 running。"""
+    targets = [{"x": i, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"} for i in range(4)]
+    fixed = {"state": "running", "total": 4, "done": 0, "remaining": 4, "failed": 0, "skipped": 0}
+    client = _StatusClient(targets, start=(0, 64, -1), fixed=fixed)
+    coord = MapArtSweeperCoordinator(
+        task_id="tM2", task=_Task(), targets=targets, bot_id="b", bot_name="b",
+        client=client, auto_advance=False, persist=False,
+        stall_timeout_s=0.05, sleep=lambda s: asyncio.sleep(0))
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=5)
+    except asyncio.TimeoutError:
+        pytest.fail("停滞超时未触发，任务仍在 running（M2 未修好）")
+    assert coord._final_status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_A12_total_uses_targets_len():
+    """A12：total 口径用真实 targets 数（过滤 air 后），不因 DB parser 计数偏大而到不了 100%。"""
+    class _T2:
+        task_id = "tA12"; total_blocks = 999  # DB 口径偏大
+    targets = [{"x": i, "y": 64, "z": 0, "block": "stone", "item": "minecraft:stone"} for i in range(5)]
+    client = FakeClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="tA12", task=_T2(), targets=targets, bot_id="b", bot_name="b",
+        client=client, persist=False, sleep=lambda s: asyncio.sleep(0))
+    assert coord.total_blocks == 5
+
+
+def test_M5_rebuild_assignments_printer_full_region():
+    """M5：printer 模式重建 assignment 应整图全量（非 strip 分区）。"""
+    from vmtools_next.data.db import Base
+    import vmtools_next.data.models.build_map_art as _m
+    from vmtools_next.api.routers.build_map_art import _rebuild_assignments
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine); db = Session()
+    try:
+        task = _m.MapArtTask(task_id="tM5", name="x", projection_file_path="p",
+                             projection_size_x=16, projection_size_z=16, build_mode="printer",
+                             total_blocks=256)
+        db.add(task); db.flush()
+        db.add(_m.MapArtBotAssignment(task_id="tM5", bot_id="b1", region_x_start=0, region_x_end=3))
+        db.add(_m.MapArtBotAssignment(task_id="tM5", bot_id="b2", region_x_start=4, region_x_end=7))
+        db.commit()
+        _rebuild_assignments(task, db)
+        db.commit()
+        rows = db.query(_m.MapArtBotAssignment).filter(_m.MapArtBotAssignment.task_id == "tM5").all()
+        assert rows, "应有 assignment"
+        for r in rows:
+            assert r.region_x_start == 0 and r.region_x_end == 15, f"printer 应整图全量，实际 {r.region_x_start}..{r.region_x_end}"
+            assert r.region_z_start == 0 and r.region_z_end == 15
+            assert r.blocks_total == 256
+    finally:
+        db.close()

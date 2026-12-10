@@ -92,6 +92,8 @@ class MapArtTask(Base):
     sleep_z = Column(Integer, nullable=True)
 
     # 建造模式（2026-08-19）：strip=旧分区独立模式（Z轴分区），column=新列式协作模式
+    # 2026-12-09 方案B：新增 printer=打印机引擎承接（core/map_art_printer_bridge，
+    #   单 Bot，Node 引擎放置 + Python 前沿爬行；弃多 bot 协作）。
     # ⚠️ 2026-10-28 B12 修复：全链路默认值统一为 column（此前模型默认 strip、
     #   API 创建强制 column、getattr 兜底 strip → 三处不一致，旧任务/异常行按 strip 跑）。
     #   唯一默认值来源：本列默认 + api/routers/build_map_art.py 的 DEFAULT_BUILD_MODE

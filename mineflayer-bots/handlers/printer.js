@@ -20,6 +20,7 @@
 
 const { PrinterJob, normId } = require('../printer/schematic');
 const { PrinterEngine } = require('../printer/printer_engine');
+const { Vec3 } = require('vec3');
 
 /**
  * @param {import('mineflayer').Bot} bot
@@ -58,6 +59,11 @@ function createPrinterHandlers(bot, deps = {}) {
     if ('tickIntervalMs' in c) c.tickIntervalMs = clampInt(c.tickIntervalMs, 5, 5000, 50);
     if ('verify' in c) c.verify = !!c.verify;
     if ('skipExisting' in c) c.skipExisting = !!c.skipExisting;
+    if ('controlFacing' in c) c.controlFacing = !!c.controlFacing;
+    if ('verifyPollMs' in c) c.verifyPollMs = clampInt(c.verifyPollMs, 1, 1000, 8);
+    if ('verifyTimeoutMs' in c) c.verifyTimeoutMs = clampInt(c.verifyTimeoutMs, 1, 5000, 300);
+    if ('stallTimeoutMs' in c) c.stallTimeoutMs = clampInt(c.stallTimeoutMs, 0, 600000, 20000);
+    if ('stallAction' in c) c.stallAction = (c.stallAction === 'skip' ? 'skip' : 'fail');
     if ('reconcileOnStart' in c) c.reconcileOnStart = !!c.reconcileOnStart;
     if ('autoAdvance' in c) c.autoAdvance = !!c.autoAdvance;
     if ('allowReplace' in c) c.allowReplace = !!c.allowReplace;

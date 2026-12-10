@@ -4,8 +4,13 @@ import client from './client'
 // 类型定义：与后端契约对齐（docs/dev/map-art-重构方案-2026-10-28.md §四）
 // ══════════════════════════════════════════════════════════════════════════
 
-/** 建造模式：column = 多 Bot 列式协作（2026-10-28 起全链路默认）；strip = 旧分区独立 */
-export type MapArtBuildMode = 'column' | 'strip'
+/**
+ * 建造模式：
+ *   - printer = 打印机引擎（2026-12-09 起默认；单 Bot 全量逐格建造，替代多 Bot 协作）
+ *   - column  = 旧多 Bot 列式协作（历史任务兼容展示，前端不再提供创建入口）
+ *   - strip   = 旧分区独立模式（历史任务兼容展示）
+ */
+export type MapArtBuildMode = 'printer' | 'column' | 'strip'
 
 /** 任务控制动作（POST /tasks/{id}/control 的 action） */
 export type MapArtControlAction = 'start' | 'pause' | 'resume' | 'stop'
@@ -214,9 +219,13 @@ export function squadDirectionLabel(direction?: number | string | null): string 
   return direction >= 0 ? 'y+' : 'y-'
 }
 
-/** 建造模式中文名 */
+/** 建造模式中文名（printer 为当前默认；column/strip 仅历史任务兼容展示） */
 export function buildModeLabel(mode?: string | null): string {
-  return mode === 'column' ? '多Bot协作（列式）' : '分区独立'
+  const m = (mode || '').toLowerCase()
+  if (m === 'printer') return '打印机'
+  if (m === 'strip') return '分区独立'
+  if (m === 'column') return '多Bot协作（列式）'
+  return mode ? String(mode) : '-'
 }
 
 /**

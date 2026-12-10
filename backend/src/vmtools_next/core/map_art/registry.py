@@ -17,6 +17,9 @@ _COORDINATORS: dict[str, object] = {}
 
 BUILD_MODE_COLUMN = "column"
 BUILD_MODE_STRIP = "strip"
+# 方案B（2026-12-09）：地图画改用打印机引擎承接（core/map_art_printer_bridge）。
+BUILD_MODE_PRINTER = "printer"
+_VALID_MODES = (BUILD_MODE_COLUMN, BUILD_MODE_STRIP, BUILD_MODE_PRINTER)
 
 
 def resolve_build_mode(target=None) -> str:
@@ -27,14 +30,22 @@ def resolve_build_mode(target=None) -> str:
     elif target is not None:
         raw = getattr(target, "build_mode", None)
     mode = (raw or "").strip().lower()
-    return mode if mode in (BUILD_MODE_COLUMN, BUILD_MODE_STRIP) else BUILD_MODE_COLUMN
+    return mode if mode in _VALID_MODES else BUILD_MODE_COLUMN
 
 
 def create_coordinator(task_id: str, projection_data: dict,
                        origin_x: int, origin_y: int, origin_z: int,
                        build_mode: str = BUILD_MODE_COLUMN):
-    """按 build_mode 造协调器（延迟导入，避免循环依赖）。"""
+    """按 build_mode 造协调器（延迟导入，避免循环依赖）。
+
+    ⚠️ ``printer`` 模式不走本工厂：它需要 db 与 MapArtBlockState targets，由
+    ``core/map_art_printer_bridge.start_map_art_task`` 直接构建
+    ``MapArtSweeperCoordinator``（见 execute_map_art_start 的 printer 分支）。
+    这里显式报错，避免被误用一个无数据源的协调器。
+    """
     mode = resolve_build_mode(build_mode)
+    if mode == BUILD_MODE_PRINTER:
+        raise ValueError("printer 模式请使用 start_map_art_task()，不支持 create_coordinator")
     if mode == BUILD_MODE_STRIP:
         from vmtools_next.core.map_art.strip_engine import MapArtCoordinator
 

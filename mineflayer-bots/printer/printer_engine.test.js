@@ -65,7 +65,7 @@ async function runUntilComplete(engine, timeoutMs = 5000) {
   let s = engine.getStatus();
   while (Date.now() - t0 < timeoutMs) {
     s = engine.getStatus();
-    if (s.state === 'completed' || s.state === 'stopped') break;
+    if (s.state === 'completed' || s.state === 'stopped' || s.state === 'failed') break;
     await new Promise((r) => setTimeout(r, 20));
   }
   // 无论是否完成都停掉引擎，清理后台定时器（否则 T3 这类永远等待的任务会让进程挂起）
@@ -305,6 +305,155 @@ async function testCase(name, fn) {
     assert.ok(dug, '应先挖掉 (0,64,0) 的 dirt');
     assert.strictEqual((world.get('0,64,0') || {}).name, 'stone', '最终应为 stone');
     assert.strictEqual(s.done, 1);
+  });
+
+  // ── T11：楼梯 facing 通过 bot.look(yaw) 控制（朝向准确率） ──
+  await testCase('T11 楼梯 facing 由 bot.look 控制', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const lookRef = { yaw: null };
+    const yawToFacing = (y) => {
+      const PI = Math.PI;
+      if (y === null || y === undefined) return 'north';
+      if (Math.abs(y) < 1e-6) return 'south';
+      if (Math.abs(y - PI / 2) < 1e-6) return 'west';
+      if (Math.abs(Math.abs(y) - PI) < 1e-6) return 'north';
+      if (Math.abs(y + PI / 2) < 1e-6) return 'east';
+      return 'north';
+    };
+    const stateFn = (face) => ({ half: face === 'DOWN' ? 'top' : 'bottom', facing: yawToFacing(lookRef.yaw) });
+    const io = makeIo(world, new Set(['oak_stairs']), log, stateFn);
+    const bot = { entity: { position: { x: 0, y: 64, z: 0 } }, look: async (yaw) => { lookRef.yaw = yaw; } };
+    const job = new PrinterJob('T11');
+    job.addTargets([[0, 64, 0, 'minecraft:oak_stairs', { facing: 'east', half: 'bottom' }]]);
+    job.finalize();
+    const engine = new PrinterEngine(bot, io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5, stateMismatchMax: 3, failCooldownMs: 1,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    const place = log.find((x) => x.block);
+    assert.strictEqual(place.face, 'UP', 'bottom 楼梯应点 UP 面，实际 ' + place.face);
+    assert.strictEqual((world.get('0,64,0') || {}).props.facing, 'east', '朝向应为 east');
+    assert.strictEqual(s.done, 1);
+  });
+
+  // ── T12：double 半砖 → 放两次合并为双层 ──
+  await testCase('T12 double 半砖放两次合并', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const stateFn = (face) => {
+      const cur = world.get('0,64,0');
+      if (cur && cur.name === 'oak_slab' && cur.props && cur.props.type === 'bottom') return { type: 'double' };
+      return { type: 'bottom' };
+    };
+    const io = makeIo(world, new Set(['oak_slab']), log, stateFn);
+    const job = new PrinterJob('T12');
+    job.addTargets([[0, 64, 0, 'minecraft:oak_slab', { type: 'double' }]]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    const places = log.filter((x) => x.block);
+    assert.strictEqual(places.length, 2, 'double 半砖应放 2 次，实际 ' + places.length);
+    assert.strictEqual((world.get('0,64,0') || {}).props.type, 'double');
+    assert.strictEqual(s.done, 1);
+  });
+
+  // ── T13：可替换方块（草丛）不判永久失败，可覆盖放置 ──
+  await testCase('T13 可替换方块(草丛)覆盖放置不误判失败', async () => {
+    const world = makeWorld({ '0,64,0': 'short_grass' });
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const job = new PrinterJob('T13');
+    job.addTargets([[0, 64, 0, 'minecraft:stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 1, '应覆盖草丛放上 stone');
+    assert.strictEqual(s.failed, 0, '不应判失败');
+    assert.strictEqual((world.get('0,64,0') || {}).name, 'stone');
+  });
+
+  // ── T14：仅剩 bot 自身站立格 → 停滞超时后标 skipped 并结束（不无限 running） ──
+  await testCase('T14 仅剩 bot 站立格→停滞超时跳过并结束', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const origPlace = io.placeBlock;
+    // 模拟服务器拒绝在 bot 身体所在格放置
+    io.placeBlock = async ({ x, y, z, face }) => {
+      if (x === 0 && y === 64 && z === 0) return { success: false, error: 'occupied_by_player' };
+      return origPlace({ x, y, z, face });
+    };
+    const job = new PrinterJob('T14');
+    job.addTargets([[0, 64, 0, 'minecraft:stone']]); // 正好是 bot 脚所在格
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail', failCooldownMs: 1,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.state, 'completed', '只剩 bot 站位格应停滞超时后结束为 completed，实际 ' + s.state);
+    assert.strictEqual(s.remaining, 0, 'remaining 应归零');
+    assert.strictEqual(s.skipped, 1, 'bot 站位格应计 skipped');
+    assert.strictEqual(s.done, 0, '不应误计完成');
+  });
+
+  // ── T15：唯一剩余目标长期不可达（超出范围）→ 停滞超时判 failed ──
+  await testCase('T15 不可达目标停滞超时判 failed', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const job = new PrinterJob('T15');
+    job.addTargets([[50, 64, 0, 'minecraft:stone']]); // 远超 range，永不成为候选
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail',
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.state, 'failed', '不可达目标应停滞超时判 failed，实际 ' + s.state);
+    assert.strictEqual(s.remaining, 0, 'remaining 应归零（判 failed 后）');
+    assert.ok(s.failed >= 1, '应有 failed 计数');
+  });
+
+  // ── T16：正常目标 + bot 站位格混合 → 正常放完、站位格跳过、整体结束 ──
+  await testCase('T16 正常目标+bot站位格混合不影响正常放置', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const origPlace = io.placeBlock;
+    io.placeBlock = async ({ x, y, z, face }) => {
+      if (x === 0 && y === 64 && z === 0) return { success: false, error: 'occupied_by_player' };
+      return origPlace({ x, y, z, face });
+    };
+    const job = new PrinterJob('T16');
+    job.addTargets([
+      [1, 64, 0, 'minecraft:stone'], // 正常可放
+      [0, 64, 0, 'minecraft:stone'], // bot 站位格
+    ]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail', failCooldownMs: 1,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 4000);
+    assert.strictEqual(s.state, 'completed', '混合场景应最终结束，实际 ' + s.state);
+    assert.strictEqual(s.done, 1, '正常格应放上 1 块');
+    assert.strictEqual(s.skipped, 1, 'bot 站位格应 skipped');
+    assert.strictEqual((world.get('1,64,0') || {}).name, 'stone', '正常格应已放置');
   });
 
   // ── 汇总 ──

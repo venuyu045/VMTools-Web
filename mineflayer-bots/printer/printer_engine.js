@@ -23,7 +23,7 @@
  * 该作者：VMTools 打印机插件模块。全程 in-process，避免每格一次 WS 往返。
  */
 
-const { positionKey, normId, isFallingBlockName, resolvePlacement } = require('./schematic');
+const { positionKey, normId, isFallingBlockName, isStairBlock, resolvePlacement } = require('./schematic');
 
 /** 默认配置（可被 loadJob/start 传入的 config 覆盖） */
 const DEFAULT_OPTIONS = {
@@ -35,9 +35,14 @@ const DEFAULT_OPTIONS = {
   tickIntervalMs: 50,
   // 两次放置之间的额外等待（place_block 内部本身已有约 400ms 等待，默认再加 0）
   placeIntervalMs: 0,
-  // 放置后等待再读世界校验（ms）
+  // 放置后等待再读世界校验（ms）——已废弃，保留仅为旧配置兼容；
+  // 现改为「本地世界缓存轮询」：verifyPollMs 间隔读一次，直到匹配或 verifyTimeoutMs 超时。
   verifyDelayMs: 120,
-  // 校验时连续读取的额外尝试次数（应对服务端回包延迟）
+  // 校验轮询间隔（ms）：读的是 mineflayer 本地世界缓存（不产生网络流量），可很小
+  verifyPollMs: 8,
+  // 校验总超时（ms）：放置请求发出后，等待服务器块同步落地的上限（loopback 下通常 20~60ms）
+  verifyTimeoutMs: 300,
+  // 校验时连续读取的额外尝试次数（保留兼容，poll 模式不再使用）
   verifyMaxAttempts: 2,
   // 是否启用世界校验（false = 放置返回成功即计入，速度快但可能误计）
   verify: true,
@@ -63,6 +68,13 @@ const DEFAULT_OPTIONS = {
   supplyContainers: [],
   // 某格「方块名对了但状态不对」连续多少次后判永久失败（防止状态不可控时死循环）
   stateMismatchMax: 4,
+  // 是否用玩家朝向(yaw)控制楼梯等方块的朝向；关闭则 face=AUTO、朝向不保证（更快但准确率低，作对照用）
+  controlFacing: true,
+  // 停滞超时（ms）：任务仍在 running 但「done/skipped/failed 计数」长时间无变化（如只剩
+  // bot 自身站位格、或唯一剩余目标长期不可达）时触发收尾，避免永久 running。0 = 关闭。
+  stallTimeoutMs: 20000,
+  // 停滞时的收尾动作：'fail'（默认，剩余目标判 failed、状态置 failed）| 'skip'（判 skipped、状态 completed）
+  stallAction: 'fail',
   // 跳过的方块（名称列表，归一化后比较）：这些目标直接标记 skipped，不放置、不算失败
   // 对应 mod 的 PRINT_SKIP / PRINT_SKIP_LIST
   skipBlocks: [],
@@ -132,6 +144,9 @@ class PrinterEngine {
     this._lastProgressAt = 0;
     this._startedAt = 0;
     this._advanceTarget = null;
+    // 停滞超时检测：进度签名（done+skipped+failed）与最后一次变化的时间
+    this._stallSig = -1;
+    this._stallRefAt = 0;
     // 主循环是否在运行。避免用「Promise 是否 settled」判断（Node 无法直接查），
     // 修复「第一次任务完成后 _loopPromise 未置空 → 第二次 start 不再启动循环 → done 永远 0」。
     this._loopRunning = false;
@@ -159,6 +174,8 @@ class PrinterEngine {
     this.doneCount = 0;
     this._stopRequested = false;
     this._loopRunning = false;
+    this._stallSig = -1;
+    this._stallRefAt = 0;
 
     for (const [key, t] of job.targets.entries()) {
       this.remaining.set(key, t);
@@ -259,6 +276,9 @@ class PrinterEngine {
 
   async _runLoop() {
     try {
+      // 初始化停滞检测基线
+      this._stallSig = this._progressSig();
+      this._stallRefAt = Date.now();
       while (!this._stopRequested) {
         if (this.state === 'paused') { await sleep(100); continue; }
         if (this.state !== 'running') break;
@@ -277,6 +297,17 @@ class PrinterEngine {
           this.io.emit && this.io.emit('printer_completed', this.getStatus());
           return;
         }
+
+        // 停滞超时：done/skipped/failed 计数长时间不变 → 收尾，绝不无限 running。
+        const sig = this._progressSig();
+        if (sig !== this._stallSig) {
+          this._stallSig = sig;
+          this._stallRefAt = Date.now();
+        } else if (this.opts.stallTimeoutMs > 0 && Date.now() - this._stallRefAt >= this.opts.stallTimeoutMs) {
+          this._handleStall();
+          if (this.state !== 'running') return; // 已 failed 或 completed
+        }
+
         // 有进展快跑，无进展慢跑
         await sleep(placed > 0 ? Math.max(1, Math.min(this.opts.tickIntervalMs, 20)) : this.opts.tickIntervalMs);
       }
@@ -285,6 +316,55 @@ class PrinterEngine {
       this._loopRunning = false;
       this._loopPromise = null;
     }
+  }
+
+  /** 进度签名：done + skipped + failed 的总数（任一变化视为有进展） */
+  _progressSig() {
+    return this.doneCount + this.skipped.size + this.failed.size;
+  }
+
+  /**
+   * 停滞收尾（对齐需求 B4）：任务长期无进展时——
+   *   1) 先把「bot 自身站立格（脚/头所在格）」这类不可放的剩余目标标 skipped 并上报；
+   *   2) 若仍有剩余：按 stallAction（默认 fail）把剩余判 failed / skipped，并结束循环，绝不无限 running。
+   */
+  _handleStall() {
+    for (const [key, t] of Array.from(this.remaining.entries())) {
+      if (this._isBotBodyCell(t)) this._markSkipped(key, 'bot_occupied');
+    }
+    if (this.remaining.size === 0) {
+      this.state = 'completed';
+      this._emitProgress(true);
+      this.io.emit && this.io.emit('printer_completed', this.getStatus());
+      return;
+    }
+    const action = this.opts.stallAction === 'skip' ? 'skip' : 'fail';
+    const keys = Array.from(this.remaining.keys());
+    if (action === 'skip') {
+      for (const k of keys) this._markSkipped(k, 'stalled');
+    } else {
+      for (const k of keys) {
+        const t = this.remaining.get(k);
+        if (t) { this.failed.set(k, 'stalled_unreachable'); this.remaining.delete(k); this._indexRemove(t); }
+      }
+    }
+    this.state = this.remaining.size === 0 ? (action === 'skip' ? 'completed' : 'failed') : 'failed';
+    this._emitProgress(true);
+    this.io.emit && this.io.emit('printer_stalled', {
+      jobId: this.jobId, action, remaining: this.remaining.size,
+      failed: this.failed.size, skipped: this.skipped.size,
+    });
+    if (this.state === 'completed') {
+      this.io.emit && this.io.emit('printer_completed', this.getStatus());
+    }
+  }
+
+  /** 目标格是否正好是 bot 当前身体占位格（脚所在格或头所在格）——这类格无法放置 */
+  _isBotBodyCell(t) {
+    if (!this.bot || !this.bot.entity || !this.bot.entity.position) return false;
+    const p = this.bot.entity.position;
+    const fx = Math.floor(p.x), fy = Math.floor(p.y), fz = Math.floor(p.z);
+    return t.x === fx && t.z === fz && (t.y === fy || t.y === fy + 1);
   }
 
   /** 执行一个 tick，返回本 tick 有效放置数 */
@@ -363,8 +443,11 @@ class PrinterEngine {
   }
 
   /**
-   * 排序（材料分组 = 减少换手；组内自下而上 + 由近及远）。
-   * 对应 SortedSchematicTargetQueue 的「稳定材料分组」思想。
+   * 排序（材料分组 = 减少换手；组内自下而上 + 层内最近邻 = 减少走动/重复寻路）。
+   * 对应 SortedSchematicTargetQueue 的「稳定材料分组 + 移动窗口」思想：
+   *   1) 先按材料分组，组按待放数量降序（先集中放数量最多的材料，减少换手）；
+   *   2) 组内按 y 分层，先下后上（保证支撑、且不踩着未完成目标）；
+   *   3) 层内用贪心最近邻（从 bot / 上一格位置出发）串联，缩短移动路径、减少来回。
    */
   _orderCandidates(candidates) {
     const groups = new Map(); // item -> cand[]
@@ -374,13 +457,32 @@ class PrinterEngine {
       g.push(c);
     }
     const orderedGroups = Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
+    const pos = (this.bot && this.bot.entity && this.bot.entity.position) || null;
+    let cx = pos ? pos.x : 0, cy = pos ? pos.y : 0, cz = pos ? pos.z : 0;
     const out = [];
     for (const [, list] of orderedGroups) {
-      list.sort((a, b) => {
-        if (a.target.y !== b.target.y) return a.target.y - b.target.y; // 先下后上（保证支撑）
-        return a.dist - b.dist; // 同层由近及远
-      });
-      for (const c of list) out.push(c);
+      list.sort((a, b) => a.target.y - b.target.y); // 先下后上
+      let i = 0;
+      while (i < list.length) {
+        const y = list[i].target.y;
+        // 收集同一层
+        const layer = [];
+        while (i < list.length && list[i].target.y === y) { layer.push(list[i]); i++; }
+        // 层内贪心最近邻
+        let px = cx, py = cy, pz = cz;
+        while (layer.length > 0) {
+          let bi = 0, bd = Infinity;
+          for (let j = 0; j < layer.length; j++) {
+            const tt = layer[j].target;
+            const d = (tt.x + 0.5 - px) ** 2 + (tt.y + 0.5 - py) ** 2 + (tt.z + 0.5 - pz) ** 2;
+            if (d < bd) { bd = d; bi = j; }
+          }
+          const chosen = layer.splice(bi, 1)[0];
+          out.push(chosen);
+          px = chosen.target.x + 0.5; py = chosen.target.y + 0.5; pz = chosen.target.z + 0.5;
+        }
+        cx = px; cy = py; cz = pz;
+      }
     }
     return out;
   }
@@ -432,11 +534,12 @@ class PrinterEngine {
       return true;
     }
 
-    // 3.2) 目标被「其它实体方块」占用且不允许替换 → 直接判永久失败（不假成功）。
+    // 3.2) 目标被「不可替换的其它实体方块」占用且不允许替换 → 直接判永久失败（不假成功）。
     //   实机验证 2026-12-09：目标格原本是树叶/枯叶等实体方块时，服务器会拒绝在其位置放置，
     //   旧版 place_block 又无条件返回成功并本地伪造成已放，导致 verify 误判完成。这里显式判失败。
+    //   改进：草丛/雪层/藤蔓等「可替换」方块不算占用，允许尝试覆盖放置（不误判永久失败）。
     if (cur && !this._isAirLike(cur.name) && !this._isLiquid(cur.name)
-        && normId(cur.name) !== normId(t.block) && !this.opts.allowReplace) {
+        && normId(cur.name) !== normId(t.block) && !this._isReplaceable(cur.name) && !this.opts.allowReplace) {
       this.failed.set(key, `blocked_by(${cur.name})`);
       this.remaining.delete(key);
       this._indexRemove(t);
@@ -448,37 +551,56 @@ class PrinterEngine {
 
     // 3.5) 替换：当前是「错误实体方块」且允许替换 → 先挖掉再放（对应 mod PRINT_REPLACE）
     if (this.opts.allowReplace && cur && !this._isAirLike(cur.name) && !this._isLiquid(cur.name)
-        && normId(cur.name) !== normId(t.block)) {
+        && !this._isReplaceable(cur.name) && normId(cur.name) !== normId(t.block)) {
       if (this.io.digBlock) {
         try { await this.io.digBlock({ x: t.x, y: t.y, z: t.z }); } catch (e) { /* ignore */ }
         if (this.opts.digDelayMs > 0) await sleep(this.opts.digDelayMs);
       }
     }
 
-    // 4) 放置：根据期望状态解析点击面（半砖/柱状可确定），朝向类交给 AUTO
+    // 4) 放置：解析点击面 / 朝向(yaw) / 次数（半砖、楼梯、柱状可确定性控制）
     const plan = resolvePlacement(t.block, t.state);
-    // 朝向类若解析出 yaw（目前一般为 null）则先转头；未解析则沿用 AUTO，靠校验兜底
+    // 对照/规避开关：关闭 controlFacing 时楼梯退回旧行为（AUTO 选面、不转头、不保证朝向）
+    if (this.opts.controlFacing === false && isStairBlock(t.block)) {
+      plan.face = 'AUTO'; plan.lookYaw = null; plan.lookPitch = null;
+    }
+    // 楼梯等朝向类若解析出 yaw，先转头使放置时玩家朝向决定方块 FACING
     if (plan.lookYaw !== null && plan.lookYaw !== undefined && this.bot && typeof this.bot.look === 'function') {
       try { await this.bot.look(plan.lookYaw, plan.lookPitch === null || plan.lookPitch === undefined ? 0 : plan.lookPitch, true); } catch (e) { /* ignore */ }
     }
-    const res = this.io.placeBlock
-      ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face })
-      : { success: false, error: 'no placeBlock' };
+    // 需要放置次数：double-slab 视当前状态决定放 1 次（已有单层→合并）还是 2 次（先底后合并）
+    let passes = Math.max(1, plan.passes | 0 || 1);
+    if (plan.passes === 2) {
+      const curIsSlab = normId(cur.name) === normId(t.block) && cur.props && cur.props.type && cur.props.type !== 'double';
+      passes = curIsSlab ? 1 : 2;
+    }
 
-    if (!res || !res.success) {
-      const err = String((res && res.error) || '');
-      const fail = (this._failCount.get(key) || 0) + 1;
-      this._failCount.set(key, fail);
-      if (/下落方块无支撑/.test(err)) this._setCooldown(key, this.opts.fallingCooldownMs);
-      else if (fail >= this.opts.maxPlaceFailBeforeCooldown) this._setCooldown(key, this.opts.failCooldownMs * 3);
-      else this._setCooldown(key, this.opts.failCooldownMs);
-      if (fail >= 10) {
-        // 连续失败过多：判永久失败（人工排查），避免拖死整轮
-        this.failed.set(key, err || 'place_failed');
-        this.remaining.delete(key);
-        this._indexRemove(t);
+    for (let pass = 0; pass < passes; pass++) {
+      const res = this.io.placeBlock
+        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch })
+        : { success: false, error: 'no placeBlock' };
+
+      if (!res || !res.success) {
+        const err = String((res && res.error) || '');
+        const fail = (this._failCount.get(key) || 0) + 1;
+        this._failCount.set(key, fail);
+        if (/下落方块无支撑/.test(err)) this._setCooldown(key, this.opts.fallingCooldownMs);
+        else if (fail >= this.opts.maxPlaceFailBeforeCooldown) this._setCooldown(key, this.opts.failCooldownMs * 3);
+        else this._setCooldown(key, this.opts.failCooldownMs);
+        if (fail >= 10) {
+          // 连续失败过多：判永久失败（人工排查），避免拖死整轮
+          this.failed.set(key, err || 'place_failed');
+          this.remaining.delete(key);
+          this._indexRemove(t);
+        }
+        return false;
       }
-      return false;
+
+      // 多次放置（double-slab）：第一遍后等目标格出现同名底砖，再放第二遍合并
+      if (pass < passes - 1) {
+        const ok = await this._waitBlockName(t, t.block, this.opts.verifyTimeoutMs || 300);
+        if (!ok) break; // 第一遍没出现底砖，交给最终校验兜底
+      }
     }
 
     // 5) 校验：区分「根本没放上」与「放上了但状态不对」
@@ -508,17 +630,42 @@ class PrinterEngine {
     return true;
   }
 
-  /** 放置后读取世界校验；返回 {ok, block(最后一次读到的方块)}，最多 verifyMaxAttempts 次额外重读 */
+  /**
+   * 放置后读取世界校验；返回 {ok, block(最后一次读到的方块)}。
+   * 改进（2026-12-09）：由「固定 sleep verifyDelayMs × 次数」改为「本地世界缓存轮询」——
+   * 读的是 mineflayer 本地缓存（无网络开销），每 verifyPollMs 读一次直到匹配或 verifyTimeoutMs 超时。
+   * loopback 服务器下通常 20~60ms 命中，比原来固定 120ms（且最多 3 次）快数倍；
+   * 慢服仍可等满超时，保证「真读服务器」而非伪造。
+   */
   async _verifyDetail(t) {
-    const total = 1 + Math.max(0, this.opts.verifyMaxAttempts | 0);
+    const pollMs = Math.max(1, (this.opts.verifyPollMs == null ? 8 : this.opts.verifyPollMs) | 0);
+    const timeoutMs = Math.max(pollMs, (this.opts.verifyTimeoutMs == null ? 300 : this.opts.verifyTimeoutMs) | 0);
+    let waited = 0;
     let last = null;
-    for (let i = 0; i < total; i++) {
-      await sleep(this.opts.verifyDelayMs);
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
       const rb = this._readBlock(t.x, t.y, t.z);
       last = rb;
       if (this._matches(t, rb)) return { ok: true, block: rb };
+      if (waited >= timeoutMs) break;
+      await sleep(pollMs);
+      waited += pollMs;
     }
     return { ok: false, block: last };
+  }
+
+  /** 轮询等待目标格出现指定方块名（用于 double-slab 第一遍后的合并前确认） */
+  async _waitBlockName(t, name, timeoutMs) {
+    const pollMs = Math.max(1, (this.opts.verifyPollMs == null ? 8 : this.opts.verifyPollMs) | 0);
+    let waited = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const rb = this._readBlock(t.x, t.y, t.z);
+      if (normId(rb.name) === normId(name)) return true;
+      if (waited >= timeoutMs) return false;
+      await sleep(pollMs);
+      waited += pollMs;
+    }
   }
 
   /** 兼容旧调用：只返回是否校验通过 */
@@ -676,6 +823,27 @@ class PrinterEngine {
     );
   }
 
+  /**
+   * 是否「可替换」方块（对齐 mod BlockUtils.isReplaceable 的常见集）：
+   * 这些方块占着目标格时不算「被占用」，可直接覆盖放置，不应判永久失败。
+   */
+  _isReplaceable(name) {
+    const n = normId(name);
+    if (this._isAirLike(n) || this._isLiquid(n)) return true;
+    if (n.endsWith('_carpet')) return true;
+    const REPLACEABLE = new Set([
+      'short_grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush', 'snow', 'vine',
+      'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'fire', 'soul_fire',
+      'ladder', 'hanging_roots', 'glow_lichen', 'moss_carpet', 'pale_moss_carpet',
+      'crimson_roots', 'warped_roots', 'nether_sprouts', 'seagrass', 'tall_seagrass',
+      'kelp', 'kelp_plant', 'sugar_cane', 'brown_mushroom', 'red_mushroom',
+      'dandelion', 'poppy', 'oxeye_daisy', 'cornflower', 'azure_bluet',
+      'wheat', 'carrots', 'potatoes', 'beetroots', 'sweet_berry_bush',
+      'lever', 'tripwire', 'tripwire_hook', 'redstone_wire', 'rail',
+    ]);
+    return REPLACEABLE.has(n);
+  }
+
   _sectionKey(x, y, z) {
     return `${x >> 4},${y >> 4},${z >> 4}`;
   }
@@ -715,16 +883,16 @@ class PrinterEngine {
     return false;
   }
 
-  /** 标记跳过（移出 remaining，计入 skipped，不算失败） */
-  _markSkipped(key) {
+  /** 标记跳过（移出 remaining，计入 skipped，不算失败）。reason 可选：bot_occupied/stalled 等 */
+  _markSkipped(key, reason) {
     if (!this.remaining.has(key)) return;
     const t = this.remaining.get(key);
     this.remaining.delete(key);
     this._indexRemove(t);
-    this.skipped.set(key, t.block);
+    this.skipped.set(key, reason ? `${t.block}(${reason})` : t.block);
     this._failCount.delete(key);
     this._cooldowns.delete(key);
-    this.io.emit && this.io.emit('printer_target_skipped', { jobId: this.jobId, x: t.x, y: t.y, z: t.z, block: t.block });
+    this.io.emit && this.io.emit('printer_target_skipped', { jobId: this.jobId, x: t.x, y: t.y, z: t.z, block: t.block, reason: reason || null });
   }
 
   _setCooldown(key, ms) {
