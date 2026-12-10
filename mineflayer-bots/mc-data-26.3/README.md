@@ -31,14 +31,16 @@ const bot = require('mineflayer').createBot({ host, port, username, auth:'offlin
 ## 目录
 
 - `scripts/build_263.py`：生成 `data/pc/26.3/*`（protocol/blocks/items/碰撞盒/version）。
-- `scripts/install_263.py`：落库到 `node_modules` + 引擎补丁（数据目录、data.js、dataPaths、nmp supportedVersions、prismarine-chunk、mineflayer testedVersions、physics features、physics teleport_confirm、datatypes 自定义类型）。
+- `scripts/install_263.py`：落库到 `node_modules` + 引擎补丁（数据目录、data.js、dataPaths、nmp supportedVersions、prismarine-chunk、mineflayer testedVersions、physics features、physics teleport_confirm、**physics 移动去重/提前 tick_end**、**entities swing→punch**、datatypes 自定义类型）。
+- `scripts/verify_ids_263.py`：与 UMPK `data/java/777/packets.json` 逐包比对 play/config 包 id 顺序（输出 PASS/错位清单）。
 - `shims/mc263-types.js`：26.3 专用 protodef 类型（bitset263 / steppedMovePos263 / steppedMovePosRot263 / positionSync263）。
 - `test/offline_types_263.js`：不依赖服务端的类型自测。
 - `test/connect_263.js`：真实直连验证（login/spawn/读块/setblock/tick_end）。
+- `test/trace_263.js`：可选出站/入站包 trace（含「移动包之间必须有 tick_end」严格校验模拟），用于排查真实服踢出。
 
 ## 回滚（真实备份，可执行）
 
-`install_263.py` 在**首次应用前**会把将被修改的 9 个原始文件真实备份到本目录下的
+`install_263.py` 在**首次应用前**会把将被修改的 10 个原始文件真实备份到本目录下的
 `.backup-md/<UTC 时间戳>/`（含 `manifest.json`，`.backup-md/LATEST` 指向最新一份），
 然后才修改 `node_modules`。新增的 `data/pc/26.3/` 与 `datatypes/mc263-types.js` 不在备份内，回滚时直接删除。
 

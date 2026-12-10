@@ -47,8 +47,9 @@ REL_PHYS_FEAT = "prismarine-physics/lib/features.json"
 REL_PHYS = "mineflayer/lib/plugins/physics.js"
 REL_NORM_JS = "minecraft-protocol/src/datatypes/minecraft.js"
 REL_NORM_CJS = "minecraft-protocol/src/datatypes/compiler-minecraft.js"
+REL_ENTITIES = "mineflayer/lib/plugins/entities.js"
 TARGETS = [REL_DATA_JS, REL_DATAPATHS, REL_NMP_VER, REL_CHUNK, REL_MF_VER,
-           REL_PHYS_FEAT, REL_PHYS, REL_NORM_JS, REL_NORM_CJS]
+           REL_PHYS_FEAT, REL_PHYS, REL_NORM_JS, REL_NORM_CJS, REL_ENTITIES]
 
 # 某个文件「已应用」的标志（用于幂等与防污染备份）
 MARKERS = {
@@ -58,9 +59,10 @@ MARKERS = {
     REL_CHUNK: ["26.3: require"],
     REL_MF_VER: ["'26.3'"],
     REL_PHYS_FEAT: ['"26.3"'],
-    REL_PHYS: ["yaw: newYaw, pitch: newPitch"],
+    REL_PHYS: ["yaw: newYaw, pitch: newPitch", "跳过多余的 forced-move 位置包", "chunk 未加载也结束本 tick"],
     REL_NORM_JS: ["mc263-types"],
     REL_NORM_CJS: ["mc263-types"],
+    REL_ENTITIES: ["swingPacketName"],
 }
 
 DATA_DST = os.path.join(NM, "minecraft-data", "minecraft-data", "data", "pc", "26.3")
@@ -91,7 +93,9 @@ def is_patched(rel):
     if not os.path.exists(p):
         return False
     t = _read(p)
-    return any(m in t for m in MARKERS.get(rel, []))
+    ms = MARKERS.get(rel, [])
+    # 同一文件可能有多处独立补丁：要求全部标记都在，才算「已完整打补丁」
+    return bool(ms) and all(m in t for m in ms)
 
 
 # ------------------------------------------------------------------ 备份 / 还原
@@ -255,6 +259,95 @@ def patch_mineflayer_and_physics():
         log("[6c] teleport_confirm 已打过或未找到，跳过")
 
 
+def patch_physics_no_dup_move():
+    """26.3 真实服修复：收到 position(teleport) 后不再额外发一个 position_look。
+
+    accept_teleportation 已回显目标坐标；若再立刻发 position_look，会与下一 tick 的
+    移动包形成「两个移动包之间无 tick_end」，严格服（Paper/Velocity）会踢
+    multiplayer.disconnect.invalid_player_movement。
+    """
+    ph = _nm(REL_PHYS)
+    ps = _read(ph)
+    mark = "跳过多余的 forced-move 位置包"
+    if mark in ps:
+        log("[6d] forced-move 去重已打，跳过")
+        return
+    old = ("    sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
+           "\n"
+           "    shouldUsePhysics = true")
+    new = ("    if (sendsTickEnd) {\n"
+           "      // 26.3/1.21.2+：跳过多余的 forced-move 位置包（accept_teleportation 已回显目标坐标）；\n"
+           "      // 否则该 position_look 与下一 tick 的移动包之间没有 tick_end，严格服会踢 invalid_player_movement。\n"
+           "      lastSent.x = pos.x\n"
+           "      lastSent.y = pos.y\n"
+           "      lastSent.z = pos.z\n"
+           "      lastSent.yaw = bot.entity.yaw\n"
+           "      lastSent.pitch = bot.entity.pitch\n"
+           "      lastSent.onGround = bot.entity.onGround\n"
+           "      lastSent.flags = { onGround: bot.entity.onGround, hasHorizontalCollision: undefined }\n"
+           "    } else {\n"
+           "      sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
+           "    }\n"
+           "\n"
+           "    shouldUsePhysics = true")
+    if old not in ps:
+        raise SystemExit("[6d] 定位 forced-move 失败，无法打 26.3 移动去重补丁")
+    ps = ps.replace(old, new, 1)
+    # respawn 后延迟的 out-of-band 移动包：补一个 tick_end 关闭该 tick
+    old2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
+            "        shouldUsePhysics = true")
+    new2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
+            "        if (sendsTickEnd) bot._client.write('tick_end', {})\n"
+            "        shouldUsePhysics = true")
+    if old2 in ps:
+        ps = ps.replace(old2, new2, 1)
+    _write(ph, ps)
+    log("[6d] forced-move 去重 + respawn tick_end 已打")
+
+
+def patch_physics_tick_end_early():
+    """chunk 未加载导致 tickPhysics 提前 return 时，也补发 tick_end，贴合 vanilla「每 tick 一个 tick_end」。
+    该分支没有移动包，因此不会造成「两个移动包之间无 tick_end」。"""
+    ph = _nm(REL_PHYS)
+    ps = _read(ph)
+    mark = "chunk 未加载也结束本 tick"
+    if mark in ps:
+        log("[6f] 提前返回 tick_end 已打，跳过")
+        return
+    old = "    if (bot.blockAt(bot.entity.position) == null) return // check if chunk is unloaded"
+    new = ("    if (bot.blockAt(bot.entity.position) == null) { // chunk 未加载也结束本 tick\n"
+           "      if (sendsTickEnd) bot._client.write('tick_end', {})\n"
+           "      return\n"
+           "    }")
+    if old not in ps:
+        log("[6f] 未找到 chunk 未加载早退行，跳过")
+        return
+    _write(ph, ps.replace(old, new, 1))
+    log("[6f] chunk 未加载早退分支补发 tick_end")
+
+
+def patch_swing_alias():
+    """26.3 移除 swing，改由 punch（空包体）承载左键/挥手；mineflayer entities.js 仍写 arm_animation。
+    加一个运行时别名，避免 26.3 下 write('arm_animation') 抛错。"""
+    p = _nm("mineflayer/lib/plugins/entities.js")
+    s = _read(p)
+    mark = "swingPacketName"
+    if mark in s:
+        log("[6e] swing->punch 别名已打，跳过")
+        return
+    old = "    bot._client.write('arm_animation', packet)"
+    new = ("    // 26.3 起 serverbound swing 并入 punch（空包体）；按协议是否存在 punch 选择包名。\n"
+           "    const swingPacketName = (bot.registry?.protocol?.play?.toServer?.types?.packet?.[1]?.[0]?.type?.[1]?.mappings"
+           " && Object.values(bot.registry.protocol.play.toServer.types.packet[1][0].type[1].mappings).includes('punch'))"
+           " ? 'punch' : 'arm_animation'\n"
+           "    bot._client.write(swingPacketName, swingPacketName === 'punch' ? {} : packet)")
+    if old not in s:
+        log("[6e] entities.js arm_animation 未找到，跳过")
+        return
+    _write(p, s.replace(old, new, 1))
+    log("[6e] entities.js arm_animation -> punch 别名已打")
+
+
 def patch_datatypes():
     shutil.copyfile(SHIM, SHIM_DST)
 
@@ -312,6 +405,9 @@ def cmd_apply(refresh=False):
     patch_nmp_versions()
     patch_chunk_index()
     patch_mineflayer_and_physics()
+    patch_physics_no_dup_move()
+    patch_physics_tick_end_early()
+    patch_swing_alias()
     patch_datatypes()
 
     bad = [rel for rel in TARGETS if not is_patched(rel)]
