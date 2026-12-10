@@ -40,7 +40,7 @@ class Plugin(IPlugin):
     """MF 自动开启超级省流挂机模式插件（/afk super，含二次确认）。"""
 
     name = "auto_afk_super"
-    version = "1.0.0"
+    version = "1.1.0"
     engine = "mineflayer"
     description = "bot 进入服务器后自动输入 /afk super 开启超级省流挂机模式（自动完成二次确认）"
 
@@ -124,7 +124,9 @@ class Plugin(IPlugin):
             except Exception as exc:
                 logger.warning("Bot {} afk super apply failed ({}): {}", bot_id, label, exc)
             finally:
-                self._tasks.pop(bot_id, None)
+                # 仅当字典中仍是当前任务时才移除，避免旧任务取消时误删新任务（竞态修复）
+                if self._tasks.get(bot_id) is asyncio.current_task():
+                    self._tasks.pop(bot_id, None)
 
         old = self._tasks.get(bot_id)
         if old and not old.done():

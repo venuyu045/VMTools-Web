@@ -43,11 +43,22 @@ logger = get_logger("plugins.auto_sleep")
 _OVERWORLD = ("overworld", "minecraft:overworld", "minecraft_overworld")
 
 
+def _truthy(value) -> bool:
+    """将常见「假值字符串」视为 False 的宽松真值判定。
+
+    get_time_status 目前返回真 bool，这里只做防御性增强：
+    字符串 "false"/"0"/"no"/""（忽略大小写与首尾空白）均判为 False。
+    """
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "none", "null")
+    return bool(value)
+
+
 class Plugin(IPlugin):
     """MF 永昼插件：夜晚自动到固定睡觉点睡觉，跳过黑夜。"""
 
     name = "auto_sleep"
-    version = "1.0.0"
+    version = "1.1.0"
     engine = "mineflayer"
     description = "永昼：夜晚自动到固定睡觉点睡觉，跳过黑夜（服务器一人睡即跳夜）"
 
@@ -82,8 +93,19 @@ class Plugin(IPlugin):
         self._check_interval_s = max(5, int(cfg.get("check_interval_s", 20)))
         self._night_start_tick = max(0, min(24000, int(cfg.get("night_start_tick", 13000))))
         self._night_end_tick = max(0, min(24000, int(cfg.get("night_end_tick", 23000))))
-        self._return_after_sleep = bool(cfg.get("return_after_sleep", True))
-        self._skip_when_busy = bool(cfg.get("skip_when_busy", True))
+        # 保证 night_start_tick < night_end_tick；若配置反了（窗口恒空 → 永不睡觉），
+        # 回退为默认 13000/23000 并告警。
+        if self._night_start_tick >= self._night_end_tick:
+            logger.warning(
+                "auto_sleep 配置无效：night_start_tick({}) >= night_end_tick({})，"
+                "回退默认 13000/23000",
+                self._night_start_tick, self._night_end_tick,
+            )
+            self._night_start_tick = 13000
+            self._night_end_tick = 23000
+        # 布尔项用宽松真值判定，避免配置里出现字符串 "false" 被 bool() 误判为 True
+        self._return_after_sleep = _truthy(cfg.get("return_after_sleep", True))
+        self._skip_when_busy = _truthy(cfg.get("skip_when_busy", True))
         logger.info("auto_sleep config applied (interval={}s night={}-{} return={} skip_busy={})",
                     self._check_interval_s, self._night_start_tick, self._night_end_tick,
                     self._return_after_sleep, self._skip_when_busy)
@@ -97,6 +119,8 @@ class Plugin(IPlugin):
         for task in self._tasks.values():
             task.cancel()
         self._tasks.clear()
+        # 清理回程位置缓存，避免停止后残留状态
+        self._origin.clear()
 
     async def reload(self) -> None:
         await self.load(self._context)
@@ -163,12 +187,14 @@ class Plugin(IPlugin):
         if tod is None:
             return
         dim = st.get("dimension") or "unknown"
-        is_sleeping = bool(st.get("is_sleeping"))
+        is_sleeping = _truthy(st.get("is_sleeping"))
 
         # 2. 睡醒回程：天亮后（不在睡觉窗口）且记录过 origin → 返回睡觉前位置
+        # 注意：仅在实际回程（tod < night_start_tick）时才 pop，否则（仍是夜晚窗口，
+        # 例如睡觉被打断/失败重进循环）保留 origin，避免回程点被误丢弃。
         if not is_sleeping and self._return_after_sleep and bot_id in self._origin:
-            origin = self._origin.pop(bot_id)
             if tod is not None and tod < self._night_start_tick:
+                origin = self._origin.pop(bot_id)
                 await self._go_back(bot_id, client, origin)
                 return
 
@@ -182,13 +208,15 @@ class Plugin(IPlugin):
             return
 
         # 5. 服务器关闭昼夜循环 → 睡觉不会跳时间，记录并跳过
-        if st.get("do_daylight_cycle") is False:
+        # 仅当字段明确有值且为假时跳过；None（未知/服务器未上报）不阻断睡觉。
+        _dlc = st.get("do_daylight_cycle")
+        if _dlc is not None and not _truthy(_dlc):
             self._record(bot_id, False, "服务器关闭昼夜循环(doDaylightCycle=false)，睡觉无效")
             return
 
         # 6. 时间窗口（或雷暴也可睡）
         in_window = self._night_start_tick <= tod <= self._night_end_tick
-        thunderstorm = bool(st.get("is_raining")) and int(st.get("thunder_state") or 0) > 0
+        thunderstorm = _truthy(st.get("is_raining")) and int(st.get("thunder_state") or 0) > 0
         if not in_window and not thunderstorm:
             return  # 白天/非雷暴：不需要睡觉
 
@@ -211,7 +239,7 @@ class Plugin(IPlugin):
         except Exception as exc:
             self._record(bot_id, False, f"sleep_at 调用失败: {exc}")
             return
-        ok = bool(result.get("success"))
+        ok = _truthy(result.get("success"))
         reason = result.get("reason") or ""
         self._record(bot_id, ok, reason)
         if ok and origin and self._return_after_sleep:

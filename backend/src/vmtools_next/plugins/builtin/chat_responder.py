@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from vmtools_next.infra.logging import get_logger
@@ -43,6 +44,13 @@ CONFIG_SCHEMA: dict = {
             "valueType": "string",
             "additionalProperties": {"type": "string"},
         },
+        "cooldown_ms": {
+            "type": "integer",
+            "title": "防刷屏间隔(毫秒)",
+            "description": "同一玩家对同一指令的回复冷却时间（毫秒）。0=不限制，保持默认行为。",
+            "default": 0,
+            "minimum": 0,
+        },
     },
 }
 
@@ -51,7 +59,7 @@ class Plugin(IPlugin):
     """MF 聊天指令响应插件（engine=mineflayer）。"""
 
     name = "chat_responder"
-    version = "1.1.0"
+    version = "1.2.0"
     engine = "mineflayer"
     description = "MF bot 聊天指令自动响应（!ping / !pos / !help）"
 
@@ -62,16 +70,39 @@ class Plugin(IPlugin):
         self._context: PluginContext | None = None
         self._enabled = True
         self._commands: dict[str, str] = dict(DEFAULT_COMMANDS)
+        # 防刷屏：0 表示不限制；记录每个 (bot_id, username, cmd) 上次回复的单调时钟
+        self._cooldown_ms: int = 0
+        self._last_reply: dict[tuple, float] = {}
 
     async def load(self, context: PluginContext) -> None:
         self._context = context
 
     def apply_config(self, config: dict) -> None:
-        """应用（默认+持久化合并后的）配置：指令表。"""
-        commands = (config or {}).get("commands")
+        """应用（默认+持久化合并后的）配置：指令表 + 防刷屏间隔。
+
+        指令键做 ``strip().lower()`` 归一，与 on_event 的小写匹配保持一致，
+        避免配置里写 ``!Ping`` 或带首尾空格时永不匹配（缺陷1）。
+        commands 为空（或非 dict）时保持既有默认指令表不变。
+        """
+        cfg = config or {}
+        commands = cfg.get("commands")
         if isinstance(commands, dict) and commands:
-            self._commands = {str(k): str(v) for k, v in commands.items()}
-        logger.info("Chat responder config applied (commands={})", list(self._commands))
+            # 过滤空键并归一化大小写/空白
+            self._commands = {
+                str(k).strip().lower(): str(v)
+                for k, v in commands.items()
+                if str(k).strip()
+            }
+        # 防刷屏间隔：非法值退化为 0（不限制），保证零行为变化
+        try:
+            self._cooldown_ms = max(0, int(cfg.get("cooldown_ms", 0)))
+        except (TypeError, ValueError):
+            self._cooldown_ms = 0
+        logger.info(
+            "Chat responder config applied (commands={}, cooldown_ms={})",
+            list(self._commands),
+            self._cooldown_ms,
+        )
 
     async def start(self) -> None:
         self._enabled = True
@@ -79,6 +110,8 @@ class Plugin(IPlugin):
 
     async def stop(self) -> None:
         self._enabled = False
+        # 清理冷却记录，避免重启用后残留旧时间戳
+        self._last_reply.clear()
 
     async def reload(self) -> None:
         # 重新读取配置
@@ -98,10 +131,28 @@ class Plugin(IPlugin):
             return
 
         # 指令匹配完全由配置表决定（可带 ! 前缀，也可不带，如 ciallo）
-        cmd = message.split()[0].lower()
+        # 先判空，防止 message 全为特殊空白时 split() 返回空列表导致 IndexError（缺陷2）
+        parts = message.split()
+        if not parts:
+            return
+        cmd = parts[0].lower()
         template = self._commands.get(cmd)
         if not template:
             return
+
+        # 防刷屏：cooldown_ms>0 时同一 (bot_id, username, cmd) 在间隔内只回复一次
+        if self._cooldown_ms > 0:
+            key = (bot_id, username, cmd)
+            now = time.monotonic()
+            last = self._last_reply.get(key)
+            interval = self._cooldown_ms / 1000.0
+            if last is not None and (now - last) < interval:
+                logger.debug(
+                    "Chat responder cooldown hit (bot={}, user={}, cmd={})",
+                    bot_id, username, cmd,
+                )
+                return
+            self._last_reply[key] = now
 
         reply = template
         if "{username}" in reply:

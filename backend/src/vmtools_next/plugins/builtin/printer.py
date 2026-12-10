@@ -106,6 +106,57 @@ DEFAULT_CONFIG: dict = {
 }
 
 
+_TRUE_STRINGS = {"true", "1", "yes", "on"}
+_FALSE_STRINGS = {"false", "0", "no", "off", ""}
+
+
+def _to_bool(v: Any, default: bool = False) -> bool:
+    """稳健的布尔解析。
+
+    apply_config 里持久化配置可能把布尔写成字符串（如 "false"），
+    直接 ``bool("false")`` 会得到 True。这里显式识别常见的真假字面量，
+    其余（以及无法判断的类型）按 ``bool(v)`` 兜底，None 回退到 ``default``。
+    """
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in _TRUE_STRINGS:
+            return True
+        if s in _FALSE_STRINGS:
+            return False
+        return bool(s)
+    return bool(v)
+
+
+def _to_int_clamped(v: Any, default: int, lo: int, hi: int) -> int:
+    """把数值安全转成整数并 clamp 到 [lo, hi]；None/非数字 → default，不抛异常。"""
+    if v is None:
+        return default
+    try:
+        # bool 是 int 子类，int(True)=1，按数值处理即可（不抛异常）。
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _to_int(v: Any, default: int = 0) -> int:
+    """把数值安全转成整数（不做范围限制）；None/非数字 → default，不抛异常。
+
+    用于 origin 世界坐标等「可为负、可很大、无固定范围」的整数，
+    防止持久化里混入脏数据（如 "abc"）导致 int() 抛 ValueError 使 apply_config 崩溃。
+    """
+    if v is None:
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _split_block_state(block_state: str) -> tuple[str, Optional[dict]]:
     """把 'minecraft:oak_stairs[facing=north,half=bottom]' 拆成 (name, props|None)。"""
     if not block_state:
@@ -126,7 +177,7 @@ class Plugin(IPlugin):
     """mf 打印机插件（engine=mineflayer）。"""
 
     name = "printer"
-    version = "1.0.0"
+    version = "1.1.0"
     engine = "mineflayer"
     description = "投影自动建造打印机：解析 .litematic → mf bot 逐格放置（移植自 litematica-printer/Hana）"
 
@@ -153,12 +204,14 @@ class Plugin(IPlugin):
         for k, v in (config or {}).items():
             if k in cfg:
                 cfg[k] = v
-        # origin 规范化
-        origin = cfg.get("origin") or {}
+        # origin 规范化：非数字/None 安全回退为 0（防止持久化脏数据导致 int() 抛 ValueError）
+        origin = cfg.get("origin")
+        if not isinstance(origin, dict):
+            origin = {}
         cfg["origin"] = {
-            "x": int(origin.get("x", 0) or 0),
-            "y": int(origin.get("y", 0) or 0),
-            "z": int(origin.get("z", 0) or 0),
+            "x": _to_int(origin.get("x", 0), 0),
+            "y": _to_int(origin.get("y", 0), 0),
+            "z": _to_int(origin.get("z", 0), 0),
         }
         # supply_containers 规范化
         sc = cfg.get("supply_containers")
@@ -176,7 +229,19 @@ class Plugin(IPlugin):
         # skip_blocks 规范化
         sb = cfg.get("skip_blocks")
         cfg["skip_blocks"] = [str(x) for x in sb if x] if isinstance(sb, list) else []
-        cfg["allow_replace"] = bool(cfg.get("allow_replace", False))
+        # 字符串字段：确保是 str（None→""，其它→str()），避免后续拼接/比较异常
+        cfg["bot_id"] = "" if cfg.get("bot_id") is None else str(cfg.get("bot_id"))
+        cfg["litematic_path"] = "" if cfg.get("litematic_path") is None else str(cfg.get("litematic_path"))
+        # 数值字段：安全转 int 并按 config_schema 边界 clamp，非法/None 回退默认值
+        cfg["range"] = _to_int_clamped(cfg.get("range"), 4, 1, 6)
+        cfg["blocksPerTick"] = _to_int_clamped(cfg.get("blocksPerTick"), 8, 1, 64)
+        cfg["chunk_size"] = _to_int_clamped(cfg.get("chunk_size"), 20000, 1000, 100000)
+        # 布尔字段：统一稳健解析，避免字符串 "false" 被 bool() 误判为 True
+        cfg["verify"] = _to_bool(cfg.get("verify"), True)
+        cfg["autoAdvance"] = _to_bool(cfg.get("autoAdvance"), False)
+        cfg["start_on_bot_ready"] = _to_bool(cfg.get("start_on_bot_ready"), False)
+        cfg["use_coordinator"] = _to_bool(cfg.get("use_coordinator"), False)
+        cfg["allow_replace"] = _to_bool(cfg.get("allow_replace"), False)
         self._config = cfg
         logger.info("printer config applied (bot_id={!r}, path={!r}, origin={})",
                     cfg.get("bot_id"), cfg.get("litematic_path"), cfg.get("origin"))

@@ -7,6 +7,7 @@ per-plugin config persistence (``plugin_states`` table).
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import pathlib
@@ -101,6 +102,14 @@ class PluginManager:
         self._context = context
         self._plugins: dict[str, IPlugin] = {}
         self._enabled: dict[str, bool] = {}
+        # 按 (插件名, bot_id) 缓存「bot 维度启用状态」（2026-12-10）：
+        #   dispatch_event 每个事件对每个插件都会调用 is_enabled_for_bot，
+        #   原实现每次调用都新开一次 DB 会话（status 事件每 5s × N bot × M 插件
+        #   → 频繁建连/查询 DB）。缓存 Optional[bool]（None=无记录，跟随全局），
+        #   仅在 set_bot_enabled 写入时更新，避免热路径反复查库。
+        self._bot_enabled_cache: dict[tuple[str, str], Optional[bool]] = {}
+        # 单个插件单次事件处理超时（秒）：防止某个慢插件阻塞整条事件分发链路。
+        self._event_timeout_s: float = 5.0
 
     @property
     def plugins(self) -> dict[str, IPlugin]:
@@ -268,6 +277,11 @@ class PluginManager:
 
         bot 维度启停：若事件负载带 bot_id，则按该 bot 对该插件的记录
         （plugin_bot_states）判断是否启用；无记录时回退全局 enabled。
+
+        2026-12-10 增强：
+          - 每个插件单次 on_event 加超时隔离（_event_timeout_s），避免某个慢插件
+            （如含网络往返的 chat_responder）阻塞整条事件分发链路；
+          - 配合 is_enabled_for_bot 的进程内缓存，热路径不再每插件每事件查库。
         """
         bot_id = payload.get("bot_id") if isinstance(payload, dict) else None
         for name, plugin in self._plugins.items():
@@ -276,7 +290,13 @@ class PluginManager:
             if bot_id and not self.is_enabled_for_bot(name, bot_id):
                 continue
             try:
-                await plugin.on_event(event_type, payload)
+                await asyncio.wait_for(
+                    plugin.on_event(event_type, payload),
+                    timeout=self._event_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Plugin {} event {} 处理超时(>{}s)，已跳过",
+                               name, event_type, self._event_timeout_s)
             except Exception as e:
                 logger.warning("Plugin {} event error: {}", name, e)
 
@@ -304,8 +324,17 @@ class PluginManager:
             return None
 
     def is_enabled_for_bot(self, name: str, bot_id: str) -> bool:
-        """True if the plugin should run for this bot (bot override > global)."""
-        bot_enabled = self._load_bot_enabled(name, bot_id)
+        """True if the plugin should run for this bot (bot override > global).
+
+        带进程内缓存（2026-12-10）：见 __init__ 中 _bot_enabled_cache 说明。
+        缓存值为 None 表示「该 (插件,bot) 无记录 → 跟随全局」，同样缓存以免反复查库。
+        """
+        key = (name, bot_id)
+        if key in self._bot_enabled_cache:
+            bot_enabled = self._bot_enabled_cache[key]
+        else:
+            bot_enabled = self._load_bot_enabled(name, bot_id)
+            self._bot_enabled_cache[key] = bot_enabled
         if bot_enabled is not None:
             return bot_enabled
         return self._enabled.get(name, False)
@@ -331,6 +360,8 @@ class PluginManager:
                 db.commit()
             finally:
                 db.close()
+            # 同步进程内缓存，保证热路径读到最新值（避免缓存陈旧）
+            self._bot_enabled_cache[(name, bot_id)] = bool(enabled)
             logger.info("Plugin {} set {} for bot {} (enabled={})", name, "enabled" if enabled else "disabled", bot_id, enabled)
             return True
         except Exception as e:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from vmtools_next.api.deps import require_admin
 
@@ -21,7 +21,7 @@ class PluginResponse(BaseModel):
     engine: str = "mineflayer"
     description: str = ""
     # 每个 MF bot 对该插件的实际启用状态（2026-08-13，插件管理页展示/配置）
-    bots: list[PluginBotState] = []
+    bots: list[PluginBotState] = Field(default_factory=list)
 
 
 class ConfigUpdateRequest(BaseModel):

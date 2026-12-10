@@ -41,7 +41,7 @@ class Plugin(IPlugin):
     """MF 自动保持离线挂机保护插件（/afkfarm）。"""
 
     name = "auto_afkfarm"
-    version = "1.0.0"
+    version = "1.1.0"
     engine = "mineflayer"
     description = "bot 进入服务器后自动输入 /afkfarm 保持离线挂机保护（挂机羊维持 10 分钟，超时需重进重输）"
 
@@ -49,6 +49,7 @@ class Plugin(IPlugin):
         "apply_on_spawn": True,   # bot 进入服务器后自动应用
         "delay_ms": 6000,         # 进入后延迟发送（等服务器加载完）
         "ensure_enabled": True,   # 响应为「已关闭」时补发一次，确保最终=开启
+        "max_reenable_attempts": 2,  # 「已关闭」后补发 /afkfarm 的最大重试次数（防止无限刷指令）
     }
 
     def __init__(self) -> None:
@@ -57,9 +58,12 @@ class Plugin(IPlugin):
         self._apply_on_spawn = True
         self._delay_ms = 6000
         self._ensure_enabled = True
+        self._max_reenable_attempts = 2
         self._tasks: dict[str, asyncio.Task] = {}
         # 记录最近一次为该 bot 发送 /afkfarm 的时间（用于响应归属判断）
         self._pending_bots: set[str] = set()
+        # 每个 bot 已因「已关闭」补发的次数（用于限制重试，防止无限循环）
+        self._reenable_attempts: dict[str, int] = {}
 
     async def load(self, context: PluginContext) -> None:
         self._context = context
@@ -69,8 +73,9 @@ class Plugin(IPlugin):
         self._apply_on_spawn = bool(cfg.get("apply_on_spawn", True))
         self._delay_ms = max(0, int(cfg.get("delay_ms", 6000)))
         self._ensure_enabled = bool(cfg.get("ensure_enabled", True))
-        logger.info("auto_afkfarm config applied (apply_on_spawn={}, delay_ms={}, ensure_enabled={})",
-                    self._apply_on_spawn, self._delay_ms, self._ensure_enabled)
+        self._max_reenable_attempts = max(0, int(cfg.get("max_reenable_attempts", 2)))
+        logger.info("auto_afkfarm config applied (apply_on_spawn={}, delay_ms={}, ensure_enabled={}, max_reenable_attempts={})",
+                    self._apply_on_spawn, self._delay_ms, self._ensure_enabled, self._max_reenable_attempts)
 
     async def start(self) -> None:
         self._enabled = True
@@ -82,6 +87,7 @@ class Plugin(IPlugin):
             task.cancel()
         self._tasks.clear()
         self._pending_bots.clear()
+        self._reenable_attempts.clear()
 
     async def reload(self) -> None:
         await self.load(self._context)
@@ -94,6 +100,8 @@ class Plugin(IPlugin):
             return
         if event_type == "bot_spawned":
             if self._apply_on_spawn:
+                # 新的一次入场，重置该 bot 的补发计数
+                self._reenable_attempts[bot_id] = 0
                 self._schedule_send(bot_id, "/afkfarm", self._delay_ms, label="spawn")
         elif event_type == "bot_message" and self._ensure_enabled:
             msg = _plain(str(payload.get("message") or ""))
@@ -105,8 +113,17 @@ class Plugin(IPlugin):
                 logger.info("Bot {} 离线挂机保护已启用", bot_id)
             elif "已关闭" in msg:
                 self._pending_bots.discard(bot_id)
-                logger.info("Bot {} 登录时保护已开启（挂机羊仍在），补发 /afkfarm 恢复开启", bot_id)
-                self._schedule_send(bot_id, "/afkfarm", 3000, label="re-enable")
+                attempts = self._reenable_attempts.get(bot_id, 0)
+                if attempts < self._max_reenable_attempts:
+                    # 尚未达上限 → 计数 +1 并补发
+                    self._reenable_attempts[bot_id] = attempts + 1
+                    logger.info("Bot {} 登录时保护已开启（挂机羊仍在），补发 /afkfarm 恢复开启（第 {}/{} 次）",
+                                bot_id, attempts + 1, self._max_reenable_attempts)
+                    self._schedule_send(bot_id, "/afkfarm", 3000, label="re-enable")
+                else:
+                    # 已达上限 → 丢弃 pending，停止重试，防止服务器持续返回「已关闭」时无限刷指令
+                    logger.warning("Bot {} 连续收到「已关闭」已达补发上限（{} 次），停止重试",
+                                   bot_id, self._max_reenable_attempts)
 
     def _schedule_send(self, bot_id: str, command: str, delay_ms: int, label: str) -> None:
         async def _run() -> None:
@@ -126,7 +143,9 @@ class Plugin(IPlugin):
             except Exception as exc:
                 logger.warning("Bot {} afkfarm apply failed ({}): {}", bot_id, label, exc)
             finally:
-                self._tasks.pop(bot_id, None)
+                # 仅当字典中仍是当前任务时才移除，避免旧任务取消时误删新任务（竞态修复）
+                if self._tasks.get(bot_id) is asyncio.current_task():
+                    self._tasks.pop(bot_id, None)
 
         old = self._tasks.get(bot_id)
         if old and not old.done():
