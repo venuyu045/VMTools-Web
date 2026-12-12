@@ -331,6 +331,75 @@ def build_items():
     dump(os.path.join(OUT, "items.json"), out)
 
 
+def _shape_ref_value(src_out, rep_name, n, stone_val):
+    """按代表方块 shapes_ref 生成目标方块的 shapes_ref（number 或 array），按状态数 n 补齐/截断。"""
+    val = src_out.get(rep_name)
+    if val is None:
+        val = stone_val
+    arr = list(val) if isinstance(val, list) else [val]
+    if n <= 0:
+        n = len(arr) or 1
+    if not arr:
+        arr = [stone_val]
+    if len(arr) != n:
+        arr = arr[:n] + [arr[-1]] * max(0, n - len(arr))
+    uniq = set(arr)
+    return arr[0] if len(uniq) == 1 else arr
+
+
+def _family_rep(name):
+    """把 UMPK 缺碰撞盒的方块按「同族」映射到已有碰撞盒的代表方块。
+
+    这些缺失方块（*_wool_stairs/_slab、*_concrete_stairs/_slab、poplar_* 木系、
+    straw_bed、shrub/mushroom 等）是 26.3 自定义/新增方块，UMPK 的
+    block-shape-refs 未收录；若不补，prismarine-block 得到 shapes=undefined，
+    mineflayer-pathfinder 的 new Movements() 在 block.shapes.length 处崩溃，
+    导致 bot.pathfinder 未注入、所有 move_to 报 "reading 'setGoal'"——bot 完全无法移动。
+    """
+    n = name
+    if "hanging_sign" in n:
+        return "oak_wall_hanging_sign" if "wall_hanging_sign" in n else "oak_hanging_sign"
+    if "wall_sign" in n:
+        return "oak_wall_sign"
+    if "sign" in n:
+        return "oak_sign"
+    if "pressure_plate" in n:
+        return "oak_pressure_plate"
+    if "fence_gate" in n:
+        return "oak_fence_gate"
+    if "fence" in n:
+        return "oak_fence"
+    if "trapdoor" in n:
+        return "oak_trapdoor"
+    if "door" in n:
+        return "oak_door"
+    if "button" in n:
+        return "oak_button"
+    if "stairs" in n:
+        return "stone_stairs"
+    if "slab" in n:
+        return "stone_slab"
+    if "bed" in n:
+        return "white_bed"
+    if "planks" in n:
+        return "oak_planks"
+    if "leaves" in n:
+        return "oak_leaves"
+    if "sapling" in n:
+        return "potted_oak_sapling" if n.startswith("potted_") else "oak_sapling"
+    if "log" in n:
+        return "oak_log"
+    if "wood" in n:
+        return "oak_wood"
+    if "mushroom" in n:
+        return "short_grass"
+    if "shrub" in n:
+        return "short_grass"
+    if "shelf" in n:
+        return "bookshelf"
+    return "stone"
+
+
 def build_collision_shapes(blocks_by_name):
     print("[shapes] 用 UMPK 777 shapes/block-shape-refs 生成 blockCollisionShapes.json")
     shapes = load(os.path.join(UMPK, "777", "shapes.json"))["shapes"]  # list[list[box]]
@@ -348,6 +417,23 @@ def build_collision_shapes(blocks_by_name):
             arr = arr[:n] + [arr[-1] if arr else 0] * max(0, n - len(arr))
         uniq = set(arr)
         blocks_out[name] = arr[0] if len(uniq) == 1 else arr
+
+    # ── 补齐 UMPK 未收录碰撞盒的方块（否则 prismarine-block shapes=undefined →
+    #    mineflayer-pathfinder new Movements() 崩溃 → bot.pathfinder 未注入 → bot 无法移动）──
+    stone_val = blocks_out.get("stone", 1)
+    filled = []
+    for name, b in blocks_by_name.items():
+        if name in blocks_out:
+            continue
+        n = b["maxStateId"] - b["minStateId"] + 1
+        blocks_out[name] = _shape_ref_value(blocks_out, _family_rep(name), n, stone_val)
+        filled.append(name)
+    if filled:
+        print(f"  [shapes] 补齐 {len(filled)} 个缺失碰撞盒方块: {filled[:12]}{' ...' if len(filled) > 12 else ''}")
+    still = [n for n in blocks_by_name if n not in blocks_out]
+    if still:
+        print("  [shapes][warn] 仍有缺碰撞盒方块:", still[:10])
+
     dump(os.path.join(OUT, "blockCollisionShapes.json"),
          {"blocks": blocks_out, "shapes": shapes_out})
 
