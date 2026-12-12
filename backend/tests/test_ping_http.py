@@ -89,6 +89,8 @@ class TestPingRouteTable(unittest.TestCase):
             ("POST", "/api/ping/auth/verify"),
             ("POST", "/api/ping/rooms/{room_id}/pings"),
             ("GET", "/api/ping/rooms/{room_id}/pings"),
+            ("POST", "/api/ping/rooms/{room_id}/emotes"),
+            ("GET", "/api/ping/rooms/{room_id}/emotes"),
         }
         actual = set(entries)
         for method, path in expected:

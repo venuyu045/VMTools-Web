@@ -78,7 +78,12 @@ class EmoteAndPresenceApiTest(unittest.TestCase):
     def setUp(self):
         self._orig_get_config = config_module.get_config
         cfg = make_fashion_settings(jwt_secret=SECRET)
-        config_module.get_config = lambda: type("Cfg", (), {"fashion": cfg, "ping": None})()
+        server_cfg = type(
+            "Server", (), {"secret_key": SECRET, "jwt_algorithm": "HS256"}
+        )()
+        config_module.get_config = lambda: type(
+            "Cfg", (), {"fashion": cfg, "ping": None, "server": server_cfg}
+        )()
         ping_api.reset_state()
         self.clock = _FakeClock()
         ping_api.set_emote_relay(
