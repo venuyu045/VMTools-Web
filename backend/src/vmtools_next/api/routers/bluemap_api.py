@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from fastapi import APIRouter, Depends
 
@@ -119,6 +120,37 @@ def get_worlds(user=Depends(get_optional_user)):
     monitor = _get_monitor()
     worlds = monitor.get_worlds() if monitor else []
     return {"worlds": worlds, "count": len(worlds)}
+
+
+@router.get("/players")
+def get_players(user=Depends(get_optional_user)):
+    """在线玩家 Bot / AFK 状态快照（供客户端重构 Tab 列表使用，访客只读安全字段）。"""
+    monitor = _get_monitor()
+    if monitor:
+        players = monitor.get_players_snapshot()
+        bot_owners = monitor.get_bot_owners_snapshot()
+    else:
+        players = []
+        bot_owners = {}
+        try:
+            from vmtools_next.data.db import get_session_factory
+            from sqlalchemy import text
+            with get_session_factory()() as db:
+                row = db.execute(
+                    text("SELECT cache_data FROM bluemap_cache WHERE cache_key = 'bot_list_json'")
+                ).fetchone()
+                if row and row[0]:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict):
+                        bot_owners = parsed
+        except Exception:
+            pass
+    return {
+        "players": players,
+        "botOwners": bot_owners,
+        "count": len(players),
+        "serverTime": int(time.time() * 1000),
+    }
 
 
 @router.post("/refresh")

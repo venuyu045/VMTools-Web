@@ -60,6 +60,10 @@ from loguru import logger
 from vmtools_next.api.schemas.ping import (
     ChallengeRequest,
     ChallengeResponse,
+    EmoteBatchResponse,
+    EmoteOut,
+    EmoteSendRequest,
+    EmoteSendResponse,
     PingBatchResponse,
     PingOut,
     PingSendRequest,
@@ -68,6 +72,7 @@ from vmtools_next.api.schemas.ping import (
     VerifyRequest,
     VerifyResponse,
 )
+from vmtools_next.core import emote_relay as emote_core
 from vmtools_next.core import ping_relay as relay_core
 from vmtools_next.core.fashion_auth import (
     AUDIENCE_FASHION,
@@ -140,6 +145,7 @@ def _ping_config() -> relay_core.PingConfig:
 
 
 _relay: Optional[relay_core.PingRelay] = None
+_emote_relay: Optional[emote_core.EmoteRelay] = None
 _challenge_limiter: Optional[relay_core.SlidingWindowLimiter] = None
 _state_lock = threading.Lock()
 
@@ -165,6 +171,23 @@ def set_relay(relay: Optional[relay_core.PingRelay]) -> None:
         _relay = relay
 
 
+def get_emote_relay() -> emote_core.EmoteRelay:
+    """进程内单例表情中继（与标点共用单进程内存模型）。"""
+    global _emote_relay
+    if _emote_relay is None:
+        with _state_lock:
+            if _emote_relay is None:
+                _emote_relay = emote_core.EmoteRelay()
+    return _emote_relay
+
+
+def set_emote_relay(relay: Optional[emote_core.EmoteRelay]) -> None:
+    """替换表情中继实例（单测用）。"""
+    global _emote_relay
+    with _state_lock:
+        _emote_relay = relay
+
+
 def get_challenge_limiter() -> relay_core.SlidingWindowLimiter:
     """challenge 限流器（防刷爆共用的挑战表；每 IP 20 次 / 60s）。"""
     global _challenge_limiter
@@ -180,9 +203,10 @@ def get_challenge_limiter() -> relay_core.SlidingWindowLimiter:
 
 def reset_state() -> None:
     """清空进程内状态（单测用；生产不要调用）。"""
-    global _relay, _challenge_limiter
+    global _relay, _emote_relay, _challenge_limiter
     with _state_lock:
         _relay = None
+        _emote_relay = None
         _challenge_limiter = None
 
 
@@ -400,4 +424,71 @@ async def fetch_pings(
         seq=batch.seq,
         server_time=batch.server_time,
         pings=[_to_ping_out(ping) for ping in batch.pings],
+    )
+
+
+# ── 头顶表情：发送 / 长轮询 ────────────────────────────────────────────
+
+def _to_emote_out(emote: emote_core.Emote) -> EmoteOut:
+    return EmoteOut(
+        seq=emote.seq,
+        id=emote.id,
+        player=PlayerRef(uuid=emote.player_uuid, name=emote.player_name),
+        dimension=emote.dimension,
+        emote_id=emote.emote_id,
+        duration_ms=emote.duration_ms,
+        server_time=emote.server_time,
+        expires_at=emote.expires_at,
+    )
+
+
+@router.post("/rooms/{room_id}/emotes", response_model=EmoteSendResponse, status_code=201)
+async def send_emote(
+    room_id: str,
+    body: EmoteSendRequest,
+    principal: PingPrincipal = Depends(get_ping_principal),
+) -> EmoteSendResponse:
+    """发送一条头顶表情（201），复用标点房间与 token 鉴权（aud ∈ {ping, fashion}）。"""
+    try:
+        emote = get_emote_relay().publish(
+            room_id=room_id,
+            player_uuid=principal.mc_uuid,
+            player_name=principal.mc_name,
+            dimension=body.dimension,
+            emote_id=body.emote_id,
+            duration_ms=body.duration_ms,
+            client_time=body.client_time,
+        )
+    except relay_core.PingRelayError as exc:
+        raise _relay_error(exc)
+    return EmoteSendResponse(
+        id=emote.id,
+        seq=emote.seq,
+        server_time=emote.server_time,
+        expires_at=emote.expires_at,
+    )
+
+
+@router.get("/rooms/{room_id}/emotes", response_model=EmoteBatchResponse)
+async def fetch_emotes(
+    room_id: str,
+    since: Optional[int] = Query(default=None, alias="since"),
+    timeout: Optional[float] = Query(default=None, alias="timeout"),
+    dimension: Optional[str] = Query(default=None, alias="dimension"),
+    principal: PingPrincipal = Depends(get_ping_principal),
+) -> EmoteBatchResponse:
+    """长轮询拉取同房间头顶表情（200）。"""
+    try:
+        batch = await get_emote_relay().wait_for_emotes(
+            room_id,
+            since if since is not None else 0,
+            timeout,
+            dimension,
+        )
+    except relay_core.PingRelayError as exc:
+        raise _relay_error(exc)
+    return EmoteBatchResponse(
+        seq=batch.seq,
+        server_time=batch.server_time,
+        emotes=[_to_emote_out(e) for e in batch.emotes],
     )

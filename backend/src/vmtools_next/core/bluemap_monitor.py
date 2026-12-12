@@ -809,6 +809,45 @@ class BlueMapMonitor:
         cfg = get_config().bluemap
         return list(cfg.worlds)
 
+    def get_bot_owners_snapshot(self) -> dict[str, str]:
+        """Return {playerName: botOwner} combining DB bot_list_json and live running bots."""
+        now = time.time()
+        if not self._bot_owner_map or (now - self._bot_owner_map_ts > self.BOT_OWNER_CACHE_TTL):
+            self._bot_owner_map = self._load_bot_owner_map()
+            self._bot_owner_map_ts = now
+        merged = dict(self._bot_owner_map)
+        for mc_name, instance_name in list(_bot_players.items()):
+            if mc_name and mc_name not in merged:
+                merged[mc_name] = instance_name or "bot"
+        return merged
+
+    def get_players_snapshot(self) -> list[dict]:
+        """Return online player snapshots with AFK and Bot tags for client Tab overlay."""
+        bot_owners = self.get_bot_owners_snapshot()
+        previous = dict(self._previous_players)
+        afk_map = dict(self._player_afk_status)
+        players: list[dict] = []
+        for name, p in previous.items():
+            afk_info = afk_map.get(name)
+            is_afk = bool(afk_info and afk_info.get("afk"))
+            afk_since = (
+                int(afk_info["last_moved_at"] * 1000)
+                if is_afk and afk_info and afk_info.get("last_moved_at")
+                else None
+            )
+            bot_owner = bot_owners.get(name)
+            is_bot = bool(bot_owner) or (name in _bot_players)
+            players.append({
+                "uuid": p.get("uuid", ""),
+                "name": name,
+                "world": p.get("world", ""),
+                "afk": is_afk,
+                "afkSince": afk_since,
+                "isBot": is_bot,
+                "botOwner": bot_owner,
+            })
+        return players
+
 
 # ── helpers ────────────────────────────────────────────────────────
 

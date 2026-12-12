@@ -114,3 +114,40 @@ class PingBatchResponse(PingSchema):
     seq: int
     server_time: int = Field(..., alias="serverTime")
     pings: list[PingOut] = Field(default_factory=list)
+
+
+# ── 头顶表情 ────────────────────────────────────────────────────────────
+
+class EmoteOut(PingSchema):
+    """一条头顶表情广播。"""
+
+    seq: int
+    id: str
+    player: PlayerRef
+    dimension: str
+    emote_id: str = Field(..., alias="emoteId")
+    duration_ms: int = Field(..., alias="durationMs")
+    server_time: int = Field(..., alias="serverTime")
+    expires_at: int = Field(..., alias="expiresAt")
+
+
+class EmoteSendRequest(PingSchema):
+    """发送一条头顶表情。"""
+
+    dimension: str = Field(default="minecraft:overworld", description="维度 ID")
+    emote_id: str = Field(..., alias="emoteId", description="表情 ID（≤64 字符）")
+    duration_ms: Optional[int] = Field(default=3500, alias="durationMs")
+    client_time: Optional[int] = Field(default=None, alias="clientTime")
+
+
+class EmoteSendResponse(PingSchema):
+    id: str
+    seq: int
+    server_time: int = Field(..., alias="serverTime")
+    expires_at: int = Field(..., alias="expiresAt")
+
+
+class EmoteBatchResponse(PingSchema):
+    seq: int
+    server_time: int = Field(..., alias="serverTime")
+    emotes: list[EmoteOut] = Field(default_factory=list)
