@@ -318,10 +318,12 @@ function createInventoryHandlers(bot, opts = {}) {
   // ── 在快捷栏中选择物品（或从背包装备到主手） ──
   // 对齐 litematica-printer InventoryUtils.switchToItems：物品在背包任意位置
   // 都能装备，而不只限快捷栏——否则建造切换物品会因"不在快捷栏"失败。
-  async function select_hotbar_item({ item_type, prefer_lowest_slot = true } = {}) {
+  async function select_hotbar_item({ item_type, prefer_lowest_slot = true, fast_fail = false } = {}) {
     // ⚠️ 2026-08-16 修复：Via 传送/关箱后客户端背包数据可能短暂未同步
     // （bot.inventory 瞬时为空），原逻辑一次找不到即失败 → 建造缺材料误判
-    // → 放置缺块 → 转行踩空掉水。背包找不到时等待 0.8s 重试（最多 3 次）。
+    // → 放置缺块 → 转行踩空掉水。背包找不到时等待重试；
+    // 2026-12-13 优化：fast_fail=true 时仅当背包完全为空（刚传送未同步）才短等 150ms 重试一次，
+    // 背包已有物品却缺目标材料时 0ms 直接返回缺料，避免打印机每缺 1 色白等 1.6s。
     const delay = (ms) => new Promise(r => setTimeout(r, ms));
     // 2026-12-12（Subagent-G，最高杠杆性能优化）：把「切物品后固定等 500ms」改为
     // 「轮询 bot.heldItem 直到匹配目标物品或超时（上限 500ms，15ms 轮询，命中即返回）」。
@@ -342,13 +344,20 @@ function createInventoryHandlers(bot, opts = {}) {
       return ok();
     }
     let lastResult = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const maxAttempts = fast_fail ? 2 : 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       lastResult = await selectOnce(item_type);
       if (lastResult && (lastResult.success || !/not found in inventory/.test(lastResult.error || ''))) {
         return lastResult;
       }
-      // Item not found → 可能数据未同步，等待重试
-      if (attempt < 2) await delay(800);
+      if (fast_fail) {
+        let invLen = 0;
+        try { invLen = (bot.inventory && bot.inventory.items() || []).length; } catch (e) { invLen = 0; }
+        if (invLen > 0) return lastResult; // 背包已有其它物品 → 确认真的缺料，不再等
+        if (attempt === 0) await delay(150);
+      } else if (attempt < 2) {
+        await delay(800);
+      }
     }
     return lastResult || { success: false, error: `Item ${item_type} not found in inventory` };
 

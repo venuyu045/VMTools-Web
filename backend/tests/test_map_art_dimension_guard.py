@@ -8,11 +8,22 @@
 本测试针对新增的纯逻辑/守卫方法，用轻量 Fake 客户端，不依赖真实服务器。
 """
 import asyncio
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _stub_env
+_stub_env.install()
 
 import pytest
 
-from tests.test_map_art_printer_bridge import FakeClient, _Task, _flat_targets
+try:
+    from tests.test_map_art_printer_bridge import FakeClient, _Task, _flat_targets
+except ImportError:
+    from test_map_art_printer_bridge import FakeClient, _Task, _flat_targets
 from vmtools_next.core.map_art_printer_bridge import MapArtSweeperCoordinator
 from vmtools_next.core.map_art.runtime import BotRuntime
 

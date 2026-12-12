@@ -27,13 +27,19 @@ function createMovementHandlers(bot) {
   // 泄漏数万个 listener（emit 遍历变慢、内存膨胀）。统一用 finish() 收口。
   async function move_to({ x, y, z, max_offset = 3, timeout_ms = 15000, ignore_y = false }) {
     return new Promise(async (resolve, reject) => {
+      if (!bot.entity) {
+        return resolve({ success: false, reason: 'no_entity', position: null });
+      }
       // N4 chunk 预检（2026-08-15 第二批，对齐 baritone PathExecutor chunk 边缘暂停）：
       // 目标 chunk 未加载时先等加载（最多 5s），避免"目标方块读取为空/寻路直接失败"。
       try {
         const chunkX = Math.floor(x / 16), chunkZ = Math.floor(z / 16);
-        const hasChunk = typeof bot.world.hasChunk === 'function';
+        const hasChunk = typeof bot.world?.hasChunk === 'function';
         if (hasChunk && !bot.world.hasChunk(chunkX, chunkZ)) {
           for (let i = 0; i < 25; i++) {
+            if (!bot.entity) {
+              return resolve({ success: false, reason: 'no_entity', position: null });
+            }
             await new Promise(r => setTimeout(r, 200));
             if (bot.world.hasChunk(chunkX, chunkZ)) break;
           }
@@ -57,6 +63,18 @@ function createMovementHandlers(bot) {
       const goal = ignore_y
         ? new GoalNearXZ(x, z, max_offset)
         : new GoalNear(x, y, z, max_offset);
+      // 2026-12-13 快路径：已在目标容差内，直接返回，跳过 pathfinder setGoal 开销
+      try {
+        const curPos = bot.entity ? bot.entity.position : null;
+        if (curPos) {
+          const dXZ = Math.hypot(curPos.x - (x + 0.5), curPos.z - (z + 0.5));
+          const dyAbs = Math.abs(curPos.y - y);
+          const tol = Math.max(0.65, Number(max_offset) || 0);
+          if (dXZ <= tol && (ignore_y || dyAbs <= Math.max(1.0, tol))) {
+            return resolve({ success: true, position: getPos(), already_there: true });
+          }
+        }
+      } catch (e) { /* 忽略，继续走 pathfinder */ }
       let finished = false;
       let timer = null;
       let stuckTimer = null;
@@ -66,6 +84,8 @@ function createMovementHandlers(bot) {
         bot.removeListener('goal_reached', onGoalReached);
         bot.removeListener('path_stop', onStopped);
         bot.removeListener('path_timeout', onTimeout);
+        bot.removeListener('death', onAbortDeath);
+        bot.removeListener('end', onAbortEnd);
         if (timer) clearTimeout(timer);
         if (stuckTimer) clearInterval(stuckTimer);
         if (startTimer) clearTimeout(startTimer);
@@ -77,16 +97,23 @@ function createMovementHandlers(bot) {
         pathfindingResolver = null;
         resolve(result);
       };
+      const stopPathSafe = () => {
+        try { if (bot.pathfinder) bot.pathfinder.stop(); } catch (e) { /* ignore */ }
+      };
       const onGoalReached = () => finish({ success: true, position: getPos() });
       const onStopped = () => finish({ success: false, reason: 'stopped', position: getPos() });
       const onTimeout = () => finish({ success: false, reason: 'timeout', position: getPos() });
+      const onAbortDeath = () => { stopPathSafe(); finish({ success: false, reason: 'bot_dead', position: getPos() }); };
+      const onAbortEnd = () => { stopPathSafe(); finish({ success: false, reason: 'disconnected', position: null }); };
 
       bot.once('goal_reached', onGoalReached);
       bot.once('path_stop', onStopped);
       bot.once('path_timeout', onTimeout);
+      bot.once('death', onAbortDeath);
+      bot.once('end', onAbortEnd);
 
       timer = setTimeout(() => {
-        bot.pathfinder.stop();
+        stopPathSafe();
         finish({ success: false, reason: 'timeout', position: getPos() });
       }, effectiveTimeout);
 
@@ -97,14 +124,18 @@ function createMovementHandlers(bot) {
       stuckTimer = setInterval(() => {
         if (finished) return;
         const pos = bot.entity ? bot.entity.position : null;
-        if (!pos) return;
+        if (!pos) {
+          stopPathSafe();
+          finish({ success: false, reason: 'no_entity', position: null });
+          return;
+        }
         if (lastPos) {
           const moved = Math.hypot(pos.x - lastPos.x, pos.z - lastPos.z);
           const d = Math.hypot(pos.x - x, pos.z - z);
           if (moved < 0.2 && d > max_offset) {
             stillTicks++;
             if (stillTicks >= 3) { // 6s 未移动
-              bot.pathfinder.stop();
+              stopPathSafe();
               finish({ success: false, reason: 'stuck', position: getPos() });
               return;
             }
@@ -124,7 +155,7 @@ function createMovementHandlers(bot) {
         const pos = bot.entity ? bot.entity.position : null;
         const d = pos ? Math.hypot(pos.x - x, pos.z - z) : 9999;
         if (!moving && d > max_offset) {
-          bot.pathfinder.stop();
+          stopPathSafe();
           finish({ success: false, reason: 'path_not_started', position: getPos() });
         }
       }, 3000);
@@ -161,8 +192,8 @@ function createMovementHandlers(bot) {
       },
       yaw: bot.entity.yaw,
       pitch: bot.entity.pitch,
-      health: bot.health || 20,
-      food: bot.food || 20,
+      health: bot.health != null ? bot.health : 20,
+      food: bot.food != null ? bot.food : 20,
       dimension: bot.game?.dimension || 'unknown',
       game_mode: bot.game?.gameMode || 'unknown',
       is_on_ground: bot.entity.onGround,
@@ -294,8 +325,16 @@ async function walk_toward({ x, z, timeout_ms = 8000 } = {}) {
     }
 
     let finished = false;
+    let interval = null;
+    let timeoutHandle = null;
+    const onAbortDeath = () => finish({ success: false, reason: 'bot_dead' });
+    const onAbortEnd = () => finish({ success: false, reason: 'disconnected' });
     const cleanup = () => {
-      bot.setControlState('forward', false);
+      try { bot.setControlState('forward', false); } catch (e) { /* ignore */ }
+      try {
+        bot.removeListener('death', onAbortDeath);
+        bot.removeListener('end', onAbortEnd);
+      } catch (e) { /* ignore */ }
       if (interval) clearInterval(interval);
       if (timeoutHandle) clearTimeout(timeoutHandle);
       finished = true;
@@ -305,13 +344,17 @@ async function walk_toward({ x, z, timeout_ms = 8000 } = {}) {
       cleanup();
       resolve(result);
     };
+    try {
+      bot.once('death', onAbortDeath);
+      bot.once('end', onAbortEnd);
+    } catch (e) { /* ignore */ }
 
     // 朝向目标（lookAt 自动算 yaw/pitch，force=true 立即转向）
     bot.lookAt(new Vec3(x, bot.entity.position.y, z), true).catch(() => {});
     bot.setControlState('forward', true);
 
     let lastPos = { x: pos.x, z: pos.z };
-    let stillTicks = 0;
+    let lastMovedAt = Date.now();
     const start = Date.now();
 
     const check = () => {
@@ -319,23 +362,20 @@ async function walk_toward({ x, z, timeout_ms = 8000 } = {}) {
       const p = bot.entity ? bot.entity.position : null;
       if (!p) return finish({ success: false, reason: 'no_entity' });
       const d = Math.hypot(p.x - x, p.z - z);
-      // ⚠️ 2026-08-19 修复：目标 (x,z) 是方块整数坐标，bot 站在目标方块中心时
-      // 距离 = √(0.5²+0.5²) ≈ 0.707 > 0.5——原 `d <= 0.5` 永不命中 → 行内直走
-      // 总是走到 8s 超时才失败 → 每格回退全量寻路（大图性能灾难）。
-      // 放宽到 ≤1.0（方块中心距 0.707 + 容差，覆盖到位）。
+      // 放宽到 ≤1.0（方块中心距 0.707 + 容差，覆盖到位）
       if (d <= 1.0) return finish({ success: true, position: { x: p.x, y: p.y, z: p.z } });
       const moved = Math.hypot(p.x - lastPos.x, p.z - lastPos.z);
-      if (moved < 0.15) {
-        stillTicks++;
-        if (stillTicks >= 6) return finish({ success: false, reason: 'stuck' }); // 3s 未移动
-      } else {
-        stillTicks = 0;
+      const now = Date.now();
+      if (moved >= 0.15) {
+        lastPos = { x: p.x, z: p.z };
+        lastMovedAt = now;
+      } else if (now - lastMovedAt >= 2500) {
+        return finish({ success: false, reason: 'stuck' });
       }
-      lastPos = { x: p.x, z: p.z };
-      if (Date.now() - start > timeout_ms) return finish({ success: false, reason: 'timeout' });
+      if (now - start > timeout_ms) return finish({ success: false, reason: 'timeout' });
     };
-    const interval = setInterval(check, 500);
-    const timeoutHandle = setTimeout(() => {
+    interval = setInterval(check, 50);
+    timeoutHandle = setTimeout(() => {
       if (!finished) finish({ success: false, reason: 'timeout' });
     }, timeout_ms + 500);
     check(); // 立即检查一次（可能已在目标点）

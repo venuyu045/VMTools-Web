@@ -115,8 +115,8 @@ function createStatusUpdate(bot) {
       },
       yaw: bot.entity.yaw,
       pitch: bot.entity.pitch,
-      health: bot.health || 20,
-      food: bot.food || 20,
+      health: bot.health != null ? bot.health : 20,
+      food: bot.food != null ? bot.food : 20,
       dimension: bot.game?.dimension || 'unknown',
       game_mode: bot.game?.gameMode || 'unknown',
       logged_in: true,  // 状态推送只会在 login 事件后启动，true = 已通过登录认证

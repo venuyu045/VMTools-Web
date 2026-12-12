@@ -85,6 +85,8 @@ class BotRuntime:
         sleep_point: Optional[tuple[int, int, int]] = None,
         on_done: Optional[callable] = None,
         on_activity: Optional[callable] = None,
+        on_busy_start: Optional[callable] = None,
+        on_busy_end: Optional[callable] = None,
     ):
         self.bot_id = bot_id
         self.bot_name = bot_name
@@ -100,6 +102,8 @@ class BotRuntime:
         self.activity = activity or ActivityLog(task_id)
         self._on_done = on_done
         self._on_activity = on_activity
+        self._on_busy_start = on_busy_start
+        self._on_busy_end = on_busy_end
 
         self.progress = BotProgress(bot_id=bot_id)
 
@@ -980,6 +984,12 @@ class BotRuntime:
                 await self.flush_db(self.unit_label())
             except Exception:
                 pass
+        try:
+            off = getattr(self.mcp, "off_event", None)
+            if callable(off):
+                off(self._on_bot_event)
+        except Exception:
+            pass
 
 
 # ──────────────────────────────────────────────
@@ -1679,8 +1689,9 @@ class BotRuntime:
             # 维度检查：bot 必须在补货点维度（防坠落主世界地表被误放行）
             st = getattr(self.mcp, "last_status", None) or {}
             if isinstance(st, dict) and st.get("dimension") and self._whitelist_dims:
-                cur_dim = str(st.get("dimension"))
-                if cur_dim not in self._whitelist_dims:
+                cur_dim = self._norm_dim(st.get("dimension"))
+                wl_norm = {self._norm_dim(x) for x in self._whitelist_dims if x}
+                if cur_dim and wl_norm and cur_dim not in wl_norm:
                     return False
             for wx, wz in self._y_whitelist:
                 if abs(float(x) - wx) <= radius and abs(float(z) - wz) <= radius:
@@ -1981,7 +1992,7 @@ class BotRuntime:
                 if attempts > self._tp_retry_total:
                     self._activity("error",
                                    f"传送兜底尝试次数超上限（{self._tp_retry_total}），放弃")
-                    return True  # 占位：实际返回 True 会导致误判成功——由调用方校验位置
+                    return False
                 if not await self._send_teleport(cmd):
                     fail_log.append(f"{cmd}:send_fail")
                     continue
@@ -2071,10 +2082,34 @@ class BotRuntime:
                 return boxes
         return []
 
-    def _supply_home_for(self, item_id: str) -> str:
-        """按归一化 ID 查找该材料的「每色传送 home」（如 white_concrete → c_white）。"""
+    def _lookup_color_mapping(self, mapping: dict, item_id: str) -> str:
+        """按完整归一化 ID（如 white_concrete）或颜色前缀（如 white）查找配置项。"""
+        if not mapping:
+            return ""
         norm = self._normalize_item_id(item_id)
-        return self._supply_homes.get(norm, "")
+        if not norm:
+            return ""
+        if norm in mapping:
+            return mapping[norm]
+        for suf in (
+            "_concrete_powder", "_concrete", "_wool", "_terracotta",
+            "_glazed_terracotta", "_stained_glass_pane", "_stained_glass",
+            "_carpet", "_bed", "_shulker_box", "_banner", "_candle", "_dye",
+        ):
+            if norm.endswith(suf):
+                color = norm[: -len(suf)]
+                if color and color in mapping:
+                    return mapping[color]
+                break
+        return ""
+
+    def _supply_home_for(self, item_id: str) -> str:
+        """按归一化 ID 或颜色前缀查找「每色传送 home」（如 white_concrete / white → c_white）。"""
+        return self._lookup_color_mapping(self._supply_homes, item_id)
+
+    def _item_command_for(self, item_id: str) -> str:
+        """按归一化 ID 或颜色前缀查找「每色自定义补货指令」（如 white_concrete / white）。"""
+        return self._lookup_color_mapping(self._item_commands, item_id)
 
     def _pick_restock_material(self) -> Optional[str]:
         """选一种要补货的材料：优先已配置潜影盒的、其次当前区域需要的方块。"""
@@ -2625,9 +2660,7 @@ class BotRuntime:
                     # 逐色直传：优先用该色「自定义补货指令」（需求 1.3），无则回退 /ehomes <home>。
                     for color, extra in batch.items():
                         home = self._supply_home_for(color)
-                        cmd = None
-                        if self._use_item_commands:
-                            cmd = self._item_commands.get(self._normalize_item_id(color))
+                        cmd = self._item_command_for(color) if self._use_item_commands else None
                         if not cmd and home:
                             cmd = f"/ehomes {home}"
                         if cmd:
@@ -3087,10 +3120,29 @@ class BotRuntime:
             self.progress.state = "placing"
             return False
 
+    async def _busy_enter(self, kind: str) -> None:
+        if callable(self._on_busy_start):
+            try:
+                r = self._on_busy_start(kind)
+                if asyncio.iscoroutine(r):
+                    await r
+            except Exception:
+                pass
+
+    async def _busy_exit(self, kind: str) -> None:
+        if callable(self._on_busy_end):
+            try:
+                r = self._on_busy_end(kind)
+                if asyncio.iscoroutine(r):
+                    await r
+            except Exception:
+                pass
+
     async def _food_monitor_loop(self) -> None:
         """食物监控协程：每 2s 检查饱食度/血量，低于阈值时吃副手猪排。
 
-        在 run 启动时创建，stop 时取消。吃食物期间不阻塞建造循环。
+        在 run 启动时创建，stop 时取消。通过 _busy_enter/_busy_exit 通知宿主协调器
+        暂停/恢复外部放置引擎，避免边吃边放或传送取食期间被引擎打架/误判越界。
         """
         try:
             while not self._stopped:
@@ -3098,71 +3150,78 @@ class BotRuntime:
                 if self._stopped:
                     break
                 try:
-                    state = await self.mcp.get_player_state()
-                    health = state.get("health") or 20
-                    food = state.get("food") or 20
+                    if not getattr(self.mcp, "is_connected", True):
+                        continue
+                    raw_state = await self.mcp.get_player_state()
+                    state = raw_state.get("data", raw_state) if isinstance(raw_state, dict) else {}
+                    if not isinstance(state, dict) or state.get("location") is None:
+                        continue
+                    h_raw = state.get("health")
+                    f_raw = state.get("food")
+                    health = 20.0 if h_raw is None else float(h_raw)
+                    food = 20.0 if f_raw is None else float(f_raw)
+                    if health <= 0:
+                        continue
                     threshold_food = int(self._food_cfg.get("eat_threshold_food", 15))
                     threshold_health = int(self._food_cfg.get("eat_threshold_health", 15))
-                    # 自动补猪排/自动进食独立开关（默认 True=现状）。关闭 → 不补猪排、不进食；
-                    # 其它材料补货与低血量安全传送不受影响。
                     auto_food = bool(self._food_cfg.get("auto_food_enabled", False))
 
-                    # 2026-08-16：睡觉中 → 本轮跳过（睡觉与补货都涉及传送/开箱，
-                    # 且 bot 在床上，触发补货会把 bot 拉走）。睡醒后下轮再检查。
-                    if self._sleeping:
-                        continue
-                    # 2026-08-16：睡觉请求已挂起（夜晚优先）→ 不触发补货，让位睡觉
-                    if self._sleep_req.is_set():
+                    # 睡觉中 / 睡觉请求排队 / 正在补货 → 让位
+                    if self._sleeping or self._sleep_req.is_set() or self._restock_lock.locked():
                         continue
 
                     # 2026-08-16 溺水/坠落防护：血量持续下降且低（掉水淹死/虚空坠落）→
                     # 立即传送回建造点，避免死亡后复活到远处丢失位置
                     if health < 8 and self._last_health is not None and health < self._last_health:
                         self._activity("warn", f"血量持续下降（{self._last_health}→{health}），疑似溺水/坠落，传送回建造点")
-                        await self._try_teleport_home("血量持续下降")
+                        await self._busy_enter("rescue")
+                        try:
+                            await self._try_teleport_home("血量持续下降")
+                        finally:
+                            await self._busy_exit("rescue")
                         self._last_health = health
                         continue
-                    # 2026-08-16 用户实测溺水掉线：单次血量极低（<4）立即传送——溺水/骷髅
-                    # 连射可能在 2s 采样间隔内从高值直接打到低血，等"持续下降"来不及。
                     if health < 4:
                         self._activity("warn", f"血量过低（{health}），立即传送回建造点防死亡")
-                        await self._try_teleport_home("血量过低")
+                        await self._busy_enter("rescue")
+                        try:
+                            await self._try_teleport_home("血量过低")
+                        finally:
+                            await self._busy_exit("rescue")
                         self._last_health = health
                         continue
                     self._last_health = health
 
                     if auto_food and (food < threshold_food or health < threshold_health):
-                        # 2026-08-16：补货失败冷却——上次补货失败后冷却期内不再重复触发
-                        #（防「food低→补货→失败→food更低→再补货」死循环；盒子权限
-                        # 未配置/寻路失败时尤其明显）
                         if time.monotonic() < self._food_restock_cooldown_until:
                             continue
                         self._activity("info", f"饱食度 {food}/血量 {health} 低，准备进食")
-                        # 优先确保副手有食物
-                        has_food = await self._ensure_food_offhand()
-                        if not has_food:
-                            # 补货失败 → 进入冷却（避免疯狂重试；权限/寻路修好后冷却自然过期）
-                            self._food_restock_cooldown_until = (
-                                time.monotonic() + self._food_restock_cooldown_s)
-                            logger.warning("[%s] 食物不足且补货失败（food=%d, health=%d），"
-                                           "进入 %ds 冷却",
-                                           self.bot_id, food, health,
-                                           int(self._food_restock_cooldown_s))
-                            continue
-                        # 吃副手食物
+                        await self._busy_enter("food")
                         try:
-                            r = await self.mcp.consume_offhand()
-                            if r.get("success"):
-                                logger.info("[%s] Ate %s (food=%d→%d, health=%d)",
-                                            self.bot_id,
-                                            r.get("item", "?"),
-                                            food, r.get("food", 20),
-                                            r.get("health", 20))
-                            else:
-                                logger.warning("[%s] consume_offhand failed: %s",
-                                               self.bot_id, r.get("error", "?"))
-                        except Exception as e:
-                            logger.warning("[%s] consume_offhand error: %s", self.bot_id, e)
+                            has_food = await self._ensure_food_offhand()
+                            if not has_food:
+                                self._food_restock_cooldown_until = (
+                                    time.monotonic() + self._food_restock_cooldown_s)
+                                logger.warning("[%s] 食物不足且补货失败（food=%s, health=%s），"
+                                               "进入 %ds 冷却",
+                                               self.bot_id, food, health,
+                                               int(self._food_restock_cooldown_s))
+                                continue
+                            try:
+                                r = await self.mcp.consume_offhand()
+                                if r.get("success"):
+                                    logger.info("[%s] Ate %s (food=%s→%s, health=%s)",
+                                                self.bot_id,
+                                                r.get("item", "?"),
+                                                food, r.get("food", 20),
+                                                r.get("health", 20))
+                                else:
+                                    logger.warning("[%s] consume_offhand failed: %s",
+                                                   self.bot_id, r.get("error", "?"))
+                            except Exception as e:
+                                logger.warning("[%s] consume_offhand error: %s", self.bot_id, e)
+                        finally:
+                            await self._busy_exit("food")
                 except Exception:
                     pass  # 单次检查失败不影响建造
         except asyncio.CancelledError:

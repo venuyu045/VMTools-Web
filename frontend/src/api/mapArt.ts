@@ -108,6 +108,7 @@ export interface MapArtTaskDetail {
   started_at?: string | null
   completed_at?: string | null
   error_message?: string
+  pause_reason?: string | null
 }
 
 /** GET /tasks 列表项 */
@@ -121,6 +122,8 @@ export interface MapArtTaskSummary {
   total_blocks: number
   placed_blocks: number
   created_at: string
+  error_message?: string
+  pause_reason?: string | null
   /** 契约 §四：列表也带 build_mode（老后端可能没有） */
   build_mode?: MapArtBuildMode | string
 }
@@ -470,9 +473,19 @@ export const mapArtApi = {
   getBotsInventory(taskId: string) {
     return client.get(`/build/map-art/tasks/${taskId}/bots/inventory`)
   },
-  /** P2-27：动态 bot 分配（运行中任务 add/remove） */
+  /** P2-27：动态 bot 分配（运行中/非运行任务 add/remove） */
   manageBot(taskId: string, action: 'add' | 'remove', botId: string) {
     return client.post(`/build/map-art/tasks/${taskId}/bots`, { action, bot_id: botId })
+  },
+  /** 修改任务基础信息与放置原点（非运行/非完成态） */
+  updateTask(taskId: string, body: {
+    name?: string
+    origin_x?: number
+    origin_y?: number
+    origin_z?: number
+    build_mode?: string
+  }) {
+    return client.patch(`/build/map-art/tasks/${taskId}`, body)
   },
   /** 2026-08-14：补货传送指令（go/save/return 三个可自定义 + 契约 §3.3 颜色/指令映射） */
   getSupplyConfig(taskId: string) {

@@ -55,7 +55,7 @@ import { zhItemName } from '@/utils/itemZh'
  * 2026-08-18：新增每 bot 状态栏——实时服务器时间（timeOfDay→时刻）+ 昼夜判断
  * + 睡觉按钮（强制该 bot 前往睡觉点睡觉），轮询 /mcc-bots/{id}/sleep/status。
  */
-const props = defineProps<{ taskId: string }>()
+const props = defineProps<{ taskId: string; status?: string }>()
 
 const bots = ref<any[]>([])
 const sleepMap = reactive<Record<string, any>>({})
@@ -67,8 +67,9 @@ let pollTimer: number | undefined
 // 并对所有 bot 的 sleep 请求并发等待，杜绝堆积（数据内容不变）。
 let polling = false
 
-async function poll() {
+async function poll(force = false) {
   if (!props.taskId || polling) return
+  if (!force && ['completed', 'failed', 'cancelled'].includes(props.status || '')) return
   polling = true
   try {
     const { data } = await mapArtApi.getBotsInventory(props.taskId)
@@ -140,8 +141,8 @@ async function handleForceSleep(botId: string) {
 }
 
 onMounted(() => {
-  poll()
-  pollTimer = window.setInterval(poll, 3000)
+  poll(true)
+  pollTimer = window.setInterval(() => poll(false), 3000)
 })
 
 onUnmounted(() => {

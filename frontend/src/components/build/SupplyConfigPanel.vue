@@ -1,19 +1,26 @@
 <template>
   <div class="supply-config-panel">
-    <!-- 2026-12-12：建造推进模式（任务级开关，仅单 Bot） -->
-    <el-card class="panel" header="建造推进模式（单 Bot）">
+    <!-- 2026-12-12：建造推进模式（任务级；条带扫掠配 2+ Bot 时自动多 Bot 并行） -->
+    <el-card class="panel" header="建造推进模式">
       <el-form label-width="130px" size="small" class="cfg-form">
         <el-form-item label="推进模式">
           <el-select v-model="cfg.pathMode" style="width: 100%">
             <el-option value="region" label="默认（区域前沿爬行 · 稳）" />
-            <el-option value="strip_sweep" label="条带扫掠 R3（单 Bot · 快，约 2×）" />
+            <el-option value="strip_sweep" label="条带扫掠（最快 · 多 Bot 可并行）" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="cfg.pathMode === 'strip_sweep'" label="每区复位方式">
+          <el-select v-model="cfg.stripResetMode" style="width: 100%">
+            <el-option value="" label="跟随全局（默认 /ehomes dth）" />
+            <el-option value="ehomes" label="/ehomes dth 锚点复位（无 /tp 服推荐）" />
+            <el-option value="tp" label="/tp 直接传送复位（需 OP 权限）" />
+            <el-option value="off" label="不复位（纯 pathfinder 跨区寻路）" />
           </el-select>
         </el-form-item>
         <el-form-item>
           <el-button type="primary" size="small" :loading="savingCfg" @click="saveCfg">保存推进模式</el-button>
           <span class="cfg-hint">
-            默认 region 稳定；条带扫掠单 Bot R3 更快。每区开工需复位——无 /tp 权限服默认走
-            「建开始时自动 /esethomes dth 存点 → /ehomes dth 复位」，沿用下方「暂存/返回」指令。
+            默认 region 稳定；strip_sweep 条带扫掠速度更快，且任务分配 2+ 个 Bot 时自动并行作业。
           </span>
         </el-form-item>
       </el-form>
@@ -218,7 +225,7 @@ const loading = ref(false)
 const savingCfg = ref(false)
 const savingBoxes = ref(false)
 const items = ref<SupplyItem[]>([])
-const cfg = reactive({ go: '/ehomes mdssj', save: '/esethomes dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart', pathMode: 'region' })
+const cfg = reactive({ go: '/ehomes mdssj', save: '/esethomes dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart', pathMode: 'region', stripResetMode: '' })
 // 2026-08-14：补货潜影盒配置默认折叠（配置一次后基本不用动）
 const boxesCollapsed = ref(true)
 
@@ -388,6 +395,7 @@ async function load() {
     cfg.returnCmd = c.return || '/ehomes dth'
     cfg.returnFixed = c.return_fixed || '/ehomes mapart'
     cfg.pathMode = c.path_mode || 'region'
+    cfg.stripResetMode = c.strip_reset_mode || ''
     items.value = (boxResp.data?.items || []).map((it: any) => ({
       item_id: it.item_id,
       display_name: it.display_name || '',
@@ -461,22 +469,13 @@ async function saveSleepPointCfg() {
 async function saveCfg() {
   savingCfg.value = true
   try {
-    // 保存 go/save/return 时保留「颜色—传送指令」映射，避免旧后端整块覆盖丢配置
-    let itemCommands: Record<string, string> | undefined
-    let useItemCommands: boolean | undefined
-    try {
-      const { data } = await mapArtApi.getSupplyConfig(props.taskId)
-      if (data.item_commands && Object.keys(data.item_commands).length) itemCommands = data.item_commands
-      if (data.use_item_commands != null) useItemCommands = data.use_item_commands
-    } catch { /* 忽略：读取失败时不带映射字段 */ }
     await mapArtApi.saveSupplyConfig(props.taskId, {
       go: cfg.go.trim(),
       save: cfg.save.trim(),
       return: cfg.returnCmd.trim(),
       return_fixed: cfg.returnFixed.trim(),
       path_mode: cfg.pathMode,
-      ...(itemCommands ? { item_commands: itemCommands } : {}),
-      ...(useItemCommands != null ? { use_item_commands: useItemCommands } : {}),
+      strip_reset_mode: cfg.stripResetMode,
     })
     ElMessage.success('配置已保存')
   } catch (e) {

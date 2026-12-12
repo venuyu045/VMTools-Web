@@ -757,6 +757,75 @@ async function testCase(name, fn) {
     assert.ok(p2 && p2.force_look_ignore === false, '楼梯不应 force_look_ignore');
   });
 
+  // ── T27：drainPlaced 增量队列 + clearMissing 清冷却 + stripSweep resume/分区索引 ──
+  await testCase('T27 drainPlaced / clearMissing / stripSweep resume', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    let movedTo = [];
+    io.moveTo = async (p) => {
+      movedTo.push(p);
+      bot.entity.position = { x: p.x + 0.5, y: p.y, z: p.z + 0.5 };
+      return { success: true };
+    };
+    const bot = { entity: { position: { x: 0.5, y: 65, z: 0.5 } }, look: async () => {}, lookAt: async () => {} };
+    const job = new PrinterJob('T27');
+    job.addTargets([[0, 64, 0, 'minecraft:stone'], [1, 64, 0, 'minecraft:stone'], [2, 64, 0, 'minecraft:stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(bot, io, {
+      range: 6, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false,
+      stripSweep: true, bandRadius: 3, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    engine.missing.set('minecraft:oak_planks', 2);
+    engine._itemCooldowns.set('minecraft:oak_planks', Date.now() + 60000);
+    engine.clearMissing(['oak_planks']);
+    assert.strictEqual(engine.missing.size, 0, 'clearMissing 应清掉缺失记录');
+    assert.strictEqual(engine._itemCooldowns.size, 0, 'clearMissing 应清掉冷却');
+
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 3, 'stripSweep 应完成 3 块，实际 ' + s.done);
+    const drained = engine.drainPlaced(10);
+    assert.strictEqual(drained.length, 3, 'drainPlaced 应排出 3 个已放置坐标');
+    assert.strictEqual(engine.drainPlaced(10).length, 0, '二次 drainPlaced 应为空');
+    assert.ok(movedTo.length >= 1, 'stripSweep 应走 StripLoop');
+  });
+
+  // ── T28：pause/resume 不误扣停滞时间 + ws_protocol 0血/0饱食不被 || 20 吞掉 ──
+  await testCase('T28 pause/resume stall guard & zero health/food preservation', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const bot = { entity: { position: { x: 0.5, y: 64, z: 0.5 } }, look: async () => {}, lookAt: async () => {} };
+    const job = new PrinterJob('T28');
+    job.addTargets([[0, 64, 0, 'minecraft:stone'], [1, 64, 0, 'minecraft:stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(bot, io, {
+      range: 6, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false,
+      tickIntervalMs: 5, stallTimeoutMs: 40, stallAction: 'fail',
+    });
+    engine.loadJob(job);
+    engine.state = 'running';
+    engine._stallRefAt = Date.now() - 10;
+    engine.pause();
+    await new Promise((r) => setTimeout(r, 60)); // 暂停时长超过 stallTimeoutMs=40
+    engine.resume();
+    assert.ok(Date.now() - engine._stallRefAt < 35, 'resume 应扣除暂停时间，不得瞬间触发 stallTimeoutMs');
+    await engine.stop();
+
+    const { createStatusUpdate } = require('../ws_protocol');
+    const stZero = createStatusUpdate({
+      entity: { position: { x: 1, y: 64, z: 2 }, yaw: 0, pitch: 0 },
+      health: 0,
+      food: 0,
+      username: 'TestBot',
+    });
+    assert.strictEqual(stZero.bot_status.health, 0, 'health=0 不得被 || 20 变成 20');
+    assert.strictEqual(stZero.bot_status.food, 0, 'food=0 不得被 || 20 变成 20');
+  });
+
   // ── 汇总 ──
   const failed = results.filter((r) => !r.ok);
   console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`);

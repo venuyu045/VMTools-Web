@@ -37,9 +37,12 @@
     <el-table :data="tasks" stripe v-loading="loading" empty-text="暂无任务">
       <el-table-column prop="task_id" label="任务ID" width="150" show-overflow-tooltip />
       <el-table-column prop="name" label="名称" />
-      <el-table-column prop="status" label="状态" width="100">
+      <el-table-column prop="status" label="状态" width="120">
         <template #default="{ row }">
-          <el-tag :type="statusTag(row.status)">{{ statusLabel(row.status) }}</el-tag>
+          <el-tooltip v-if="row.error_message || row.pause_reason" :content="`${row.pause_reason ? `[${row.pause_reason}] ` : ''}${row.error_message || ''}`" placement="top">
+            <el-tag :type="statusTag(row.status)">{{ statusLabel(row.status) }} !</el-tag>
+          </el-tooltip>
+          <el-tag v-else :type="statusTag(row.status)">{{ statusLabel(row.status) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="进度" width="220">
@@ -164,13 +167,23 @@ function openCmdDialog() {
 /** 2026-12-09：放弃多 Bot 协作，创建默认且仅可选打印机引擎 */
 const DEFAULT_BUILD_MODE: MapArtBuildMode = 'printer'
 
+const CREATE_PREFS_KEY = 'vmtools_mapart_create_prefs'
+function loadCreatePrefs() {
+  try {
+    const raw = localStorage.getItem(CREATE_PREFS_KEY)
+    if (raw) return JSON.parse(raw)
+  } catch { /* ignore */ }
+  return null
+}
+
 function emptyForm() {
+  const prefs = loadCreatePrefs()
   return {
     name: '',
-    origin_x: 0,
-    origin_y: 64,
-    origin_z: 0,
-    bot_ids: [] as string[],
+    origin_x: Number.isFinite(prefs?.origin_x) ? Number(prefs.origin_x) : 0,
+    origin_y: Number.isFinite(prefs?.origin_y) ? Number(prefs.origin_y) : 64,
+    origin_z: Number.isFinite(prefs?.origin_z) ? Number(prefs.origin_z) : 0,
+    bot_ids: Array.isArray(prefs?.bot_ids) ? prefs.bot_ids : ([] as string[]),
     rotation: 0,
     build_mode: DEFAULT_BUILD_MODE as MapArtBuildMode,
   }
@@ -292,6 +305,9 @@ async function onFileChange(uploadFile: any) {
   try {
     const { data } = await mapArtApi.uploadProjection(file)
     uploadedPath.value = data.file_path
+    if (!form.value.name.trim()) {
+      form.value.name = String(file.name || '').replace(/\.litematic$/i, '').slice(0, 64)
+    }
     ElMessage.success(`投影上传成功: ${data.projection_info.total_blocks} 个方块`)
   } catch (e) {
     ElMessage.error(errMsg(e, '投影上传失败'))
@@ -305,6 +321,14 @@ async function createTask() {
   if (!botIds.length) { ElMessage.warning('请至少选择 1 个 Mineflayer Bot'); return }
   creating.value = true
   try {
+    try {
+      localStorage.setItem(CREATE_PREFS_KEY, JSON.stringify({
+        origin_x: form.value.origin_x,
+        origin_y: form.value.origin_y,
+        origin_z: form.value.origin_z,
+        bot_ids: botIds,
+      }))
+    } catch { /* ignore */ }
     await mapArtApi.createTask({
       name: form.value.name || '未命名',
       projection_file_path: uploadedPath.value,

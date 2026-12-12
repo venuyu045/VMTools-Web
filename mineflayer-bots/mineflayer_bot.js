@@ -356,12 +356,15 @@ async function createBotProcess(options) {
       broadcast(createEvent('player_left', { username: player.username }));
     });
 
-    bot.on('health', () => {
-      // 生命值变化，状态推送会在定时器中覆盖
-    });
+    // ── 连接/登录前错误捕获 ──
+    const onInitialConnectError = (err) => {
+      reject(new Error(`Bot failed to connect: ${err.message}`));
+    };
+    bot.on('error', onInitialConnectError);
 
     // ── 连接成功 ──
     bot.once('login', () => {
+      bot.removeListener('error', onInitialConnectError);
       console.log(`${ANSI.green}[bot] LOGIN_OK${ANSI.reset}`, bot.username);
       // 登录成功标志：由 Python 端通过 stdout 解析，作为 bot 已进入服务器且
       // 已经通过 yggdrasil 认证的确定性信号（mineflayer 没有独立的 login 事件标志，
@@ -424,14 +427,13 @@ async function createBotProcess(options) {
         wss,
         methodMap,
         broadcast,
-        stop: () => stopBotProcess(bot, wss, statusTimer),
+        stop: () => {
+          isStopping = true;
+          if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
+          return stopBotProcess(bot, wss, statusTimer);
+        },
         onEvent: (cb) => eventListeners.add(cb),
       });
-    });
-
-    // ── 连接失败 ──
-    bot.on('error', (err) => {
-      reject(new Error(`Bot failed to connect: ${err.message}`));
     });
 
     // 超时处理

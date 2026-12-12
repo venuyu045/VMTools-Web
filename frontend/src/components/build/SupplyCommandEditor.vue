@@ -276,7 +276,6 @@ async function doSave() {
       }
     }
     await mapArtApi.saveSupplyConfig(props.taskId, {
-      ...baseCfg.value,
       item_commands: payload,
       use_item_commands: useCustom.value,
     })

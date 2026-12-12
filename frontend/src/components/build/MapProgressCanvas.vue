@@ -15,11 +15,25 @@
       <span class="lg"><i class="sw dot" /> 当前 Bot</span>
       <span class="lg"><i class="sw band" /> 当前扫描带</span>
       <span class="mpc-spacer" />
-      <span class="mpc-hint">滚轮/点击不缩放 · 自动适应窗口</span>
+      <el-button v-if="zoom > 1" size="small" text type="primary" @click="resetView">重置缩放 ({{ zoom.toFixed(1) }}×)</el-button>
+      <span class="mpc-hint">滚轮缩放 · 拖拽平移 · 悬停查看坐标</span>
     </div>
 
-    <div ref="wrapRef" class="mpc-wrap" :class="{ empty: !hasData }">
+    <div
+      ref="wrapRef"
+      class="mpc-wrap"
+      :class="{ empty: !hasData, panning: isDragging }"
+      @wheel.prevent="onWheel"
+      @mousedown="onMouseDown"
+      @mousemove="onMouseMove"
+      @mouseup="onMouseUp"
+      @mouseleave="onMouseLeave"
+      @dblclick="resetView"
+    >
       <canvas ref="canvasRef" class="mpc-canvas" />
+      <div v-if="hoverInfo" class="mpc-tooltip mono">
+        ({{ hoverInfo.x }}, {{ hoverInfo.z }}) · {{ hoverInfo.block }} · {{ hoverInfo.placed ? '已放置' : '待放置' }}
+      </div>
       <div v-if="loading" class="mpc-overlay">加载预览数据…</div>
       <div v-else-if="errorMsg" class="mpc-overlay error">{{ errorMsg }}</div>
       <div v-else-if="!hasData" class="mpc-overlay">暂无方块数据（任务需先解析投影）</div>
@@ -41,7 +55,7 @@ const props = defineProps<{
   status?: string
 }>()
 
-const { on: sockOn, off: sockOff } = useSocketIO()
+const { on: sockOn, off: sockOff, isConnected: sockConnected } = useSocketIO()
 
 type RGB = [number, number, number]
 
@@ -53,6 +67,17 @@ const errorMsg = ref('')
 const hasData = ref(false)
 const placedCount = ref(0)
 const totalCount = ref(0)
+
+// ── 交互缩放 / 平移 / 悬停查看 ──
+const zoom = ref(1)
+const panX = ref(0)
+const panY = ref(0)
+const isDragging = ref(false)
+let dragStartX = 0
+let dragStartY = 0
+let dragOrigPanX = 0
+let dragOrigPanY = 0
+const hoverInfo = ref<{ x: number; z: number; block: string; placed: boolean } | null>(null)
 
 const taskLabel = computed(() => props.taskName || '')
 
@@ -217,8 +242,6 @@ async function loadFull() {
 }
 
 function initFromBlocks(data: any) {
-  // 归一化成 { x, z, block, placed } 列表（小图 blocks / 大图 runs 两种形态）
-  const cells: { x: number; z: number; block: string; placed: boolean }[] = []
   let bMinX = Infinity
   let bMaxX = -Infinity
   let bMinZ = Infinity
@@ -230,33 +253,34 @@ function initFromBlocks(data: any) {
     if (z > bMaxZ) bMaxZ = z
   }
 
-  if (data && data.is_runs && Array.isArray(data.runs)) {
+  const isRuns = !!(data && data.is_runs && Array.isArray(data.runs))
+  const isList = !isRuns && !!(data && Array.isArray(data.blocks))
+  let countCells = 0
+  let countPlaced = 0
+
+  if (isRuns) {
     for (const run of data.runs) {
       const z = Number(run.z)
       const x0 = Number(run.x_start)
       const x1 = Number(run.x_end)
-      const block = String(run.block || '')
-      const placed = !!run.placed
-      for (let x = x0; x <= x1; x++) {
-        cells.push({ x, z, block, placed })
-        track(x, z)
-      }
+      track(x0, z)
+      track(x1, z)
+      const len = Math.max(0, x1 - x0 + 1)
+      countCells += len
+      if (run.placed) countPlaced += len
     }
-  } else if (data && Array.isArray(data.blocks)) {
+  } else if (isList) {
     for (const b of data.blocks) {
-      const x = Number(b.x)
-      const z = Number(b.z)
-      const block = String(b.expected || b.actual || b.block || '')
-      const placed = !!b.placed
-      cells.push({ x, z, block, placed })
-      track(x, z)
+      track(Number(b.x), Number(b.z))
+      countCells++
+      if (b.placed) countPlaced++
     }
   }
 
-  totalCount.value = data?.total ?? cells.length
-  placedCount.value = cells.reduce((acc, c) => acc + (c.placed ? 1 : 0), 0)
+  totalCount.value = data?.total ?? countCells
+  placedCount.value = countPlaced
 
-  if (!cells.length || !Number.isFinite(bMinX) || !Number.isFinite(bMinZ)) {
+  if (!countCells || !Number.isFinite(bMinX) || !Number.isFinite(bMinZ)) {
     hasData.value = false
     return
   }
@@ -266,10 +290,8 @@ function initFromBlocks(data: any) {
   cellW = bMaxX - bMinX + 1
   cellH = bMaxZ - bMinZ + 1
 
-  // 单帧像素缓冲保护（> 约 2500×2500 会占 25MB；投影一般远小于此）
   const MAX_PIXELS = 6_000_000
   if (cellW * cellH > MAX_PIXELS) {
-    // 极端大图：仍按格渲染，但提示（离屏尺寸=格数，不改分辨率，仅内存上限兜底）
     console.warn('[MapPreview] 投影格子数过大，可能影响性能：', cellW, '×', cellH)
   }
 
@@ -284,8 +306,8 @@ function initFromBlocks(data: any) {
   imgData = offCtx.createImageData(cellW, cellH)
   placedMask = new Uint8Array(cellW * cellH)
   cellPalette = new Uint16Array(cellW * cellH)
-  paletteItems = []
-  paletteMap = new Map()
+  paletteItems = ['']
+  paletteMap = new Map([['', 0]])
 
   // 底色：主题背景
   const dark = isDark()
@@ -298,19 +320,64 @@ function initFromBlocks(data: any) {
     px[i + 3] = 255
   }
 
-  // 逐格填色（未放置 = 暗色，已放置 = 亮色）
-  for (const c of cells) {
-    const col = c.x - minX
-    const row = c.z - minZ
-    if (col < 0 || col >= cellW || row < 0 || row >= cellH) continue
-    const rgb = colorForItem(c.block, c.placed)
+  const paintCell = (col: number, row: number, block: string, placed: boolean) => {
+    if (col < 0 || col >= cellW || row < 0 || row >= cellH) return
+    const rgb = colorForItem(block, placed)
     setPixel(col, row, rgb)
     const idx = row * cellW + col
-    placedMask[idx] = c.placed ? 1 : 0
-    cellPalette![idx] = paletteIndex(c.block)
+    placedMask![idx] = placed ? 1 : 0
+    cellPalette![idx] = paletteIndex(block)
+  }
+
+  // 直接按 runs / blocks 逐格填色，消除 512×512 场景下数十万临时对象分配与 GC 卡顿
+  if (isRuns) {
+    for (const run of data.runs) {
+      const row = Number(run.z) - minZ
+      const x0 = Number(run.x_start)
+      const x1 = Number(run.x_end)
+      const block = String(run.block || '')
+      const placed = !!run.placed
+      const pid = paletteIndex(block)
+      const rgb = colorForItem(block, placed)
+      for (let x = x0; x <= x1; x++) {
+        const col = x - minX
+        if (col < 0 || col >= cellW || row < 0 || row >= cellH) continue
+        setPixel(col, row, rgb)
+        const idx = row * cellW + col
+        placedMask[idx] = placed ? 1 : 0
+        cellPalette[idx] = pid
+      }
+    }
+  } else {
+    for (const b of data.blocks) {
+      const col = Number(b.x) - minX
+      const row = Number(b.z) - minZ
+      const block = String(b.expected || b.actual || b.block || '')
+      paintCell(col, row, block, !!b.placed)
+    }
   }
   offCtx.putImageData(imgData, 0, 0)
   version = Number(data?.version ?? 0) || 0
+}
+
+/** 材料表到达后原地重新着色 offscreen（0 网络请求，替代全量 re-fetch） */
+function recolorOffscreen() {
+  if (!offCtx || !imgData || !placedMask || !cellPalette || cellW <= 0 || cellH <= 0) return
+  const total = cellW * cellH
+  for (let idx = 0; idx < total; idx++) {
+    const pid = cellPalette[idx]
+    if (!pid) continue
+    const block = paletteItems[pid] || ''
+    if (!block) continue
+    const rgb = colorForItem(block, placedMask[idx] === 1)
+    const p = idx * 4
+    imgData.data[p] = rgb[0]
+    imgData.data[p + 1] = rgb[1]
+    imgData.data[p + 2] = rgb[2]
+    imgData.data[p + 3] = 255
+  }
+  offCtx.putImageData(imgData, 0, 0)
+  redraw()
 }
 
 /** 物品名 → 调色板索引（上限 65535，足够覆盖地图画颜色数） */
@@ -370,6 +437,97 @@ function computeDisplaySize(): { w: number; h: number } {
   return { w: Math.max(120, Math.round(w)), h: Math.max(120, Math.round(h)) }
 }
 
+function resetView() {
+  zoom.value = 1
+  panX.value = 0
+  panY.value = 0
+  redraw()
+}
+
+function clampPan(w: number, h: number, z: number) {
+  const maxPx = Math.max(0, w * (z - 1) * 0.5 + 40)
+  const maxPy = Math.max(0, h * (z - 1) * 0.5 + 40)
+  panX.value = Math.max(-maxPx, Math.min(maxPx, panX.value))
+  panY.value = Math.max(-maxPy, Math.min(maxPy, panY.value))
+}
+
+function onWheel(e: WheelEvent) {
+  if (!hasData.value || !dispW || !dispH) return
+  const factor = e.deltaY < 0 ? 1.25 : 0.8
+  const next = Math.max(1, Math.min(16, zoom.value * factor))
+  if (Math.abs(next - zoom.value) < 0.01) return
+  zoom.value = next < 1.05 ? 1 : next
+  if (zoom.value === 1) {
+    panX.value = 0
+    panY.value = 0
+  } else {
+    clampPan(dispW, dispH, zoom.value)
+  }
+  redraw()
+}
+
+function onMouseDown(e: MouseEvent) {
+  if (!hasData.value || e.button !== 0 || zoom.value <= 1) return
+  isDragging.value = true
+  dragStartX = e.clientX
+  dragStartY = e.clientY
+  dragOrigPanX = panX.value
+  dragOrigPanY = panY.value
+}
+
+function onMouseMove(e: MouseEvent) {
+  if (isDragging.value) {
+    panX.value = dragOrigPanX + (e.clientX - dragStartX)
+    panY.value = dragOrigPanY + (e.clientY - dragStartY)
+    clampPan(dispW, dispH, zoom.value)
+    redraw()
+    return
+  }
+  const canvas = canvasRef.value
+  if (!canvas || !hasData.value || !dispW || !dispH || cellW <= 0 || cellH <= 0) {
+    hoverInfo.value = null
+    return
+  }
+  const rect = canvas.getBoundingClientRect()
+  const lx = e.clientX - rect.left
+  const ly = e.clientY - rect.top
+  if (lx < 0 || ly < 0 || lx >= rect.width || ly >= rect.height) {
+    hoverInfo.value = null
+    return
+  }
+  const z = zoom.value
+  const cx = (lx - rect.width / 2 - panX.value) / z + rect.width / 2
+  const cy = (ly - rect.height / 2 - panY.value) / z + rect.height / 2
+  const col = Math.floor((cx / rect.width) * cellW)
+  const row = Math.floor((cy / rect.height) * cellH)
+  if (col < 0 || col >= cellW || row < 0 || row >= cellH) {
+    hoverInfo.value = null
+    return
+  }
+  const idx = row * cellW + col
+  const pid = cellPalette ? cellPalette[idx] : 0
+  const blk = (pid && paletteItems[pid]) || ''
+  if (!blk) {
+    hoverInfo.value = null
+    return
+  }
+  hoverInfo.value = {
+    x: minX + col,
+    z: minZ + row,
+    block: blk.replace(/^minecraft:/, ''),
+    placed: !!(placedMask && placedMask[idx]),
+  }
+}
+
+function onMouseUp() {
+  isDragging.value = false
+}
+
+function onMouseLeave() {
+  isDragging.value = false
+  hoverInfo.value = null
+}
+
 function redraw() {
   const canvas = canvasRef.value
   if (!canvas || !offscreen) return
@@ -387,6 +545,13 @@ function redraw() {
   if (!ctx) return
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
+  ctx.save()
+  const z = zoom.value
+  if (z > 1 || panX.value !== 0 || panY.value !== 0) {
+    ctx.translate(w / 2 + panX.value, h / 2 + panY.value)
+    ctx.scale(z, z)
+    ctx.translate(-w / 2, -h / 2)
+  }
   ctx.imageSmoothingEnabled = false
   ctx.drawImage(offscreen, 0, 0, w, h)
 
@@ -401,36 +566,40 @@ function redraw() {
     ctx.fillStyle = 'rgba(217, 119, 87, 0.16)'
     ctx.fillRect(bx, bz, bw, bh)
     ctx.strokeStyle = 'rgba(217, 119, 87, 0.85)'
-    ctx.lineWidth = 1.5
+    ctx.lineWidth = 1.5 / z
     ctx.strokeRect(bx + 0.5, bz + 0.5, bw - 1, bh - 1)
   }
 
   // Bot 标记（位置点 + 标签）
-  ctx.font = '11px sans-serif'
+  ctx.font = `${Math.max(7, Math.round(11 / Math.sqrt(z)))}px sans-serif`
   ctx.textBaseline = 'bottom'
   for (const b of liveBots.value) {
     const bx = (b.x - minX + 0.5) * sx
     const bz = (b.z - minZ + 0.5) * sz
     ctx.beginPath()
-    ctx.arc(bx, bz, 5, 0, Math.PI * 2)
+    ctx.arc(bx, bz, Math.max(2.5, 5 / Math.sqrt(z)), 0, Math.PI * 2)
     ctx.fillStyle = b.color
     ctx.fill()
-    ctx.lineWidth = 1.5
+    ctx.lineWidth = 1.5 / z
     ctx.strokeStyle = '#ffffff'
     ctx.stroke()
     ctx.fillStyle = b.color
-    ctx.fillText(b.label, bx + 8, bz + 2)
+    ctx.fillText(b.label, bx + 8 / Math.sqrt(z), bz + 2 / Math.sqrt(z))
   }
+  ctx.restore()
 }
 
+const isTerminal = () => ['completed', 'failed', 'cancelled'].includes(props.status || '')
+
 // ── 增量同步 ──
-async function pollPlaced() {
+async function pollPlaced(force = false) {
   if (!hasData.value) return
+  if (!force && isTerminal()) return
   try {
     const { data } = await mapArtApi.getPlacedBlocksSince(props.taskId, version)
     applyPlacedDelta(data)
   } catch {
-    // progress/since 端点未就绪（B 未落地）→ 全量 placed 拉取兜底
+    // progress/since 端点未就绪 → 全量 placed 拉取兜底
     try {
       const { data } = await mapArtApi.getPlacedBlocksSince(props.taskId)
       applyPlacedDelta(data)
@@ -461,8 +630,9 @@ function applyPlacedDelta(data: any) {
   }
 }
 
-async function pollProgress() {
+async function pollProgress(force = false) {
   if (!hasData.value) return
+  if (!force && (isTerminal() || (sockConnected() && liveBots.value.length > 0))) return
   try {
     const { data } = await mapArtApi.getProgress(props.taskId)
     if (typeof data.version === 'number') version = Math.max(version, data.version)
@@ -556,8 +726,8 @@ function onResize() {
 
 onMounted(async () => {
   await loadFull()
-  progressTimer = window.setInterval(pollProgress, 2500)
-  placedTimer = window.setInterval(pollPlaced, 3000)
+  progressTimer = window.setInterval(() => pollProgress(false), 2500)
+  placedTimer = window.setInterval(() => pollPlaced(false), 3000)
   sockOn('build_progress_delta', onDelta)
   sockOn('build_progress', onProgress)
   if (typeof ResizeObserver !== 'undefined' && wrapRef.value) {
@@ -576,13 +746,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
 })
 
-// 材料表异步到达后重建颜色并重绘（首帧可能早于材料加载）
+// 材料表异步到达后原地重上色（避免重复全量请求 /blocks）
 watch(
   () => (props.materials || []).length,
   (n, o) => {
     if (n > 0 && n !== o) {
       rebuildColorMap()
-      if (hasData.value) void loadFull()
+      if (hasData.value) recolorOffscreen()
     }
   },
 )
@@ -615,7 +785,20 @@ watch(
   overflow: hidden;
 }
 .mpc-wrap.empty { min-height: 220px; }
+.mpc-wrap.panning { cursor: grabbing; }
 .mpc-canvas { display: block; image-rendering: pixelated; }
+.mpc-tooltip {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: #fff;
+  background: rgba(20, 20, 26, 0.82);
+  pointer-events: none;
+  z-index: 2;
+}
 .mpc-overlay {
   position: absolute;
   inset: 0;

@@ -211,6 +211,28 @@ async function waitStatus(handlers, pred, timeoutMs = 5000) {
     await handlers.cleanup();
   });
 
+  // 场景四：printer_status(drain_placed=true) + printer_clear_missing RPC
+  await scenario('printer_status drain_placed 与 clear_missing', async () => {
+    const deps = makeFakeDeps({ '0,63,0': 'stone', '1,63,0': 'stone' }, ['stone']);
+    const handlers = createPrinterHandlers(deps.bot, deps);
+    await handlers.methods.printer_load_job({
+      begin: true, append: false, commit: true,
+      targets: [[0, 64, 0, 'stone'], [1, 64, 0, 'stone']],
+      config: { range: 6, blocksPerTick: 8, safeMode: false, verify: true, verifyTimeoutMs: 20, reconcileOnStart: false },
+    });
+    await handlers.methods.printer_start({});
+    const st = await waitStatus(handlers, (s) => s && s.state === 'completed', 3000);
+    assert.strictEqual(st.done, 2, 'done 应为 2');
+    const r1 = await handlers.methods.printer_status({ drain_placed: true });
+    assert.ok(r1.success && Array.isArray(r1.status.placed_cells), 'drain_placed 应返回 placed_cells 数组');
+    assert.strictEqual(r1.status.placed_cells.length, 2, 'placed_cells 应包含 2 个已完成方块');
+    const r2 = await handlers.methods.printer_status({ drain_placed: true });
+    assert.strictEqual(r2.status.placed_cells.length, 0, '增量排空后二次应为空');
+    const cm = await handlers.methods.printer_clear_missing({});
+    assert.ok(cm.success, 'printer_clear_missing 应返回 success');
+    await handlers.cleanup();
+  });
+
   const failed = results.filter((r) => !r.ok);
   console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`);
   console.log(failed.length ? '存在失败 ❌' : '全部通过 ✅');

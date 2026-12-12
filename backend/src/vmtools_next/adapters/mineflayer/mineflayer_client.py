@@ -150,7 +150,25 @@ class MineflayerBridgeClient(AbstractBotAgent):
 
     def on_event(self, handler) -> None:
         """Register an event handler (async or sync) receiving (event, data)."""
-        self._event_handlers.append(handler)
+        if handler not in self._event_handlers:
+            self._event_handlers.append(handler)
+
+    def off_event(self, handler) -> None:
+        """Unregister a previously registered event handler."""
+        try:
+            self._event_handlers.remove(handler)
+        except ValueError:
+            pass
+
+    @staticmethod
+    def _track_event_task(task: asyncio.Task, event_name: str) -> None:
+        def _done(t: asyncio.Task) -> None:
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                logger.debug("Async event handler error for %s: %s", event_name, exc)
+        task.add_done_callback(_done)
 
     # ── 连接管理 ──
 
@@ -287,7 +305,7 @@ class MineflayerBridgeClient(AbstractBotAgent):
             try:
                 result = handler(event_name, data)
                 if asyncio.iscoroutine(result):
-                    asyncio.create_task(result)
+                    self._track_event_task(asyncio.create_task(result), str(event_name))
             except Exception as e:
                 logger.warning("Event handler error for %s: %s", event_name, e)
 
@@ -304,7 +322,7 @@ class MineflayerBridgeClient(AbstractBotAgent):
             try:
                 result = handler("status", status)
                 if asyncio.iscoroutine(result):
-                    asyncio.create_task(result)
+                    self._track_event_task(asyncio.create_task(result), "status")
             except Exception as e:
                 logger.warning("Event handler error for status: %s", e)
 
@@ -387,8 +405,13 @@ class MineflayerBridgeClient(AbstractBotAgent):
     async def printer_stop(self) -> dict:
         return await self._send_request(METHOD_PRINTER_STOP, {}, timeout=DEFAULT_CMD_TIMEOUT)
 
-    async def printer_status(self) -> dict:
-        return await self._send_request(METHOD_PRINTER_STATUS, {}, timeout=DEFAULT_CMD_TIMEOUT)
+    async def printer_status(self, drain_placed: bool = False, drain_limit: int = 5000) -> dict:
+        params = {"drain_placed": True, "drain_limit": int(drain_limit)} if drain_placed else {}
+        return await self._send_request(METHOD_PRINTER_STATUS, params, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def printer_clear_missing(self, items: Optional[list[str]] = None) -> dict:
+        params = {"items": list(items)} if items else {}
+        return await self._send_request("printer_clear_missing", params, timeout=DEFAULT_CMD_TIMEOUT)
 
     async def printer_config(self, config: dict) -> dict:
         return await self._send_request(METHOD_PRINTER_CONFIG, {"config": config}, timeout=DEFAULT_CMD_TIMEOUT)

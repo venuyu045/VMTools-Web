@@ -52,6 +52,14 @@
       <span v-if="isPaused" class="paused-hint">已暂停 · Bot 保持待命，点「继续」从断点恢复</span>
     </div>
 
+    <el-alert
+      v-if="task?.error_message || task?.pause_reason"
+      :title="task?.pause_reason ? `暂停原因（${task.pause_reason}）：${task.error_message || '保护触发'}` : `任务提示：${task?.error_message}`"
+      :type="displayStatus === 'failed' ? 'error' : 'warning'"
+      show-icon
+      :closable="false"
+    />
+
     <!-- 主体：左侧预览 + 补货/日志/背包；右侧状态 -->
     <div class="main-content">
       <!-- 左侧：2D 实时预览（2026-12-11 重建 Canvas 2D）+ 补货配置 + 实时日志 + Bot 背包 -->
@@ -68,18 +76,18 @@
         <SupplyConfigPanel :task-id="taskId" class="supply-panel" />
 
         <!-- 实时日志终端（2026-08-14：仓库补货列表下面，bot 活动实时反馈） -->
-        <BuildLogPanel :task-id="taskId" />
+        <BuildLogPanel :task-id="taskId" :status="displayStatus" />
 
         <!-- Bot 背包实时列表（2026-08-14：终端下面，正在工作的 bot 背包物品） -->
-        <BotInventoryPanel :task-id="taskId" />
+        <BotInventoryPanel :task-id="taskId" :status="displayStatus" />
       </div>
 
       <!-- 右侧面板 -->
       <div class="side-panels">
         <!-- Bot 列表 -->
         <el-card class="panel" header="Bot 列表">
-          <!-- 打印机模式为单 Bot 全量建造，隐藏「增删 Bot」入口（已放弃多 Bot 协作） -->
-          <div class="bot-manage-bar" v-if="task?.build_mode !== 'printer'">
+          <!-- 非运行状态允许所有模式切换/加减 Bot；printer 在 strip_sweep 下配 2+ Bot 自动多 Bot 并行 -->
+          <div class="bot-manage-bar" v-if="canShowBotManage">
             <el-select
               v-model="selectedAddBot"
               placeholder="选择要添加的 Bot"
@@ -97,8 +105,8 @@
             <el-button size="small" type="primary" :disabled="!selectedAddBot || !canManageBots" @click="handleAddBot">
               添加
             </el-button>
-            <el-tooltip content="除已完成外均可添加/移除 Bot（失败/取消可先调整再重新开始）" placement="top">
-              <span class="manage-hint" v-if="!canManageBots">已完成任务不可管理</span>
+            <el-tooltip content="printer 运行中不可热增删 Bot；停止/草稿状态下可更换或配多 Bot 并行" placement="top">
+              <span class="manage-hint" v-if="!canManageBots">当前状态不可调整</span>
             </el-tooltip>
           </div>
           <div v-if="!botRows.length" class="empty">暂无分配的 Bot</div>
@@ -108,7 +116,7 @@
               <strong>{{ bot.name }}</strong>
               <el-tag size="small" :type="botStateType(bot.state)">{{ botStateLabel(bot.state) }}</el-tag>
               <el-button
-                v-if="canManageBots"
+                v-if="canRemoveBot"
                 size="small"
                 text
                 type="danger"
@@ -126,7 +134,7 @@
             </div>
             <div class="bot-meta">
               <span v-if="task?.build_mode === 'column'">列 {{ bot.column ?? '-' }} · 排 {{ bot.squadIndex ?? 1 }}</span>
-              <span v-else-if="task?.build_mode === 'printer'">打印机 · 单 Bot 全量</span>
+              <span v-else-if="task?.build_mode === 'printer'">打印机 · {{ botRows.length > 1 ? `协同(${botRows.length} Bot)` : '单 Bot 全量' }}</span>
               <span v-else>行 {{ bot.currentRow !== null && bot.currentRow >= 0 ? bot.currentRow : '-' }}</span>
               <span class="bot-pos" :title="bot.position ? `世界坐标 (${fmtPos(bot.position)})` : '位置未知'">
                 {{ bot.position ? fmtPos(bot.position) : '位置?' }}
@@ -191,6 +199,13 @@
             <span>建造模式</span>
             <span>{{ task?.build_mode ? buildModeLabel(task?.build_mode) : '-' }}</span>
           </div>
+          <div class="stat-row" v-if="task?.origin">
+            <span>建造原点</span>
+            <span class="mono">
+              ({{ task.origin.x }}, {{ task.origin.y }}, {{ task.origin.z }})
+              <el-button v-if="canEditOrigin" size="small" text type="primary" @click="openEditOrigin">修改</el-button>
+            </span>
+          </div>
           <div class="stat-row" v-if="task?.build_mode === 'column'">
             <span>当前排号</span>
             <span>
@@ -229,6 +244,27 @@
         </el-card>
       </div>
     </div>
+
+    <el-dialog v-model="editOriginDialog" title="修改任务名称 / 放置原点" width="420px" append-to-body>
+      <el-form label-width="84px" size="small">
+        <el-form-item label="任务名称">
+          <el-input v-model="originForm.name" />
+        </el-form-item>
+        <el-form-item label="原点 X">
+          <el-input-number v-model="originForm.origin_x" :controls="false" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="原点 Y">
+          <el-input-number v-model="originForm.origin_y" :controls="false" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="原点 Z">
+          <el-input-number v-model="originForm.origin_z" :controls="false" style="width: 100%" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editOriginDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingOrigin" @click="saveOriginEdit">保存并平移坐标</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -314,13 +350,50 @@ const isPaused = computed(() => displayStatus.value === 'paused')
 // ── Bot 动态管理（需求4：添加/删除 bot，自动分配区域） ──
 const selectedAddBot = ref('')
 const availableBots = ref<any[]>([])
-/** 2026-08-19：除 completed 外的所有状态均可添加/移除 bot——
- * draft/pending 未开始、running/paused 运行中、failed/cancelled 可重新开始续建
- * （调整 bot 后再重启）；仅 completed 终态禁止（后端同样校验） */
 const canManageBots = computed(() => {
   const s = displayStatus.value
-  return s !== 'completed'
+  if (s === 'completed') return false
+  if (task.value?.build_mode === 'printer' && (s === 'running' || isPaused.value)) return false
+  return true
 })
+const canShowBotManage = computed(() => {
+  if (task.value?.build_mode !== 'printer') return true
+  const s = displayStatus.value
+  return s !== 'running' && !isPaused.value && s !== 'completed'
+})
+const canRemoveBot = computed(() => canManageBots.value && (bots.value || []).length > 1)
+const canEditOrigin = computed(() => {
+  const s = displayStatus.value
+  return s !== 'running' && !isPaused.value && s !== 'completed'
+})
+
+const editOriginDialog = ref(false)
+const savingOrigin = ref(false)
+const originForm = ref({ name: '', origin_x: 0, origin_y: 64, origin_z: 0 })
+
+function openEditOrigin() {
+  originForm.value = {
+    name: task.value?.name || '',
+    origin_x: task.value?.origin?.x ?? 0,
+    origin_y: task.value?.origin?.y ?? 64,
+    origin_z: task.value?.origin?.z ?? 0,
+  }
+  editOriginDialog.value = true
+}
+
+async function saveOriginEdit() {
+  savingOrigin.value = true
+  try {
+    await mapArtApi.updateTask(taskId.value, originForm.value)
+    ElMessage.success('任务信息已更新')
+    editOriginDialog.value = false
+    fetchTask()
+  } catch (e) {
+    ElMessage.error(errMsg(e, '更新失败'))
+  } finally {
+    savingOrigin.value = false
+  }
+}
 /** 2026-08-14：failed / cancelled / 未完成的 completed 任务可「重新开始」（断点续建，保留已放进度） */
 const canRestart = computed(() => {
   const s = displayStatus.value
@@ -495,8 +568,9 @@ const STATUS_LABELS: Record<string, string> = {
   paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消',
 }
 const BOT_STATE_LABELS: Record<string, string> = {
-  idle: '空闲', moving: '移动中', placing: '放置中', restocking: '补货中',
+  idle: '空闲', moving: '移动中', placing: '放置中', restocking: '补货中', running: '运行中',
   waiting: '等待中', paused: '已暂停', completed: '已完成', offline: '已离线', released: '已释放',
+  recovering: '恢复中', reconnecting: '重连中', sleeping: '睡觉中',
 }
 const ROTATION_LABELS: Record<number, string> = {
   0: '0°（北 / 原方向）', 1: '90°（东 / 顺时针）',
@@ -520,9 +594,9 @@ const statusTagType = computed(() => {
 })
 
 function botStateType(state: string): string {
-  if (state === 'placing' || state === 'completed') return 'success'
+  if (state === 'placing' || state === 'completed' || state === 'running') return 'success'
   if (state === 'offline' || state === 'failed') return 'danger'
-  if (state === 'restocking' || state === 'moving') return 'warning'
+  if (state === 'restocking' || state === 'moving' || state === 'recovering' || state === 'reconnecting' || state === 'sleeping') return 'warning'
   return 'info'
 }
 

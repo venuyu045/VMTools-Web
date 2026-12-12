@@ -294,6 +294,15 @@ class TaskControlRequest(BaseModel):
     action: str  # start | pause | resume | stop
 
 
+class TaskUpdateRequest(BaseModel):
+    """允许在非运行状态下调整任务名称、建造原点或模式，免删重传投影。"""
+    name: Optional[str] = None
+    origin_x: Optional[int] = None
+    origin_y: Optional[int] = None
+    origin_z: Optional[int] = None
+    build_mode: Optional[str] = None
+
+
 # 控制动作中文标签（2026-08-13 汉化）
 _ACTION_LABELS = {
     "start": "启动",
@@ -701,6 +710,8 @@ def list_tasks(
                 "projection_size_x": t.projection_size_x,
                 "projection_size_z": t.projection_size_z,
                 "created_at": t.created_at.isoformat() if t.created_at else "",
+                "error_message": t.error_message or "",
+                "pause_reason": getattr(t, "pause_reason", None),
                 # 2026-10-28：列表页要展示建造模式（前端缺失时降级为 '-'）
                 "build_mode": resolve_build_mode(t),
             }
@@ -758,19 +769,28 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
     except Exception:
         pass  # 聚合失败回退原 placed_count（保持接口可用）
 
-    # 方案B：printer 承接 —— REST 用 sweeper 实时 done 回填（P-B8：详情/列表进度正确）
+    # 方案B：printer 承接 —— REST 用 sweeper/multi-strip 实时 done 按 bot_id 回填
     _plive: dict = {}
+    _pb_by_id: dict[str, dict] = {}
     _pb0: dict = {}
     try:
         _coord2 = resolve_coordinator(task_id)
         if (_coord2 is not None and getattr(_coord2, "build_mode", None) == "printer"
                 and hasattr(_coord2, "live_progress")):
             _plive = _coord2.live_progress() or {}
-            _pb0 = (_plive.get("bots") or [{}])[0] if _plive else {}
-            _pb_bot_id = _pb0.get("bot_id")
+            for _pb in (_plive.get("bots") or []):
+                if isinstance(_pb, dict) and _pb.get("bot_id"):
+                    _pb_by_id[str(_pb["bot_id"])] = _pb
+            _pb0 = (_plive.get("bots") or [{}])[0] if (_plive.get("bots")) else {}
     except Exception:
         _plive = {}
+        _pb_by_id = {}
         _pb0 = {}
+
+    def _pbot(bid: str) -> dict:
+        if bid in _pb_by_id:
+            return _pb_by_id[bid]
+        return _pb0 if (_plive and len(bots) == 1) else {}
 
     return {
         "task_id": task.task_id,
@@ -778,6 +798,7 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
         "description": task.description,
         "status": task.status,
         "error_message": task.error_message,
+        "pause_reason": getattr(task, "pause_reason", None),
         "supply_config": _parse_supply_config(task.supply_config),
         "food_config": _parse_food_config(task.food_config),
         "sleep_point": {
@@ -817,34 +838,86 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
             {
                 "bot_id": b.bot_id,
                 "bot_name": b.bot_name,
-                # 运行中优先用协调器实时状态（DB 快照会过期）；printer 承接用 sweeper 实时值
-                "state": (_pb0.get("state") if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else ((_live.get(b.bot_id) or {}).get("state") or b.state)),
+                "state": (_pbot(b.bot_id).get("state") or (_live.get(b.bot_id) or {}).get("state") or b.state),
                 # 2026-08-19：列式协作模式扩展（旧任务无该字段，前端回退 0/1）
                 "column": (_live.get(b.bot_id) or {}).get("column", b.column_index or 0),
                 # 2026-10-28：排号取协调器实时值（列式排级推进后 DB 快照过期）
-                "squad_index": (_live.get(b.bot_id) or {}).get("squad_index", 1),
+                "squad_index": (_pbot(b.bot_id).get("squad_index") if _pbot(b.bot_id) else (_live.get(b.bot_id) or {}).get("squad_index", 1)),
                 # 2026-08-16 审查修复：region 为投影相对坐标，前端画布按世界坐标渲染
                 # （blocks 已是世界坐标）——统一转世界坐标（origin + 相对），防区域框错位。
                 "region": _region_world(b, task),
                 # 权威字段（与 WS `build_bot_status` 一致）；printer 承接用 sweeper 实时值
-                "blocks_placed": (_pb0.get("blocks_placed", b.blocks_placed) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.blocks_placed),
-                "blocks_total": (_pb0.get("blocks_total", b.blocks_total) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.blocks_total),
+                "blocks_placed": _pbot(b.bot_id).get("blocks_placed", b.blocks_placed),
+                "blocks_total": _pbot(b.bot_id).get("blocks_total", b.blocks_total),
                 "current_row": b.current_row,
-                "place_rate": (_pb0.get("place_rate", b.place_rate) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else b.place_rate),
-                # ── 2026-10-28 A1 修复：后端补 `placed/total/rate` 别名 ──
-                # 前端模板（MapArtBuildView.vue）读的是 bot.placed / bot.total / bot.rate，
-                # 而本接口与 `build_bot_status` 给的是 blocks_placed/blocks_total/place_rate
-                # → 每 bot 进度恒 0%、文本 `undefined / undefined`、速率恒 0.0。
-                # 契约（重构方案 §四）：两组字段同时给，前端改不改都能显示。
-                "placed": (_pb0.get("placed", b.blocks_placed or 0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.blocks_placed or 0)),
-                "total": (_pb0.get("total", b.blocks_total or 0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.blocks_total or 0)),
-                "rate": (_pb0.get("rate", b.place_rate or 0.0) if (_plive and (len(bots) == 1 or _pb0.get("bot_id") == b.bot_id)) else (b.place_rate or 0.0)),
+                "place_rate": _pbot(b.bot_id).get("place_rate", b.place_rate),
+                "placed": _pbot(b.bot_id).get("placed", b.blocks_placed or 0),
+                "total": _pbot(b.bot_id).get("total", b.blocks_total or 0),
+                "rate": _pbot(b.bot_id).get("rate", b.place_rate or 0.0),
             }
             for b in bots
         ],
         "created_at": task.created_at.isoformat() if task.created_at else "",
         "started_at": task.started_at.isoformat() if task.started_at else None,
         "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+    }
+
+
+@router.patch("/tasks/{task_id}")
+def update_task(task_id: str, data: TaskUpdateRequest,
+                db: Session = Depends(get_db), user=Depends(require_admin)):
+    """非运行状态更新任务名称、原点坐标（同步平移 block_states）或建造模式。"""
+    task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.status in ("running", "completed"):
+        raise HTTPException(status_code=400, detail="任务运行中或已完成，不允许修改原点/基础信息")
+    existing_coord = resolve_coordinator(task_id)
+    if existing_coord is not None:
+        rt = getattr(existing_coord, "_run_task", None)
+        if rt is not None and hasattr(rt, "done") and not rt.done():
+            raise HTTPException(status_code=400, detail="任务运行中，不允许修改原点/基础信息")
+        unregister_coordinator(task_id)
+
+    if data.name is not None and data.name.strip():
+        task.name = data.name.strip()
+    if data.build_mode is not None and data.build_mode.strip():
+        bm = data.build_mode.strip().lower()
+        if bm not in ("printer", "column", "strip"):
+            raise HTTPException(status_code=400, detail=f"无效建造模式：{bm}")
+        task.build_mode = bm
+
+    old_ox, old_oy, old_oz = int(task.origin_x or 0), int(task.origin_y or 0), int(task.origin_z or 0)
+    new_ox = old_ox if data.origin_x is None else int(data.origin_x)
+    new_oy = old_oy if data.origin_y is None else int(data.origin_y)
+    new_oz = old_oz if data.origin_z is None else int(data.origin_z)
+    dx, dy, dz = new_ox - old_ox, new_oy - old_oy, new_oz - old_oz
+    if dx or dy or dz:
+        task.origin_x, task.origin_y, task.origin_z = new_ox, new_oy, new_oz
+        db.query(MapArtBlockState).filter(MapArtBlockState.task_id == task_id).update(
+            {
+                MapArtBlockState.x: MapArtBlockState.x + dx,
+                MapArtBlockState.y: MapArtBlockState.y + dy,
+                MapArtBlockState.z: MapArtBlockState.z + dz,
+                MapArtBlockState.placed: False,
+                MapArtBlockState.verified: False,
+            },
+            synchronize_session=False,
+        )
+        task.placed_blocks = 0
+        task.verified_blocks = 0
+        try:
+            from vmtools_next.core.dispatch_service import invalidate_db_placed_cache
+            invalidate_db_placed_cache(task_id)
+        except Exception:
+            pass
+    db.commit()
+    return {
+        "task_id": task_id,
+        "name": task.name,
+        "build_mode": resolve_build_mode(task),
+        "origin": {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z},
+        "shifted": bool(dx or dy or dz),
     }
 
 
@@ -931,12 +1004,40 @@ async def control_task(
         await _broadcast_task_queue()
 
     elif data.action == "resume":
+        coord_alive = False
         if coordinator:
+            rt = getattr(coordinator, "_run_task", None)
+            if rt is None or (hasattr(rt, "done") and not rt.done()):
+                coord_alive = True
+            else:
+                try:
+                    await coordinator.stop()
+                except Exception:
+                    pass
+                unregister_coordinator(task_id)
+                coordinator = None
+        if coord_alive and coordinator:
             await coordinator.resume()
-        task.status = "running"
-        task.pause_reason = None
-        db.commit()
-        await _broadcast_task_queue()
+            task.status = "running"
+            task.pause_reason = None
+            db.commit()
+            await _broadcast_task_queue()
+        else:
+            # 后端重启或守卫/死亡保护退出后无活动协调器 → 用断点续建重新拉起
+            task.status = "running"
+            task.pause_reason = None
+            task.error_message = ""
+            if not task.started_at:
+                task.started_at = datetime.now(timezone.utc)
+            db.commit()
+            ok, msg = await execute_map_art_start(task_id, db)
+            if not ok:
+                task.status = "failed"
+                task.error_message = msg
+                db.commit()
+                await _broadcast_task_queue()
+                raise HTTPException(status_code=400, detail=msg)
+            await _broadcast_task_queue()
 
     elif data.action == "stop":
         if coordinator:
@@ -1077,13 +1178,10 @@ async def manage_task_bot(
     if task.status == "completed":
         raise HTTPException(status_code=400, detail="任务已完成，不允许操作 Bot")
 
-    # 方案B：printer 承接为单 Bot，不支持运行中增删 Bot（避免 sweeper 无 add/remove 报 500）
-    if resolve_build_mode(task) == "printer":
-        raise HTTPException(status_code=400, detail="printer 承接模式为单 Bot，不支持增删 Bot")
-
-    # 2026-10-28 P4：column/strip 双模式统一取协调器（列式任务此前恒为 None →
-    # 运行中增删 Bot 一律走「未运行」分支，改了 assignment 却没通知引擎）
     coordinator = resolve_coordinator(task_id)
+    # 方案B：运行中的 printer 协调器不支持动态热增删；非运行状态允许自由调整 Bot 列表（切换单 bot 或配置多 bot strip_sweep）
+    if resolve_build_mode(task) == "printer" and coordinator is not None:
+        raise HTTPException(status_code=400, detail="运行中的 printer 任务不支持增删 Bot，请先停止后再调整")
     from vmtools_next.core.bot_engine import resolve_bot_engine
     from vmtools_next.main import get_pool_for_engine
 
@@ -1292,25 +1390,32 @@ def put_supply_config(task_id: str, data: SupplyConfigRequest, db: Session = Dep
     # 2026-08-14 审查修复：空值回退 config 默认（_default_supply_config），
     # 此前硬编码 "/ehomes mdssj" 等，与 config.py 可配置项不一致
     _default = _default_supply_config()
+    existing = _parse_supply_config(task.supply_config)
+    fset = getattr(data, "model_fields_set", None)
+
+    def _has(name: str) -> bool:
+        return True if fset is None else (name in fset)
+
+    # 仅更新请求显式提供的扩展字段；部分保存面板（如仅编辑逐色指令或仅编辑全局推进模式）
+    # 不会把另一面板配置字段静默清空。
     cfg = {
-        "go": data.go.strip() or _default["go"],
-        "save": data.save.strip() or _default["save"],
-        "return": data.return_.strip() or _default["return"],
-        # 2026-08-14：固定返回兜底指令（死亡/意外导致临时点不在地图画区域时用）
-        "return_fixed": data.return_fixed.strip() or _default["return_fixed"],
-        # 需求 B（2026-12-11）：每色传送 home + 批量补货模式（原样保存，供 runtime 使用）
-        "item_homes": {str(k): str(v) for k, v in (data.item_homes or {}).items() if v},
-        "use_item_homes": bool(data.use_item_homes),
-        "warehouse_anchor": data.warehouse_anchor.strip(),
-        # 2026-12-11 契约三.3：逐色自定义传送指令（去空白、去空值）
-        "item_commands": {
-            str(k): str(v).strip() for k, v in (data.item_commands or {}).items()
-            if v is not None and str(v).strip()
-        },
-        "use_item_commands": bool(data.use_item_commands),
-        # 2026-12-12：任务级建造推进模式 + strip 每区复位方式（空=跟随全局默认）
-        "path_mode": (data.path_mode or "").strip().lower(),
-        "strip_reset_mode": (data.strip_reset_mode or "").strip().lower(),
+        "go": (data.go.strip() or _default["go"]) if _has("go") else (existing.get("go") or _default["go"]),
+        "save": (data.save.strip() or _default["save"]) if _has("save") else (existing.get("save") or _default["save"]),
+        "return": (data.return_.strip() or _default["return"]) if _has("return_") else (existing.get("return") or _default["return"]),
+        "return_fixed": (data.return_fixed.strip() or _default["return_fixed"]) if _has("return_fixed") else (existing.get("return_fixed") or _default["return_fixed"]),
+        "item_homes": (
+            {str(k): str(v) for k, v in (data.item_homes or {}).items() if v}
+            if _has("item_homes") else dict(existing.get("item_homes") or {})
+        ),
+        "use_item_homes": bool(data.use_item_homes) if _has("use_item_homes") else bool(existing.get("use_item_homes", False)),
+        "warehouse_anchor": data.warehouse_anchor.strip() if _has("warehouse_anchor") else str(existing.get("warehouse_anchor") or ""),
+        "item_commands": (
+            {str(k): str(v).strip() for k, v in (data.item_commands or {}).items() if v is not None and str(v).strip()}
+            if _has("item_commands") else dict(existing.get("item_commands") or {})
+        ),
+        "use_item_commands": bool(data.use_item_commands) if _has("use_item_commands") else bool(existing.get("use_item_commands", False)),
+        "path_mode": (data.path_mode or "").strip().lower() if _has("path_mode") else str(existing.get("path_mode") or ""),
+        "strip_reset_mode": (data.strip_reset_mode or "").strip().lower() if _has("strip_reset_mode") else str(existing.get("strip_reset_mode") or ""),
     }
     task.supply_config = json.dumps(cfg, ensure_ascii=False)
     db.commit()
@@ -1765,6 +1870,18 @@ def _coord_block_map(coord) -> dict:
                 out[(int(ox) + int(rx), int(oy), int(oz) + int(rz))] = bid or "placed"
     except Exception:
         pass
+    if not out:
+        try:
+            tb = getattr(coord, "_target_block_by_key", None)
+            if isinstance(tb, dict) and tb:
+                return dict(tb)
+            ts = getattr(coord, "targets", None)
+            if isinstance(ts, list):
+                for t in ts:
+                    if isinstance(t, dict) and "x" in t and "y" in t and "z" in t:
+                        out[(int(t["x"]), int(t["y"]), int(t["z"]))] = str(t.get("block") or "placed")
+        except Exception:
+            pass
     return out
 
 

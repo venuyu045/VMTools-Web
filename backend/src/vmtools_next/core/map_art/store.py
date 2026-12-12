@@ -94,6 +94,14 @@ class MapArtStore:
                                 out["supply_config"]["use_item_homes"] = bool(d.get("use_item_homes"))
                             if d.get("warehouse_anchor"):
                                 out["supply_config"]["warehouse_anchor"] = str(d.get("warehouse_anchor"))
+                            if isinstance(d.get("item_commands"), dict):
+                                out["supply_config"]["item_commands"] = {
+                                    str(k): str(v).strip()
+                                    for k, v in d["item_commands"].items()
+                                    if v is not None and str(v).strip()
+                                }
+                            if "use_item_commands" in d:
+                                out["supply_config"]["use_item_commands"] = bool(d.get("use_item_commands"))
                             # 2026-12-12：任务级建造推进模式 + strip 每区复位方式（透传给协调器）
                             if d.get("path_mode"):
                                 out["supply_config"]["path_mode"] = str(d.get("path_mode"))
@@ -197,13 +205,13 @@ class MapArtStore:
             from sqlalchemy import bindparam, update
 
             m = _models()
-            tbl = m.MapArtBlockState
+            tbl = m.MapArtBlockState.__table__
             stmt = (
                 update(tbl)
-                .where(tbl.task_id == self.task_id)
-                .where(tbl.x == bindparam("b_x"))
-                .where(tbl.y == bindparam("b_y"))
-                .where(tbl.z == bindparam("b_z"))
+                .where(tbl.c.task_id == self.task_id)
+                .where(tbl.c.x == bindparam("b_x"))
+                .where(tbl.c.y == bindparam("b_y"))
+                .where(tbl.c.z == bindparam("b_z"))
                 .values(placed=True, verified=False,
                         actual_block=bindparam("b_actual"),
                         placed_by_bot=bindparam("b_bot"),
@@ -212,7 +220,7 @@ class MapArtStore:
             )
             db = _session()
             try:
-                db.execute(stmt, params)  # executemany：一次往返提交全部行
+                db.execute(stmt, params, execution_options={"synchronize_session": None})  # executemany：一次往返提交全部行
                 self._sync_task_counter(db)
                 db.commit()
             finally:
@@ -351,21 +359,21 @@ class MapArtStore:
             from sqlalchemy import bindparam, update
 
             m = _models()
-            tbl = m.MapArtBlockState
+            tbl = m.MapArtBlockState.__table__
             values = {"verified": verified, "placed": placed, "verified_at": bindparam("b_now")}
             if clear_actual:
                 values["actual_block"] = ""
             stmt = (
                 update(tbl)
-                .where(tbl.task_id == self.task_id)
-                .where(tbl.x == bindparam("b_x"))
-                .where(tbl.y == bindparam("b_y"))
-                .where(tbl.z == bindparam("b_z"))
+                .where(tbl.c.task_id == self.task_id)
+                .where(tbl.c.x == bindparam("b_x"))
+                .where(tbl.c.y == bindparam("b_y"))
+                .where(tbl.c.z == bindparam("b_z"))
                 .values(**values)
             )
             db = _session()
             try:
-                db.execute(stmt, params)
+                db.execute(stmt, params, execution_options={"synchronize_session": None})
                 db.commit()
             finally:
                 db.close()

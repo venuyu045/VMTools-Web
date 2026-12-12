@@ -266,6 +266,57 @@ def default_engine_config() -> dict:
     }
 
 
+async def _fetch_bot_inventory(client, bot_id: str, bot_name: str = "") -> Optional[dict]:
+    """统一读取单个 mineflayer bot 背包与血量/饥饿快照（供前端 BotInventoryPanel 使用）。"""
+    if client is None:
+        return None
+    try:
+        fn = getattr(client, "get_inventory_snapshot", None)
+        if fn is None:
+            return None
+        snap = await fn(inventory_id=0)
+        d = (snap.get("data", snap) if isinstance(snap, dict) else {}) or {}
+        raw_items = d.get("items") or []
+        items = []
+        used_main = set()
+        total_items = 0
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            slot = it.get("slot")
+            cnt = int(it.get("count") or 0)
+            nm = str(it.get("type") or it.get("name") or "")
+            if cnt <= 0 or not nm:
+                continue
+            if isinstance(slot, int) and 0 <= slot < 36:
+                used_main.add(slot)
+            total_items += cnt
+            items.append({"slot": slot, "name": nm, "type": nm, "count": cnt})
+        health = None
+        food = None
+        try:
+            ps = getattr(client, "get_player_state", None)
+            if ps is not None:
+                st = await ps()
+                pd = (st.get("data", st) if isinstance(st, dict) else {}) or {}
+                health = pd.get("health")
+                food = pd.get("food")
+        except Exception:
+            pass
+        return {
+            "bot_id": bot_id,
+            "bot_name": bot_name or bot_id,
+            "items": items,
+            "total_items": total_items,
+            "empty_slots": max(0, 36 - len(used_main)),
+            "total_slots": 36,
+            "health": health,
+            "food": food,
+        }
+    except Exception:
+        return None
+
+
 # ────────────────────────────── 4) 平面移动驱动协调器（B-移动-1） ──────────────────────────────
 class MapArtSweeperCoordinator:
     """单 bot 打印机承接协调器：引擎放置 + Python 前沿爬行 + 进度桥接。
@@ -305,6 +356,7 @@ class MapArtSweeperCoordinator:
         region_size: Optional[int] = None,
         path_mode: Optional[str] = None,
         strip_engine_config: Optional[dict] = None,
+        sleep_point: Optional[tuple[int, int, int]] = None,
     ) -> None:
         self.task_id = task_id
         # ⚠️ 不能持有请求 session 的 ORM 对象（control 里 commit 后属性过期 →
@@ -364,12 +416,28 @@ class MapArtSweeperCoordinator:
         self._recover_fail = 0
 
         self._target_keys = {(t["x"], t["y"], t["z"]) for t in self.targets}
+        self._target_block_by_key = {
+            (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
+            for t in self.targets
+        }
         self._bounds = self._compute_bounds()
         # 滚动前沿：已确认为已完成的目标 key 缓存，扫描时直接跳过（不再读世界），
         # 避免「近处已完成目标遮蔽远处未完成目标」导致误判无前沿（16×16 中段停滞根因）。
         self._done_cache: set = set()
         # M3：运行中已放坐标集合（供 /blocks/placed 高亮），与 _done_cache 同步。
         self._placed_coords = self._done_cache
+        # 2026-12-13：增量已放置坐标待落库队列 + player_state 短缓存（去重每轮 3x WS 调用）
+        self._placed_dirty: list = []
+        self._cached_env: dict = {}
+        self._cached_env_ts: float = 0.0
+        self._sleep_point: Optional[tuple[int, int, int]] = sleep_point
+        self._sleeping: bool = False
+        self._recovering: bool = False
+        self._reconnecting: bool = False
+        self._recover_lock = asyncio.Lock()
+        self._busy_depth: int = 0
+        self._sleep_task: Optional[asyncio.Task] = None
+        self._ev_clients: list = []
         # 单次前沿扫描对「未知目标」的世界读取预算（done 目标走缓存不计入）。
         self._scan_budget = 96
         # L8：单趟前沿扫描内的世界读取短期缓存（同坐标复用，降低 WS 往返）。
@@ -611,7 +679,8 @@ class MapArtSweeperCoordinator:
 
         - block_matrix 传空：补货前会预先设置 ``_region_materials``，故不会触发
           ``work_bounds()``（基类会 raise NotImplementedError）。
-        - supply/food 配置由 start_map_art_task 从 DB（MapArtStore.load_task_config）注入。
+        - 注入真实 ``_area_bounds``（来自 self._bounds）与 ``_busy`` 回调，
+          防止食物监控与打印引擎冲突、防止空区域判定误放行。
         """
         if self._runtime is not None:
             return self._runtime
@@ -629,11 +698,21 @@ class MapArtSweeperCoordinator:
                 supply_boxes=self._supply_boxes or None,
                 food_config=self._food_config or None,
                 food_boxes=self._food_boxes or None,
+                sleep_point=self._sleep_point,
+                on_busy_start=self._on_runtime_busy_start,
+                on_busy_end=self._on_runtime_busy_end,
             )
         except Exception as exc:
             logger.warning("[%s] 构造补货 runtime 失败：%s", self.task_id, exc)
             self._runtime = None
             return None
+        # 把真实投影包围盒注入 rt._area_bounds，避免 block_matrix={} 导致 _near_build_area 对任意坐标返回 True
+        if self._bounds is not None:
+            x0, x1, _y0, _y1, z0, z1 = self._bounds
+            w = float(max(0, x1 - x0))
+            h = float(max(0, z1 - z0))
+            margin = max(40.0, min(w, h) * 0.10)
+            rt._area_bounds = ((x0 + x1) / 2.0, (z0 + z1) / 2.0, w / 2.0 + margin, h / 2.0 + margin)
         # 预置区域材料需求（归一化 item → 需求块数），使 _do_full_restock 跳过 work_bounds()。
         from vmtools_next.core.map_art_restock import RestockPlanner
         counts: dict[str, int] = {}
@@ -644,6 +723,33 @@ class MapArtSweeperCoordinator:
         rt._region_materials = counts
         self._runtime = rt
         return rt
+
+    async def _on_runtime_busy_start(self, kind: str) -> None:
+        """食物补给/进食/危机传送前暂停打印机，防止与引擎移动/发包冲突。"""
+        self._busy_depth += 1
+        if kind == "food":
+            self._restocking = True
+        elif kind == "rescue":
+            self._recovering = True
+        if self._busy_depth == 1:
+            try:
+                await self.client.printer_pause()
+            except Exception:
+                pass
+
+    async def _on_runtime_busy_end(self, kind: str) -> None:
+        self._busy_depth = max(0, self._busy_depth - 1)
+        if kind == "food":
+            self._restocking = False
+        elif kind == "rescue":
+            self._recovering = False
+        self._last_progress_ts = time.monotonic()
+        if self._busy_depth == 0 and not self._paused_by_user and not self._stop.is_set() \
+                and not self._paused_by_env_guard and not self._paused_by_death_loop:
+            try:
+                await self.client.printer_resume()
+            except Exception:
+                pass
 
     async def _compute_restock_needs(self) -> list:
         """按当前背包 vs 区域需求计算缺料（仅返回已配置潜影盒坐标的项）。"""
@@ -705,26 +811,92 @@ class MapArtSweeperCoordinator:
             except Exception as exc:
                 logger.warning("[%s] 补货异常：%s", self.task_id, exc)
                 self.activity.push("warn", f"补货异常：{exc}")
+            # 补货后通知引擎清除缺失材料缓存与冷却，立即重新尝试放置
+            try:
+                cm = getattr(self.client, "printer_clear_missing", None)
+                if cm is not None:
+                    await cm()
+            except Exception:
+                pass
             # 补货后引擎仍需继续：恢复引擎（引擎会重试之前失败的目标）
             try:
                 await self.client.printer_resume()
             except Exception as exc:
                 logger.debug("printer_resume(after restock) failed: %s", exc)
             self.activity.push("info", "补货完成，已恢复引擎继续建造" if ok else "补货未完全成功，恢复引擎继续")
-            # 引擎的 missing 缓存需一段冷却后重试；重置本地检查计时，避免立刻重复补货
+            # 引擎的 missing 缓存已清空，若本轮有收获则重置缺料超时计时（防止 90s 冷却撞上 120s 缺料超时）
             self._last_missing_check_ts = time.monotonic()
+            if ok:
+                self._missing_since = None
+            elif self._missing_since is not None:
+                self._missing_since = time.monotonic()
         finally:
             self._restocking = False
 
     def _start_food_monitor(self) -> None:
-        """启动食物监控协程（骑在复用的 BotRuntime 上）；auto_food_enabled=False 时仍启动但空转。"""
+        """启动食物监控与夜晚自动睡觉协程（长跑几小时防饿死、防幻翼）。"""
         rt = self._get_runtime()
-        if rt is None or self._food_task is not None:
+        if rt is None:
             return
+        if self._food_task is None:
+            try:
+                self._food_task = asyncio.create_task(rt._food_monitor_loop())
+            except Exception as exc:
+                logger.debug("[%s] start food monitor failed: %s", self.task_id, exc)
+        if self._sleep_point and self._sleep_task is None:
+            try:
+                self._sleep_task = asyncio.create_task(self._sleep_monitor_loop())
+            except Exception as exc:
+                logger.debug("[%s] start sleep monitor failed: %s", self.task_id, exc)
+
+    async def _sleep_monitor_loop(self) -> None:
+        """printer 模式夜晚/雷暴自动睡觉协程，与补货/恢复串行，避开幻翼与怪物。"""
+        rt = self._get_runtime()
+        if rt is None or not self._sleep_point:
+            return
+        slept_this_night = False
+        interval = float(getattr(rt, "_sleep_check_interval", 10.0) or 10.0)
+        n_start = int(getattr(rt, "_sleep_night_start", 12542) or 12542)
+        n_end = int(getattr(rt, "_sleep_night_end", 23458) or 23458)
         try:
-            self._food_task = asyncio.create_task(rt._food_monitor_loop())
-        except Exception as exc:
-            logger.debug("[%s] start food monitor failed: %s", self.task_id, exc)
+            while not self._stop.is_set():
+                await self._sleep(interval)
+                if self._stop.is_set():
+                    break
+                if self._paused_by_user or self._restocking or self._recovering \
+                        or self._sleeping or self._reconnecting or not self._is_client_connected():
+                    continue
+                try:
+                    st = await self.client.get_time_status()
+                except Exception:
+                    continue
+                if not isinstance(st, dict) or not st.get("success"):
+                    continue
+                tod = st.get("time_of_day")
+                if tod is None:
+                    continue
+                if self._norm_dim(st.get("dimension")) != "overworld":
+                    slept_this_night = True
+                    continue
+                if st.get("is_sleeping"):
+                    continue
+                in_win = n_start <= tod <= n_end
+                thunder = bool(st.get("is_raining")) and int(st.get("thunder_state") or 0) > 0
+                if not in_win and not thunder:
+                    slept_this_night = False
+                    continue
+                if slept_this_night:
+                    continue
+                slept_this_night = True
+                self.activity.push("info", f"检测到夜晚（timeOfDay={tod}），暂停打印去睡觉以防幻翼/怪物")
+                res = await self.force_sleep(self.bot_id)
+                if not res.get("success"):
+                    # 仅在确实未能入睡（非时间锁即时唤醒）且不在冷却时允许下轮再尝试一次
+                    reason = str(res.get("reason") or res.get("error") or "")
+                    if "not_night" not in reason and "bed_not_found" not in reason:
+                        slept_this_night = False
+        except asyncio.CancelledError:
+            pass
 
     def _stop_monitors(self) -> None:
         try:
@@ -732,12 +904,22 @@ class MapArtSweeperCoordinator:
                 self._runtime._stopped = True
         except Exception:
             pass
-        if self._food_task is not None:
+        for attr in ("_food_task", "_sleep_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        for cl, fn in list(self._ev_clients):
             try:
-                self._food_task.cancel()
+                off = getattr(cl, "off_event", None)
+                if callable(off):
+                    off(fn)
             except Exception:
                 pass
-            self._food_task = None
+        self._ev_clients.clear()
 
     # ══════════════════════════════════════════════════════════════
     # 需求 A（小区分批 + 每区批量补货）+ D（小区蛇形覆盖寻路）
@@ -798,6 +980,30 @@ class MapArtSweeperCoordinator:
             f"小区#{reg.index} {'残差跳过' if residual else '完成'}（{reg.label()}）"
             f"——已推进到下一小区")
 
+    async def _prewarm_region_wcache(self, targets: list) -> None:
+        """用一次 scan_region_blocks 预填充 _wcache（覆盖站位脚下与邻域）。"""
+        self._wcache = {}
+        if not targets or getattr(self.client, "scan_region_blocks", None) is None:
+            return
+        ys = {int(t["y"]) for t in targets}
+        if len(ys) != 1:
+            return
+        y = next(iter(ys))
+        xs = [int(t["x"]) for t in targets]
+        zs = [int(t["z"]) for t in targets]
+        x0, x1 = min(xs) - 2, max(xs) + 2
+        z0, z1 = min(zs) - 2, max(zs) + 2
+        if (x1 - x0 + 1) * (z1 - z0 + 1) > 8192:
+            return
+        for sy in (y - 2, y - 1, y, y + 1, y + 2):
+            scan = await self._scan_region_world(x0, x1, z0, z1, sy)
+            if scan is None:
+                return
+            for wx in range(x0, x1 + 1):
+                for wz in range(z0, z1 + 1):
+                    nm = scan.get((wx, wz))
+                    self._wcache[(wx, sy, wz)] = _norm(nm) if nm is not None else "air"
+
     async def _find_frontier_region(self, reg, pos, skip: Optional[set] = None):
         """小区内按**蛇形顺序**找下一个可放（未完成且有合法站位）目标。
 
@@ -809,9 +1015,9 @@ class MapArtSweeperCoordinator:
         if pos is None:
             return None, None
         skip = skip or set()
-        self._wcache = {}
-        px, py, pz = pos[0], pos[1], pos[2]
         ordered = self._region_snake.get(reg.index) or reg.targets
+        await self._prewarm_region_wcache(ordered)
+        px, py, pz = pos[0], pos[1], pos[2]
         i = int(self._region_cursor.get(reg.index, 0))
         n = len(ordered)
         while i < n:
@@ -860,7 +1066,9 @@ class MapArtSweeperCoordinator:
                         continue
                     nm = scan.get((int(t["x"]), int(t["z"])))
                     if nm is not None and self._matches(t, nm):
-                        self._done_cache.add(key)
+                        if key not in self._done_cache:
+                            self._done_cache.add(key)
+                            self._record_placed(key, t.get("block"))
                         continue
                     out.append(t)
                 return out
@@ -1025,6 +1233,12 @@ class MapArtSweeperCoordinator:
                 colors, slot_budget=self._region_slot_budget,
                 per_color_homes=bool(self._use_item_homes))
             try:
+                cm = getattr(self.client, "printer_clear_missing", None)
+                if cm is not None:
+                    await cm()
+            except Exception:
+                pass
+            try:
                 await self.client.printer_resume()
             except Exception:
                 pass
@@ -1110,7 +1324,7 @@ class MapArtSweeperCoordinator:
         if pos is None:
             return None, None
         skip = skip or set()
-        self._wcache = {}
+        await self._prewarm_region_wcache(reg.targets)
         px, py, pz = pos[0], pos[1], pos[2]
         ordered = sorted(
             reg.targets,
@@ -1273,12 +1487,8 @@ class MapArtSweeperCoordinator:
         except Exception as exc:
             logger.warning("[%s] 构建扫描带失败：%s", self.task_id, exc)
             self._bands = []
-        # 需求 2.3：监听 Node 死亡/重生事件 → 暂停打印 + 等待重生 + 回建造区 + 断点续建
-        try:
-            if self.client is not None and hasattr(self.client, "on_event"):
-                self.client.on_event(self._on_bot_event_sweeper)
-        except Exception as exc:
-            logger.debug("[%s] register death event failed: %s", self.task_id, exc)
+        # 需求 2.3：监听 Node 死亡/重连事件 → 暂停打印 + 等待恢复 + 回建造区 + 断点续建
+        self._bind_client_events(self.client)
         if self._strip_mode:
             self.activity.push(
                 "info",
@@ -1333,17 +1543,40 @@ class MapArtSweeperCoordinator:
             self._version_done = d
         return self._progress_version
 
+    def _bind_client_events(self, client) -> None:
+        if client is None or not hasattr(client, "on_event"):
+            return
+        try:
+            client.on_event(self._on_bot_event_sweeper)
+            self._ev_clients.append((client, self._on_bot_event_sweeper))
+        except Exception as exc:
+            logger.debug("[%s] register client event failed: %s", self.task_id, exc)
+
+    def _is_client_connected(self) -> bool:
+        if self.client is None:
+            return False
+        try:
+            return bool(getattr(self.client, "is_connected", True))
+        except Exception:
+            return False
+
+    def _record_placed(self, key: tuple[int, int, int], block_name: Optional[str] = None) -> None:
+        bn = str(block_name or self._target_block_by_key.get(key) or "placed").split("[")[0]
+        self._placed_dirty.append((int(key[0]), int(key[1]), int(key[2]), bn))
+
     def _action_for_state(self, state: str) -> str:
         """把引擎/协调器状态映射为 BotAction（building/restocking/returning/waiting/recovering/offline）。"""
         s = str(state or "").lower()
-        if self._restocking:
+        if self._reconnecting or not self._is_client_connected():
+            return "offline"
+        if self._recovering or s in ("recovering", "paused_death"):
+            return "recovering"
+        if self._restocking or s in ("restocking",):
             return "restocking"
-        if s in ("restocking",):
-            return "restocking"
+        if self._sleeping:
+            return "waiting"
         if s in ("returning",):
             return "returning"
-        if s in ("recovering", "paused_death"):
-            return "recovering"
         if s in ("paused", "idle", "waiting", "pending"):
             return "waiting"
         if s in ("stopped", "cancelled"):
@@ -1367,11 +1600,17 @@ class MapArtSweeperCoordinator:
             return "unknown"
 
     def _on_bot_event_sweeper(self, event_name: str, data: dict) -> None:
-        """Node 事件回调：死亡/重生 → 记录死亡（死亡循环保护）+ 触发恢复协程。"""
+        """Node 事件回调：死亡/重连/断线 → 记录 + 触发恢复协程。"""
         try:
-            if event_name not in ("bot_death", "death"):
-                return
             if self._stop.is_set():
+                return
+            if event_name in ("bot_disconnected", "bot_kicked"):
+                if not self._reconnecting and not self._paused_by_user:
+                    asyncio.create_task(self._handle_disconnect_reconnect(
+                        f"{event_name}: {(data or {}).get('reason', '')}"
+                    ))
+                return
+            if event_name not in ("bot_death", "death"):
                 return
             now = time.monotonic()
             self._death_times.append(now)
@@ -1383,61 +1622,168 @@ class MapArtSweeperCoordinator:
                 # 需求 2.3：短时间连续死亡达阈值 → 死亡循环保护，暂停告警记录原因
                 asyncio.create_task(self._pause_for_death_loop())
                 return
-            asyncio.create_task(self._recover_after_death())
+            if not self._recovering:
+                asyncio.create_task(self._recover_after_death())
         except Exception as exc:
             logger.warning("[%s] sweeper death event error: %s", self.task_id, exc)
 
     async def _recover_after_death(self) -> None:
-        """等待复活（校验位置/血量/维度）→ 回建造维度与建造区 → 恢复引擎断点续建。
-
-        2026-12-12 重构（用户反馈「死亡后没查位置/状态/维度」）：
-          - 旧实现只判「位置能读到」就往下走，复活点在末地/异世界也会继续 → 后续跨维度寻路死循环。
-          - 现要求：复活后 pos 非空、血量>0、位置稳定/落地；再校验维度=建造维度；
-            不在则跨维度传送回建造点；仍失败则暂停（PAUSED_BY_ENV_GUARD），绝不死循环。
-        """
-        try:
+        """等待复活（校验位置/血量/维度）→ 回建造维度与建造区 → 恢复引擎断点续建。"""
+        if self._recovering or self._stop.is_set():
+            return
+        async with self._recover_lock:
+            if self._recovering or self._stop.is_set():
+                return
+            self._recovering = True
             try:
-                await self.client.printer_pause()
+                try:
+                    await self.client.printer_pause()
+                except Exception:
+                    pass
+                self.activity.push("warn", "bot 死亡：已暂停放置，等待复活（校验位置/血量/维度）")
+                self._recover_events += 1
+                self._report_retries = self._recover_events
+                env = await self._wait_respawn(60.0)
+                if self._stop.is_set():
+                    return
+                if not env.get("online"):
+                    self.activity.push("error", "死亡后 60s 未检测到复活（或无法读取位置），暂停等待人工处理")
+                    await self._pause_for_env_guard("死亡后未复活/位置未知")
+                    return
+                self.activity.push(
+                    "info", f"已复活：维度={env.get('dim')} 位置={env.get('pos')} 血量={env.get('health')}")
+                # 1) 若不在建造维度 → 跨维度传送回建造点
+                if not await self._ensure_build_dimension("死亡复活后"):
+                    self.activity.push("error", "死亡复活后无法回到建造维度，暂停等待人工处理")
+                    await self._pause_for_env_guard("死亡复活后维度复位失败")
+                    return
+                # 2) 回建造区（_ensure_in_area 内含维度守卫 + 寻路/ehomes 坐标复位）
+                moved = False
+                for _ in range(3):
+                    if await self._ensure_in_area():
+                        moved = True
+                        break
+                    await self._sleep(1.0)
+                if not moved:
+                    self.activity.push("error", "死亡复活后多次仍无法回建造区，暂停等待人工处理")
+                    await self._pause_for_env_guard("死亡复活后回建造区失败")
+                    return
+                # 3) 恢复前再确认维度正确，防传送抖动，并清理缺料缓存（死亡可能清空了背包）
+                if not await self._ensure_build_dimension("死亡恢复复位后"):
+                    await self._pause_for_env_guard("死亡恢复后维度校验失败")
+                    return
+                self._last_health = env.get("health")
+                self._prev_pos = None
+                self._last_progress_ts = time.monotonic()
+                try:
+                    cm = getattr(self.client, "printer_clear_missing", None)
+                    if cm is not None:
+                        await cm()
+                except Exception:
+                    pass
+                if not self._paused_by_user and not self._stop.is_set():
+                    try:
+                        await self.client.printer_resume()
+                    except Exception:
+                        pass
+                self.activity.push("info", "死亡恢复完成，已回到建造区并从断点续建")
+            except Exception as exc:
+                logger.warning("[%s] recover_after_death error: %s", self.task_id, exc)
+                await self._pause_for_env_guard(f"死亡恢复异常：{exc}")
+            finally:
+                self._recovering = False
+
+    async def _handle_disconnect_reconnect(self, reason: str = "") -> bool:
+        """长跑容错：bot 断线/重启后自动等待会话池新 client，重新下发未完成目标并断点续建。"""
+        if self._reconnecting or self._stop.is_set():
+            return False
+        self._reconnecting = True
+        self._action = "offline"
+        try:
+            self.activity.push("warn", f"检测到 bot 断线（{reason or '连接关闭'}），等待自动重连并从断点续建…")
+            try:
+                from vmtools_next.main import get_pool_for_engine
+                pool = get_pool_for_engine("mineflayer")
             except Exception:
-                pass
-            self.activity.push("warn", "bot 死亡：已暂停放置，等待复活（校验位置/血量/维度）")
+                pool = None
+            if pool is None:
+                # 单元测试/无会话池环境：短暂等待后交上层环境守卫处理
+                await self._sleep(0.5)
+                if self._is_client_connected():
+                    return True
+                await self._pause_for_env_guard(f"bot 断线且无法重连（{reason}）")
+                return False
+
+            wait_s = float(os.environ.get("VMT_MAPART_RECONNECT_WAIT_S", "300"))
+            deadline = time.monotonic() + max(5.0, wait_s)
+            new_client = None
+            while time.monotonic() < deadline and not self._stop.is_set():
+                c = pool.get_client(self.bot_id)
+                if c is not None and getattr(c, "is_connected", False):
+                    try:
+                        st = await c.get_player_state()
+                        d = (st.get("data", st) if isinstance(st, dict) else {}) or {}
+                        h = d.get("health")
+                        if d.get("location") is not None and (h is None or h > 0):
+                            new_client = c
+                            break
+                    except Exception:
+                        pass
+                await self._sleep(2.0)
+
+            if self._stop.is_set():
+                return False
+            if new_client is None:
+                await self._pause_for_env_guard(f"bot 断线超过 {int(wait_s)}s 未重连（{reason}）")
+                return False
+
+            # 切换为新连接并同步运行时
+            if new_client is not self.client:
+                self.client = new_client
+                self._bind_client_events(new_client)
+            if self._runtime is not None:
+                self._runtime.mcp = new_client
+            if self.plugin is not None and hasattr(self.plugin, "bind_task"):
+                try:
+                    self.plugin.bind_task(self.bot_id, self.task_id)
+                except Exception:
+                    pass
+            self._wcache = {}
+            self._prev_pos = None
+            self._cached_env = {}
+            self._cached_env_ts = 0.0
+
+            # 校验重连后的维度与建造位置
+            if not await self._ensure_build_dimension("重连恢复"):
+                await self._pause_for_env_guard("bot 重连后无法回到建造维度")
+                return False
+            await self._ensure_in_area()
+
+            # 对非 strip 模式：向新进程重载「剩余未完成目标」并继续；
+            # strip 模式会在当前区退出后由外层重跑，或立即恢复当前区
+            if not self._strip_mode:
+                rem_targets = [
+                    dict(t) for t in self.targets
+                    if (t["x"], t["y"], t["z"]) not in self._done_cache
+                ]
+                if rem_targets and self.plugin is not None:
+                    cfg = default_engine_config()
+                    await self.plugin.start_from_targets(
+                        targets=rem_targets, bot_id=self.bot_id,
+                        engine_config=cfg, name=f"mapart:{self.task_id}:resume",
+                    )
+            self._last_progress_ts = time.monotonic()
+            self._missing_since = None
             self._recover_events += 1
             self._report_retries = self._recover_events
-            env = await self._wait_respawn(60.0)
-            if not env.get("online"):
-                self.activity.push("error", "死亡后 60s 未检测到复活（或无法读取位置），暂停等待人工处理")
-                await self._pause_for_env_guard("死亡后未复活/位置未知")
-                return
-            self.activity.push(
-                "info", f"已复活：维度={env.get('dim')} 位置={env.get('pos')} 血量={env.get('health')}")
-            # 1) 若不在建造维度 → 跨维度传送回建造点
-            if not await self._ensure_build_dimension("死亡复活后"):
-                self.activity.push("error", "死亡复活后无法回到建造维度，暂停等待人工处理")
-                await self._pause_for_env_guard("死亡复活后维度复位失败")
-                return
-            # 2) 回建造区（_ensure_in_area 内含维度守卫 + 坐标复位）
-            moved = False
-            for _ in range(3):
-                if await self._ensure_in_area():
-                    moved = True
-                    break
-                await self._sleep(1.0)
-            if not moved:
-                self.activity.push("error", "死亡复活后多次仍无法回建造区，暂停等待人工处理")
-                await self._pause_for_env_guard("死亡复活后回建造区失败")
-                return
-            # 3) 恢复前再确认维度正确，防传送抖动
-            if not await self._ensure_build_dimension("死亡恢复复位后"):
-                await self._pause_for_env_guard("死亡恢复后维度校验失败")
-                return
-            try:
-                await self.client.printer_resume()
-            except Exception:
-                pass
-            self.activity.push("info", "死亡恢复完成，已回到建造区并从断点续建")
+            self.activity.push("info", f"bot 重连就绪（已切换新连接并复位建造区，续建剩余目标）")
+            return True
         except Exception as exc:
-            logger.warning("[%s] recover_after_death error: %s", self.task_id, exc)
-            await self._pause_for_env_guard(f"死亡恢复异常：{exc}")
+            logger.warning("[%s] disconnect reconnect handler failed: %s", self.task_id, exc)
+            await self._pause_for_env_guard(f"断线恢复异常：{exc}")
+            return False
+        finally:
+            self._reconnecting = False
 
     async def _pause_for_death_loop(self) -> None:
         """死亡循环保护：置 PauseReason.PAUSED_BY_DEATH_LOOP 暂停告警，落库 pause_reason。"""
@@ -1480,6 +1826,18 @@ class MapArtSweeperCoordinator:
         # 结束运行循环（不判 failed，保留为暂停，等待人工确认后重启）
         self._stop.set()
         self._paused.set()
+        self._stop_monitors()
+        try:
+            if self.plugin is not None and hasattr(self.plugin, "unbind_task"):
+                self.plugin.unbind_task(self.bot_id)
+        except Exception:
+            pass
+        try:
+            from vmtools_next.core.map_art.registry import resolve_coordinator, unregister_coordinator
+            if resolve_coordinator(self.task_id) is self:
+                unregister_coordinator(self.task_id)
+        except Exception:
+            pass
 
     async def _write_checkpoint(self) -> None:
         """需求 2.3：checkpoint 定期落盘（已完成方块/区块索引/材料消耗/当前状态）。"""
@@ -1530,6 +1888,7 @@ class MapArtSweeperCoordinator:
 
     async def resume(self) -> None:
         self._paused_by_user = False
+        self._last_progress_ts = time.monotonic()
         self._paused.set()
         try:
             await self.client.printer_resume()
@@ -1548,8 +1907,47 @@ class MapArtSweeperCoordinator:
         await self._finalize(final_status="cancelled", reason="用户手动停止")
 
     async def force_sleep(self, bot_id: str) -> dict:
-        """printer 承接模式暂不复用地图画睡觉机制（单 bot 平地小任务，后续再接）。"""
-        return {"success": False, "error": "printer 承接模式暂不支持任务内强制睡觉"}
+        """手动或定时触发睡觉：校验建造维度与位置 → 暂停打印引擎 → 睡觉往返 → 恢复引擎。"""
+        if bot_id and bot_id != self.bot_id:
+            return {"success": False, "error": f"Bot {bot_id} 不在该单 Bot 任务中"}
+        rt = self._get_runtime()
+        if rt is None:
+            return {"success": False, "error": "补货/睡眠 runtime 不可用"}
+        if not rt._sleep_point:
+            return {"success": False, "error": "未配置睡觉床坐标（请先在设置面板保存睡觉点）"}
+        if self._sleeping or rt._sleeping:
+            return {"success": False, "reason": "bot 已在睡觉中"}
+        if self._restocking or self._recovering or self._reconnecting:
+            return {"success": False, "reason": "bot 正在补货/恢复中，稍后再睡"}
+        if not await self._ensure_build_dimension("睡觉前"):
+            return {"success": False, "error": "睡觉前不在建造维度且复位失败"}
+        await self._ensure_in_area()
+        self._sleeping = True
+        try:
+            await self.client.printer_pause()
+        except Exception:
+            pass
+        try:
+            await rt._do_sleep_cycle()
+            await self._ensure_build_dimension("睡醒后")
+            await self._ensure_in_area()
+            self._last_progress_ts = time.monotonic()
+            return {"success": True, "reason": "睡觉往返完成"}
+        except Exception as exc:
+            return {"success": False, "error": f"睡觉执行异常：{exc}"}
+        finally:
+            self._sleeping = False
+            if not self._paused_by_user and not self._stop.is_set() \
+                    and not self._paused_by_env_guard and not self._paused_by_death_loop:
+                try:
+                    await self.client.printer_resume()
+                except Exception:
+                    pass
+
+    async def get_bot_inventory(self) -> list:
+        """返回运行中 Bot 的背包/血量/饱食度快照（供 BotInventoryPanel 展示）。"""
+        rec = await _fetch_bot_inventory(self.client, self.bot_id, self.bot_name)
+        return [rec] if rec else []
 
     def live_progress(self) -> dict:
         """实时进度（供 B 的 /tasks/{id}/progress、2D 增量 diff 数据源）。
@@ -1640,23 +2038,35 @@ class MapArtSweeperCoordinator:
 
     async def _status(self) -> dict:
         try:
-            r = await self.client.printer_status()
+            try:
+                r = await self.client.printer_status(drain_placed=True)
+            except TypeError:
+                r = await self.client.printer_status()
             if isinstance(r, dict):
-                return r.get("status") or {}
+                st = r.get("status") or {}
+                cells = st.get("placed_cells")
+                if cells:
+                    for c in cells:
+                        try:
+                            key = (int(c["x"]), int(c["y"]), int(c["z"]))
+                            if key not in self._done_cache:
+                                self._done_cache.add(key)
+                                bn = str(c.get("block") or self._target_block_by_key.get(key) or "placed").split("[")[0]
+                                self._placed_dirty.append((key[0], key[1], key[2], bn))
+                        except Exception:
+                            continue
+                return st
         except Exception as exc:
             logger.debug("printer_status failed: %s", exc)
         return {}
 
     async def _player_pos(self):
-        try:
-            r = await self.client.get_player_state()
-            d = (r.get("data", r) if isinstance(r, dict) else {}) or {}
-            loc = d.get("location")
-            if isinstance(loc, dict) and loc.get("x") is not None:
-                return (float(loc["x"]), float(loc["y"]), float(loc["z"]))
-            return None
-        except Exception:
-            return None
+        if self._cached_env and (time.monotonic() - self._cached_env_ts) < 0.45:
+            p = self._cached_env.get("pos")
+            if p is not None:
+                return p
+        env = await self._player_env(fresh=True)
+        return env.get("pos")
 
     async def _player_snapshot(self):
         """一次读取玩家位置与血量（供带规划/越界/击退监测，减少重复 WS 往返）。"""
@@ -1707,6 +2117,30 @@ class MapArtSweeperCoordinator:
         self._last_checkpoint_ts = now
         await self._write_checkpoint()
 
+    def _is_pos_out_of_area(self, pos, env: Optional[dict] = None) -> tuple[bool, str]:
+        """校验 bot 位置/高度/维度是否在合法建造范围（不含补货白名单位置）。"""
+        env = env or {}
+        dim = env.get("dim")
+        if dim is not None and dim != self._build_world_kind():
+            return True, f"维度错误({dim}≠{self._build_world_kind()})"
+        if pos is None:
+            return False, ""
+        # 白名单：补货箱 / 睡觉床附近允许短时超出建造平台高度
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        if self._sleep_point is not None:
+            sx, sy, sz = self._sleep_point
+            if abs(px - sx) <= 10 and abs(pz - sz) <= 10 and abs(py - sy) <= 6:
+                return False, ""
+        if self._region_label == "supply":
+            return False, ""
+        if self._region_label not in ("build", "supply"):
+            return True, f"坐标越出建造区({self._region_label})"
+        if self._bounds is not None:
+            _x0, _x1, y0, y1, _z0, _z1 = self._bounds
+            if py < float(y0) - 4.0 or py > float(y1) + 8.0:
+                return True, f"高度越界(y={py:.1f} vs [{y0},{y1}])"
+        return False, ""
+
     # ── 主循环 ──
     async def _run(self) -> None:
         try:
@@ -1715,10 +2149,28 @@ class MapArtSweeperCoordinator:
             if not await self._guard_build_env("建造前"):
                 return
             self._last_progress_ts = time.monotonic()
+            offline_ticks = 0
             while not self._stop.is_set():
+                was_paused = not self._paused.is_set()
                 await self._paused.wait()
+                if was_paused:
+                    self._last_progress_ts = time.monotonic()
                 if self._stop.is_set():
                     break
+
+                # 长跑容错：睡觉/恢复/重连期间保持安全挂起并冻结超时计时
+                if self._sleeping or self._recovering or self._reconnecting:
+                    self._last_progress_ts = time.monotonic()
+                    await self._sleep(0.5)
+                    continue
+
+                if not self._is_client_connected():
+                    offline_ticks += 1
+                    self._last_progress_ts = time.monotonic()
+                    if not await self._handle_disconnect_reconnect("轮询检测到连接断开"):
+                        return
+                    offline_ticks = 0
+                    continue
 
                 st = await self._status()
                 self._last_status = st
@@ -1733,6 +2185,17 @@ class MapArtSweeperCoordinator:
                 # ── 需求 1/2：刷新位置/扫描带/区域标签/动作 + 击退/越界监测 ──
                 env = await self._player_env()
                 pos, health = env.get("pos"), env.get("health")
+                if not env.get("online"):
+                    offline_ticks += 1
+                    if offline_ticks >= 10 and not self._recovering and not self._restocking:
+                        if not self._is_client_connected():
+                            if not await self._handle_disconnect_reconnect("连续无法读取 bot 状态"):
+                                return
+                            offline_ticks = 0
+                            continue
+                else:
+                    offline_ticks = 0
+
                 prev_pos = self._prev_pos
                 jump = 0.0
                 if pos is not None:
@@ -1757,7 +2220,8 @@ class MapArtSweeperCoordinator:
                                and health < self._last_health - 5)
                 unexpected_move = (jump > 10.0
                                    and (time.monotonic() - float(getattr(self, "_last_move_ts", 0.0) or 0.0)) > 1.5)
-                if state == "running" and not self._restocking and (health_drop or unexpected_move):
+                if state == "running" and not self._restocking and not self._sleeping \
+                        and not self._recovering and (health_drop or unexpected_move):
                     self.activity.push(
                         "warn",
                         (f"血量骤降（{self._last_health}→{health}）" if health_drop
@@ -1767,31 +2231,33 @@ class MapArtSweeperCoordinator:
                     except Exception:
                         pass
                     await self._ensure_in_area()
-                    try:
-                        await self.client.printer_resume()
-                    except Exception:
-                        pass
+                    if not self._paused_by_user and not self._stop.is_set():
+                        try:
+                            await self.client.printer_resume()
+                        except Exception:
+                            pass
                     self._recover_events += 1
                     self._report_retries = self._recover_events
                 if health is not None:
                     self._last_health = health
-                # 建造区越界监测（需求 2.2）：建造中且在建造区外，或维度不在建造维度 → 挂起放置 + 立即回区
-                wrong_dim = env.get("dim") is not None and env.get("dim") != self._build_world_kind()
+                # 建造区越界/跌落/错维监测（需求 2.2）：XZ + Y 高度 + 维度三合一校验
+                out_flag, out_reason = self._is_pos_out_of_area(pos, env)
                 if state == "running" and not self._restocking and not self._paused_by_user \
-                        and not self._paused_by_env_guard \
-                        and (self._region_label not in ("build", "supply") or wrong_dim):
+                        and not self._paused_by_env_guard and not self._sleeping \
+                        and not self._recovering and out_flag:
                     self.activity.push(
                         "warn",
-                        f"Bot 越出建造区/维度（{self._region_label}，dim={env.get('dim')}，坐标 {self._last_xyz}），挂起放置并触发回区")
+                        f"Bot 越出建造区/高度/维度（{out_reason}，坐标 {self._last_xyz}），挂起放置并触发回区")
                     try:
                         await self.client.printer_pause()
                     except Exception:
                         pass
                     await self._ensure_in_area()
-                    try:
-                        await self.client.printer_resume()
-                    except Exception:
-                        pass
+                    if not self._paused_by_user and not self._stop.is_set():
+                        try:
+                            await self.client.printer_resume()
+                        except Exception:
+                            pass
                     self._recover_events += 1
                     self._report_retries = self._recover_events
 
@@ -1891,21 +2357,26 @@ class MapArtSweeperCoordinator:
         return (min(xs) - 2, min(ys), (min(zs) + max(zs)) // 2)
 
     async def _strip_save_anchor(self) -> None:
-        """建开始时把 bot 挪到建造区西侧暂存点并 /esethomes dth 存动态锚点。
-
-        仅 ehomes 复位模式需要；失败不阻断（后续区复位会退化为普通寻路）。
-        """
+        """建开始时把 bot 挪到建造区西侧暂存点并 /esethomes dth 存动态锚点。"""
         if self._strip_reset_mode != "ehomes" or self._strip_anchor_saved:
             return
         pt = self._strip_staging_point()
         if pt is None:
             return
         sx, sy, sz = pt
+        env = await self._player_env(fresh=True)
+        if env.get("dim") is not None and env.get("dim") != self._build_world_kind():
+            return
         try:
             await self.client.move_to(int(sx), int(sy), int(sz), max_offset=1, timeout_ms=15000)
         except Exception as exc:
             logger.debug("[%s] 暂存点寻路失败（继续存点）：%s", self.task_id, exc)
             self.activity.push("warn", f"建造锚点暂存点寻路失败（继续在当前位存 dth）：{exc}")
+        # 确保存点时 bot 处于合法建造高度，防在坑底/错误位置污染 dth
+        env2 = await self._player_env(fresh=True)
+        pos2 = env2.get("pos")
+        if pos2 is not None and self._bounds is not None and float(pos2[1]) < float(self._bounds[2]) - 3.0:
+            return
         cmd = (self._supply_config.get("save") or "/esethomes dth").strip()
         try:
             await self.client.send_chat(cmd)
@@ -1917,11 +2388,11 @@ class MapArtSweeperCoordinator:
             logger.debug("[%s] 保存 dth 锚点失败（忽略）：%s", self.task_id, exc)
 
     async def _strip_region_reset(self, reg) -> None:
-        """每区开工复位：tp（op）/ ehomes（默认，传回 dth 锚点再寻路本区西缘）/ off。"""
+        """每区开工复位：tp（op）/ ehomes（默认，传回 dth 锚点 + 校验安全区后寻路本区西缘）/ off。"""
         mode = self._strip_reset_mode
         if mode == "off" or not reg.targets:
             return
-        _y = int(reg.targets[0]["y"])
+        _y = int(reg.targets[0]["y"]) + int(self._strip_stand_offset)
         _cx = int(getattr(reg, "x0", 0)) - 2
         _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
         if mode == "tp":
@@ -1931,7 +2402,6 @@ class MapArtSweeperCoordinator:
             except Exception as exc:
                 logger.debug("[%s] 区#%s tp 复位失败（忽略）：%s", self.task_id, reg.index, exc)
             return
-        # ehomes：先 /ehomes dth 传回锚点（干净、不在已铺画层上），再寻路到本区西缘
         if not self._strip_anchor_saved:
             await self._strip_save_anchor()
         cmd = (self._supply_config.get("return") or "/ehomes dth").strip()
@@ -1941,15 +2411,24 @@ class MapArtSweeperCoordinator:
             self.activity.push("info", f"区#{reg.index} 复位：{cmd} → 寻路到本区起点")
         except Exception as exc:
             logger.debug("[%s] 区#%s ehomes 复位失败（继续寻路）：%s", self.task_id, reg.index, exc)
+        env_after = await self._player_env(fresh=True)
+        pos_after = env_after.get("pos")
+        if pos_after is not None:
+            self._region_label = self._compute_region_label(pos_after)
+            out_flag, _ = self._is_pos_out_of_area(pos_after, env_after)
+            if out_flag:
+                await self._ensure_in_area()
         try:
             await self.client.move_to(int(_cx), int(_y), int(_cz), max_offset=1, timeout_ms=15000)
         except Exception as exc:
             logger.debug("[%s] 区#%s 复位寻路失败（忽略）：%s", self.task_id, reg.index, exc)
 
     async def _load_and_start_strip_region(self, reg) -> bool:
-        """停止/卸载当前作业 → 下发本区 targets（stripSweep=true）→ 启动引擎。"""
+        """停止/卸载当前作业 → 先区切换复位 → 再下发并启动本区 strip 作业（消除并发移动竞态）。"""
         cfg = dict(self._strip_engine_config)
-        # 2026-12-12：每区开工前环境/维度守卫（上一区补货/死亡可能把 bot 留在末地/异世界）
+        if not self._is_client_connected():
+            if not await self._handle_disconnect_reconnect(f"区#{reg.index} 开工前断线"):
+                return False
         if not await self._ensure_build_dimension(f"区#{reg.index} 开工"):
             self.activity.push("error", f"区#{reg.index} 开工前无法回到建造维度")
             await self._pause_for_env_guard(f"区#{reg.index} 开工前维度复位失败")
@@ -1959,6 +2438,11 @@ class MapArtSweeperCoordinator:
                 await self.client.printer_unload()
             except Exception:
                 pass
+            # 先把 bot 定位到本区起点，再启动 Node strip 循环，防止 Python reset 与 Node stripSweep 同时 moveTo 互抢
+            try:
+                await self._strip_region_reset(reg)
+            except Exception as exc:
+                logger.debug("[%s] 区#%s 开工复位失败（继续启动）：%s", self.task_id, reg.index, exc)
             targets = [dict(t) for t in reg.targets]
             r = await self.client.printer_load_job(
                 targets=targets, name=f"mapart:{self.task_id}:r{reg.index}",
@@ -1973,12 +2457,6 @@ class MapArtSweeperCoordinator:
             self._strip_cur_region = reg
             self.activity.push(
                 "info", f"区#{reg.index} 开工（{reg.label()}）：strip 扫掠 R={self._strip_band_radius}")
-            # 每区开工前复位（2026-12-12：芒果无 /tp，默认走 /ehomes dth 存锚点复位；
-            #   tp 需 op；off 纯寻路）。复位失败不阻断本区（引擎仍会尝试建造）。
-            try:
-                await self._strip_region_reset(reg)
-            except Exception as exc:
-                logger.debug("[%s] 区#%s 开工复位失败（忽略）：%s", self.task_id, reg.index, exc)
             return True
         except Exception as exc:
             logger.warning("[%s] 区#%s 装载异常：%s", self.task_id, reg.index, exc)
@@ -2003,26 +2481,62 @@ class MapArtSweeperCoordinator:
             logger.debug("[%s] emit strip progress failed: %s", self.task_id, exc)
 
     async def _await_engine_terminal(self, base: int) -> dict:
-        """轮询当前引擎作业直到终态/停滞超时；期间推进度、缺料补货、越界回区。"""
+        """轮询当前引擎作业直到终态/停滞超时；期间推进度、缺料补货、越界/受击回区、断线重连。"""
         last_stall_ts = time.monotonic()
         last_done = -1
         st = self._last_status or {}
         while not self._stop.is_set():
+            was_paused = not self._paused.is_set()
             await self._paused.wait()
+            if was_paused:
+                last_stall_ts = time.monotonic()
             if self._stop.is_set():
                 break
+            if self._sleeping or self._recovering or self._reconnecting:
+                last_stall_ts = time.monotonic()
+                await self._sleep(0.5)
+                continue
+            if not self._is_client_connected():
+                last_stall_ts = time.monotonic()
+                return {"state": "disconnected", "done": max(0, last_done)}
             st = await self._status()
             state = str(st.get("state") or "").lower()
             done = int(st.get("done") or 0)
             env = await self._player_env()
             pos, health = env.get("pos"), env.get("health")
+            prev_pos = self._prev_pos
+            jump = 0.0
             if pos is not None:
                 self._last_xyz = pos
                 try:
                     self._region_label = self._compute_region_label(pos)
                 except Exception:
                     pass
+                if prev_pos is not None:
+                    jump = math.hypot(pos[0] - prev_pos[0], pos[2] - prev_pos[2])
+                self._prev_pos = pos
             self._action = self._action_for_state(state)
+            health_drop = (health is not None and self._last_health is not None
+                           and health < self._last_health - 5)
+            unexpected_move = (jump > 10.0 and not self._restocking and not self._sleeping
+                               and not self._recovering
+                               and (time.monotonic() - float(getattr(self, "_last_move_ts", 0.0) or 0.0)) > 1.5)
+            if state == "running" and (health_drop or unexpected_move):
+                self.activity.push(
+                    "warn",
+                    (f"strip 血量骤降（{self._last_health}→{health}）" if health_drop
+                     else f"strip 非预期位移（{jump:.1f} 格）") + "，暂停并回区校准")
+                try:
+                    await self.client.printer_pause()
+                except Exception:
+                    pass
+                await self._ensure_in_area()
+                if not self._paused_by_user and not self._stop.is_set():
+                    try:
+                        await self.client.printer_resume()
+                    except Exception:
+                        pass
+                last_stall_ts = time.monotonic()
             if health is not None:
                 self._last_health = health
             # 缺料补货（复用 BotRuntime 全量补货；无 supply 配置时内部早退）
@@ -2030,22 +2544,26 @@ class MapArtSweeperCoordinator:
                 await self._maybe_restock(st)
             except Exception:
                 pass
-            # 越界回区（掉平台/被传走）：明显在建造/补给区外，或维度不在建造维度（2026-12-12 加维度判定）
-            wrong_dim = env.get("dim") is not None and env.get("dim") != self._build_world_kind()
-            if state == "running" and not self._restocking and not self._paused_by_env_guard \
-                    and (self._region_label not in ("build", "supply", "unknown") or wrong_dim):
+            if self._restocking or state == "paused":
+                last_stall_ts = time.monotonic()
+            # 越界/跌落/错维回区（修复旧版允许 "unknown" 且不查 Y 高度的漏洞）
+            out_flag, out_reason = self._is_pos_out_of_area(pos, env)
+            if state == "running" and not self._restocking and not self._sleeping \
+                    and not self._recovering and not self._paused_by_env_guard and out_flag:
                 self.activity.push(
                     "warn",
-                    f"Bot 越出建造区/维度（{self._region_label}，dim={env.get('dim')}），停止当前作业并回区")
+                    f"Bot 越出建造区/高度/维度（{out_reason}，dim={env.get('dim')}），挂起并回区")
                 try:
                     await self.client.printer_pause()
                 except Exception:
                     pass
                 await self._ensure_in_area()
-                try:
-                    await self.client.printer_resume()
-                except Exception:
-                    pass
+                if not self._paused_by_user and not self._stop.is_set():
+                    try:
+                        await self.client.printer_resume()
+                    except Exception:
+                        pass
+                last_stall_ts = time.monotonic()
             total = int(self._task_total or len(self.targets))
             await self._emit_strip_progress(st, base)
             await self._maybe_report(base + done, total, st)
@@ -2055,7 +2573,9 @@ class MapArtSweeperCoordinator:
                 last_stall_ts = time.monotonic()
             if state in ("completed", "failed", "stopped"):
                 return st
-            if self._stall_timeout_s > 0 and (time.monotonic() - last_stall_ts) > self._stall_timeout_s:
+            if not self._restocking and not self._sleeping and not self._recovering \
+                    and state != "paused" \
+                    and self._stall_timeout_s > 0 and (time.monotonic() - last_stall_ts) > self._stall_timeout_s:
                 self.activity.push(
                     "warn", f"当前区停滞超时 {int(self._stall_timeout_s)}s（done={done}），推进下一区")
                 return st
@@ -2160,18 +2680,47 @@ class MapArtSweeperCoordinator:
                 if self._stop.is_set():
                     break
                 region_started = time.monotonic()
+                # 断点续建：已世界真值完成的小区直接跳过，累计已完成基线，避免重置回锚点白走一圈
+                try:
+                    if await self._region_complete(reg):
+                        done_reg = len(reg.targets)
+                        base += done_reg
+                        self._strip_base_done = base
+                        self.activity.push("info", f"区#{reg.index} 世界真值已完成，跳过（{base}/{total}）")
+                        continue
+                except Exception:
+                    pass
+                # 逐区开工前预补货（已配潜影盒时按本区实际需求批量取料，减少中途缺料中断）
+                if self._supply_boxes and getattr(reg, "need", None):
+                    try:
+                        batches = reg.batches or ([dict(reg.need)] if reg.need else [])
+                        if batches and any(k in (self._supply_boxes or {}) or f"minecraft:{k}" in (self._supply_boxes or {}) for k in batches[0]):
+                            await self._ensure_region_restock(reg, batches[0])
+                    except Exception as exc:
+                        logger.debug("[%s] strip 区#%s 开工预补货异常（忽略）：%s", self.task_id, reg.index, exc)
                 ok = await self._load_and_start_strip_region(reg)
                 if not ok:
+                    if self._stop.is_set() or getattr(self, "_paused_by_env_guard", False):
+                        break
                     self.activity.push("warn", f"区#{reg.index} 未能装载，跳过（终态世界扫描兜底）")
                     continue
-                await self._await_engine_terminal(base)
+                term_st = await self._await_engine_terminal(base)
+                # 断线恢复：等待重连并在本区重新接续，绝不误把未建区计为已完成跳过
+                if str((term_st or {}).get("state") or "").lower() == "disconnected" and not self._stop.is_set():
+                    if await self._handle_disconnect_reconnect(f"区#{reg.index} 执行中掉线"):
+                        ok_retry = await self._load_and_start_strip_region(reg)
+                        if ok_retry:
+                            term_st = await self._await_engine_terminal(base)
                 if self._stop.is_set():
                     break
-                # 区末世界真值复核（独立读块）：统计本区真实已放
+                # 区末世界真值复核（若连接断开，不能把异常吞掉当作 0 漏块=全完成）
                 try:
-                    unplaced = await self._region_unplaced(reg)
+                    if not self._is_client_connected():
+                        unplaced = list(reg.targets)
+                    else:
+                        unplaced = await self._region_unplaced(reg)
                 except Exception:
-                    unplaced = []
+                    unplaced = list(reg.targets)
                 placed_region = max(0, len(reg.targets) - len(unplaced))
                 base += placed_region
                 self._strip_base_done = base
@@ -2217,6 +2766,8 @@ class MapArtSweeperCoordinator:
     async def _check_timeouts(self, state: str, done_n: int, total_n: int, st: dict) -> bool:
         """M2：停滞/缺料超时 → 升级 failed。返回 False 表示已 finalize（调用方应 return）。"""
         now = time.monotonic()
+        if self._restocking or self._sleeping or self._recovering or self._reconnecting:
+            self._last_progress_ts = now
         if state == "running":
             if done_n > self._last_done:
                 self._last_done = done_n
@@ -2227,10 +2778,12 @@ class MapArtSweeperCoordinator:
                     reason=(f"停滞超时：{int(self._stall_timeout_s)}s 无进展 "
                             f"（done={done_n}/{total_n}, remaining={st.get('remaining')}）"))
                 return False
-            # 缺料超时（引擎 missing 非空持续）
+            # 缺料超时（引擎 missing 非空持续；主动补货期间不扣超时，避免补货慢/跨维被误杀）
             missing = st.get("missing") or []
             if missing:
-                if self._missing_since is None:
+                if self._restocking:
+                    self._missing_since = now
+                elif self._missing_since is None:
                     self._missing_since = now
                     names = [m.get("item") if isinstance(m, dict) else str(m) for m in missing][:6]
                     self.activity.push("warn", f"缺料：{names}（累计中，超时 {int(self._missing_timeout_s)}s 将判失败）")
@@ -2294,6 +2847,18 @@ class MapArtSweeperCoordinator:
     def _sync_db(self, st: dict) -> None:
         if not self._persist:
             return
+        if self._placed_dirty and self._store is not None:
+            dirty = self._placed_dirty
+            self._placed_dirty = []
+            try:
+                norm_dirty = [
+                    (int(item[0]), int(item[1]), int(item[2]),
+                     str(item[3]) if len(item) > 3 else self._target_block_by_key.get((int(item[0]), int(item[1]), int(item[2])), "placed"))
+                    for item in dirty
+                ]
+                self._store.flush_placed(norm_dirty, self.bot_id)
+            except Exception as exc:
+                logger.debug("[%s] flush_placed failed: %s", self.task_id, exc)
         try:
             from vmtools_next.data.db import get_session_factory
             from vmtools_next.data.models.build_map_art import MapArtTask
@@ -2355,8 +2920,11 @@ class MapArtSweeperCoordinator:
         out.discard(None)
         return out or {"world_the_end"}
 
-    async def _player_env(self) -> dict:
+    async def _player_env(self, *, fresh: bool = False) -> dict:
         """一次读取 bot 实时环境：{pos, health, dim, on_ground, online}。"""
+        now = time.monotonic()
+        if not fresh and self._cached_env and (now - self._cached_env_ts) < 0.45:
+            return self._cached_env
         try:
             r = await self.client.get_player_state()
             d = (r.get("data", r) if isinstance(r, dict) else {}) or {}
@@ -2364,13 +2932,16 @@ class MapArtSweeperCoordinator:
             pos = None
             if isinstance(loc, dict) and loc.get("x") is not None:
                 pos = (float(loc["x"]), float(loc["y"]), float(loc["z"]))
-            return {
+            env = {
                 "pos": pos,
                 "health": d.get("health"),
                 "dim": self._norm_dim(d.get("dimension")),
                 "on_ground": d.get("is_on_ground"),
                 "online": pos is not None,
             }
+            self._cached_env = env
+            self._cached_env_ts = time.monotonic()
+            return env
         except Exception:
             return {"pos": None, "health": None, "dim": None, "on_ground": None, "online": False}
 
@@ -2383,8 +2954,12 @@ class MapArtSweeperCoordinator:
         while time.monotonic() - t0 < timeout_s:
             if self._stop.is_set():
                 return env
-            env = await self._player_env()
-            if env.get("online") and (env.get("health") or 0) > 0:
+            if not self._is_client_connected():
+                await self._sleep(0.5)
+                continue
+            env = await self._player_env(fresh=True)
+            h = env.get("health")
+            if env.get("online") and (h is not None and h > 0):
                 p = env["pos"]
                 if last is not None and math.hypot(p[0] - last[0], p[2] - last[2]) < 1.0 \
                         and abs(p[1] - last[1]) < 1.0:
@@ -2416,7 +2991,7 @@ class MapArtSweeperCoordinator:
             t0 = time.monotonic()
             while time.monotonic() - t0 < 10.0:
                 await self._sleep(1.0)
-                env = await self._player_env()
+                env = await self._player_env(fresh=True)
                 if env.get("online") and env.get("dim") == bw:
                     self.activity.push("info", f"已传送回建造维度（{cmd}，{reason}）")
                     await self._sleep(1.0)
@@ -2426,7 +3001,7 @@ class MapArtSweeperCoordinator:
 
     async def _ensure_build_dimension(self, reason: str = "") -> bool:
         """确保 bot 在建造维度：在→True；不在/未知→跨维度传送回建造点。"""
-        env = await self._player_env()
+        env = await self._player_env(fresh=True)
         bw = self._build_world_kind()
         dim = env.get("dim")
         if dim == bw:
@@ -2498,64 +3073,123 @@ class MapArtSweeperCoordinator:
                 logger.warning("[%s] 写 env pause_reason 失败：%s", self.task_id, exc)
         self._stop.set()
         self._paused.set()
+        self._stop_monitors()
+        try:
+            if self.plugin is not None and hasattr(self.plugin, "unbind_task"):
+                self.plugin.unbind_task(self.bot_id)
+        except Exception:
+            pass
+        try:
+            from vmtools_next.core.map_art.registry import resolve_coordinator, unregister_coordinator
+            if resolve_coordinator(self.task_id) is self:
+                unregister_coordinator(self.task_id)
+        except Exception:
+            pass
 
     async def _ensure_in_area(self) -> bool:
-        """死亡/被传走/掉下平台 → 复位到建造区北缘。
+        """死亡/被传走/掉下平台 → 复位到建造区安全点。
 
-        M4：优先用正常寻路 move_to 复位；`/tp` 仅在显式开启兜底（VMT_MAPART_PRINTER_TP_FALLBACK=1）
-        时使用（无 op 权限服务器不会无限刷指令）。返回是否已复位。
+        策略（生存服友好，逐级兜底并复验高度与位置）：
+          1) 同层近距（≤48 格且高度差 ≤4）→ `move_to` 正常寻路复位；
+          2) 寻路失败 / 远距被传走 / 跌落空中平台（py < y0 - 4）→ 依次尝试
+             `supply_config.return` (`/ehomes dth`) 与 `supply_config.return_fixed` (`/ehomes mapart`)，
+             传送后严格校验维度、X/Z 在建造区且高度在 `[y0-3, y1+5]`；
+          3) 仍失败且开启 `VMT_MAPART_PRINTER_TP_FALLBACK=1` → `/tp @s` 兜底。
         """
         b = self._bounds
         if b is None:
             return True
-        # 2026-12-12：先校验维度。不在建造维度时 move_to 跨维度必然失败 → 先跨维度传送回建造点，
-        # 避免「bot 在末地却 move_to 主世界建造区坐标」反复失败。
         if not await self._ensure_build_dimension("_ensure_in_area"):
             self._recover_fail += 1
             if self._recover_fail in (1, 10, 30):
                 self.activity.push(
                     "warn", f"bot 不在建造维度且传送回建造点失败（第 {self._recover_fail} 次）")
             return False
-        pos = await self._player_pos()
+
         x0, x1, y0, y1, z0, z1 = b
-        need = False
-        if pos is None:
-            need = True
-        else:
-            px, py, pz = pos
-            if py < y0 - 4:
-                need = True
-            elif self._build_bounds is not None:
-                # 需求 2.2：用 BuildBounds（投影 X/Z + margin）精确判定，超出即回区
-                if not self._build_bounds.contains(px, pz):
-                    need = True
-            elif px < x0 - 16 or px > x1 + 16 or pz < z0 - 16 or pz > z1 + 16:
-                need = True
-        if not need:
+        def _is_inside_ok(p) -> bool:
+            if p is None:
+                return False
+            px, py, pz = float(p[0]), float(p[1]), float(p[2])
+            if py < float(y0) - 4.0 or py > float(y1) + 8.0:
+                return False
+            if self._build_bounds is not None:
+                return self._build_bounds.contains(px, pz)
+            return (x0 - 16 <= px <= x1 + 16) and (z0 - 16 <= pz <= z1 + 16)
+
+        pos = await self._player_pos()
+        if _is_inside_ok(pos):
             return True
-        tx, ty, tz = x0 + 0.5, float(y0), z0 - 1.5
-        # 1) 先尝试正常寻路复位（不依赖 op）
-        try:
-            r = await self.client.move_to(int(x0), int(y0), int(z0 - 1), max_offset=1, timeout_ms=8000)
-            if r and r.get("success"):
-                self._fix_count += 1
-                self._recover_fail = 0
-                self.activity.push("info", f"bot 不在建造区（{pos}），已寻路复位到北缘")
-                return True
-        except Exception as exc:
-            logger.debug("move_to recover failed: %s", exc)
-        # 2) /tp 兜底：仅显式开启
+
+        reg = getattr(self, "_strip_cur_region", None) or (self._current_region() if self._regions else None)
+        if reg is not None and getattr(reg, "x0", None) is not None and getattr(reg, "z0", None) is not None:
+            rx0, rz0 = int(reg.x0), int(reg.z0)
+            tx, ty, tz = rx0 + 0.5, float(y0 + (self._strip_stand_offset if self._strip_mode else 0)), rz0 - 1.5
+        else:
+            tx, ty, tz = x0 + 0.5, float(y0), z0 - 1.5
+
+        near_same_level = (
+            pos is not None
+            and math.hypot(float(pos[0]) - tx, float(pos[2]) - tz) <= 48.0
+            and abs(float(pos[1]) - ty) <= 4.0
+        )
+        if near_same_level:
+            try:
+                r = await self.client.move_to(int(math.floor(tx)), int(round(ty)), int(math.floor(tz)), max_offset=1, timeout_ms=8000)
+                if r and r.get("success"):
+                    p_check = (await self._player_env(fresh=True)).get("pos")
+                    if _is_inside_ok(p_check):
+                        self._fix_count += 1
+                        self._recover_fail = 0
+                        self.activity.push("info", f"bot 不在建造区（{pos}），已寻路复位到安全点")
+                        return True
+            except Exception as exc:
+                logger.debug("move_to recover failed: %s", exc)
+
+        bw = self._build_world_kind()
+        tp_cmds: list[str] = []
+        for k, dflt in (("return", "/ehomes dth"), ("return_fixed", "/ehomes mapart")):
+            c = str((self._supply_config or {}).get(k) or dflt).strip()
+            if c and c not in tp_cmds:
+                tp_cmds.append(c)
+        for cmd in tp_cmds:
+            try:
+                await self.client.send_chat(cmd)
+                await self._sleep(1.6)
+                env_after = await self._player_env(fresh=True)
+                p_after = env_after.get("pos")
+                dim_ok = (env_after.get("dim") is None or env_after.get("dim") == bw)
+                if dim_ok and _is_inside_ok(p_after):
+                    self._fix_count += 1
+                    self._recover_fail = 0
+                    self.activity.push("info", f"bot 越界/跌落（{pos}），已通过 {cmd} 传送回建造区 ({p_after[0]:.1f},{p_after[1]:.1f},{p_after[2]:.1f})")
+                    return True
+            except Exception as exc:
+                logger.debug("ehome recover failed (%s): %s", cmd, exc)
+
+        if not near_same_level:
+            try:
+                r = await self.client.move_to(int(math.floor(tx)), int(round(ty)), int(math.floor(tz)), max_offset=1, timeout_ms=10000)
+                if r and r.get("success"):
+                    p_check = (await self._player_env(fresh=True)).get("pos")
+                    if _is_inside_ok(p_check):
+                        self._fix_count += 1
+                        self._recover_fail = 0
+                        self.activity.push("info", f"bot 已寻路复位回建造区 ({p_check[0]:.1f},{p_check[1]:.1f},{p_check[2]:.1f})")
+                        return True
+            except Exception:
+                pass
+
         if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") in ("1", "true", "True"):
             try:
                 await self.client.send_chat(f"/tp @s {tx} {ty} {tz}")
                 self._fix_count += 1
                 self._recover_fail = 0
-                self.activity.push("warn", f"bot 不在建造区（{pos}），已 /tp 拉回北缘 ({tx:.1f},{ty},{tz:.1f})")
+                self.activity.push("warn", f"bot 不在建造区（{pos}），已 /tp 拉回安全点 ({tx:.1f},{ty},{tz:.1f})")
                 await self._sleep(1.5)
                 return True
             except Exception as exc:
                 logger.debug("tp back failed: %s", exc)
-        # 3) 复位失败（未开启/权限不足/无路）→ 计数，交由 M2 超时升级 failed
         self._recover_fail += 1
         if self._recover_fail in (1, 10, 30):
             self.activity.push(
@@ -2819,13 +3453,13 @@ class MapArtSweeperCoordinator:
         # ── S1：以「世界真值」判定真实已放，绝不因 remaining==0 就当全量完成 ──
         placed_set = await self._scan_world_placed()
         if placed_set is None:
-            # 目标过大不逐格扫：仅当引擎无失败且 done>=total 时才敢判全量
+            # 目标过大不逐格扫：优先结合实时收集到的 _done_cache，断电/停止也能保留已放置坐标
             if failed_n == 0 and skipped_n == 0 and done_engine >= total:
                 placed_count = total
                 placed_keys = None  # 视为全部（下面 bulk 标记）
             else:
-                placed_count = min(done_engine, total)
-                placed_keys = set()
+                placed_count = max(min(done_engine, total), min(len(self._done_cache), total))
+                placed_keys = set(self._done_cache) if self._done_cache else set()
         else:
             placed_count = len(placed_set)
             placed_keys = placed_set if placed_count < total else None
@@ -2990,6 +3624,7 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     supply_boxes = None
     food_config = None
     food_boxes = None
+    sleep_point = None
     try:
         from vmtools_next.core.map_art.store import MapArtStore
         from vmtools_next.core.map_art.settings import MapArtSettings
@@ -2999,6 +3634,7 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         supply_boxes = _cfg.get("supply_boxes") or None
         food_config = _cfg.get("food_config") or None
         food_boxes = _cfg.get("food_boxes") or None
+        sleep_point = _cfg.get("sleep_point") or None
     except Exception as exc:
         logger.warning("[%s] 载入补货/食物配置失败（将仅建造不补货）：%s", task_id, exc)
 
@@ -3044,19 +3680,19 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         except Exception:
             return dflt
 
-    # ── 多 bot strip 协同分支（2026-12-12）：workers>=2 且连接>=2 bot 时启用 ──
+    # ── 多 bot strip 协同分支（2026-12-12）：连接>=2 bot 时自动并行（除非显式置 strip_workers=1） ──
     if strip_mode:
-        try:
-            strip_workers = int(getattr(settings, "strip_workers", 1) or 1)
-        except Exception:
-            strip_workers = 1
-        strip_workers = _env_i("VMT_MAPART_STRIP_WORKERS", strip_workers)
         connected_bots = [
             (bid, (val[0] if isinstance(val, (tuple, list)) and len(val) > 0 else bid),
              (val[1] if isinstance(val, (tuple, list)) and len(val) > 1 else None))
             for bid, val in bot_mcps.items()
         ]
         connected_bots = [(bid, nm, cl) for bid, nm, cl in connected_bots if cl is not None]
+        try:
+            _sw_cfg = int(getattr(settings, "strip_workers", 0) or 0)
+        except Exception:
+            _sw_cfg = 0
+        strip_workers = _env_i("VMT_MAPART_STRIP_WORKERS", _sw_cfg or len(connected_bots) or 1)
         if strip_workers >= 2 and len(connected_bots) >= 2:
             if len(connected_bots) < strip_workers:
                 logger.info("[%s] 多bot strip：请求 %d bot，实际可用 %d bot", task_id, strip_workers, len(connected_bots))
@@ -3094,6 +3730,7 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
             workers = [{"bot_id": bid, "bot_name": nm, "client": cl} for bid, nm, cl in use]
             coord = MapArtMultiStripCoordinator(
                 task_id=task_id, task=task, targets=targets, workers=workers,
+                plugin=plugin,
                 region_size=region_size, strip_engine_config=strip_cfg,
                 poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 400), settings=settings, persist=True,
             )
@@ -3127,11 +3764,12 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         bot_id=bot_id, bot_name=bot_name, client=client, plugin=plugin,
         settings=settings, supply_config=supply_config, supply_boxes=supply_boxes,
         food_config=food_config, food_boxes=food_boxes,
+        sleep_point=sleep_point,
         # 寻路推进模式：region（现有）/ strip_sweep（逐区 strip）；strip_engine_config 为逐区下发配置
         path_mode=path_mode,
         strip_engine_config=(engine_config if strip_mode else None),
-        # 前沿爬行节拍（可调）：测试压测把 move 间隔调小以加快大图遍历；真实服保守 1200ms。
-        move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 1200),
+        # 前沿爬行节拍：默认 450ms（旧 1200ms 过慢），仍可通过环境变量覆盖
+        move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 450),
         poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 500),
     )
     await coord.start(bot_mcps)
@@ -3165,8 +3803,10 @@ class MapArtMultiStripCoordinator:
         stall_timeout_s: Optional[float] = 180.0,
         sleep: Optional[Callable[[float], Awaitable[None]]] = None,
         settings=None,
+        plugin=None,
     ) -> None:
         self.task_id = task_id
+        self.plugin = plugin
         self._task_total = len(targets)
         self.targets = [dict(t) for t in targets if "x" in t and "y" in t and "z" in t]
         for t in self.targets:
@@ -3205,6 +3845,14 @@ class MapArtMultiStripCoordinator:
         self._attempts: dict = {}
         self._worker_tasks: list = []
         self._workers_by_id = {w["bot_id"]: w for w in self._workers_spec}
+        self._target_block_by_key = {
+            (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
+            for t in self.targets
+        }
+        self._done_cache: set = set()
+        self._placed_coords = self._done_cache
+        self._placed_dirty: list = []
+        self._last_db_sync_ts: float = 0.0
         # 统计
         self._progress_log_ts = 0.0
 
@@ -3260,8 +3908,17 @@ class MapArtMultiStripCoordinator:
                 pass
         await self._finalize(final_status="cancelled", reason="用户手动停止")
 
-    def force_sleep(self, bot_id: str) -> dict:
+    async def force_sleep(self, bot_id: str) -> dict:
         return {"success": False, "error": "多 bot strip 暂不支持任务内强制睡觉"}
+
+    async def get_bot_inventory(self) -> list:
+        """并行读取所有参与多 bot strip 协同的 bot 背包快照。"""
+        coros = [
+            _fetch_bot_inventory(w.get("client"), w.get("bot_id", ""), w.get("bot_name", ""))
+            for w in self._workers_spec
+        ]
+        res = await asyncio.gather(*coros, return_exceptions=True)
+        return [r for r in res if isinstance(r, dict)]
 
     # ── 主流程 ──
     async def _run(self) -> None:
@@ -3466,9 +4123,24 @@ class MapArtMultiStripCoordinator:
 
     async def _status(self, client) -> dict:
         try:
-            r = await client.printer_status()
+            try:
+                r = await client.printer_status(drain_placed=True)
+            except TypeError:
+                r = await client.printer_status()
             if isinstance(r, dict):
-                return r.get("status") or {}
+                st = r.get("status") or {}
+                cells = st.get("placed_cells")
+                if cells:
+                    for c in cells:
+                        try:
+                            key = (int(c["x"]), int(c["y"]), int(c["z"]))
+                            if key not in self._done_cache:
+                                self._done_cache.add(key)
+                                bn = str(c.get("block") or self._target_block_by_key.get(key) or "placed").split("[")[0]
+                                self._placed_dirty.append((key[0], key[1], key[2], bn))
+                        except Exception:
+                            continue
+                return st
         except Exception:
             pass
         return {}
@@ -3572,10 +4244,46 @@ class MapArtMultiStripCoordinator:
                     loop.create_task(sio.emit("build_progress", payload, room=f"build_{self.task_id}"))
                 except Exception:
                     pass
+                now_sync = time.monotonic()
+                if self._persist and (now_sync - self._last_db_sync_ts) >= 3.0:
+                    self._last_db_sync_ts = now_sync
+                    self._sync_db(placed)
             except Exception:
                 pass
         except Exception as exc:
             logger.debug("[%s] 多bot emit 失败：%s", self.task_id, exc)
+
+    def _sync_db(self, placed: int) -> None:
+        if not self._persist:
+            return
+        if self._placed_dirty:
+            dirty = self._placed_dirty
+            self._placed_dirty = []
+            try:
+                from vmtools_next.core.map_art.store import MapArtStore
+                bot_id = self._workers_spec[0]["bot_id"] if self._workers_spec else ""
+                norm_dirty = [
+                    (int(item[0]), int(item[1]), int(item[2]),
+                     str(item[3]) if len(item) > 3 else self._target_block_by_key.get((int(item[0]), int(item[1]), int(item[2])), "placed"))
+                    for item in dirty
+                ]
+                MapArtStore(self.task_id).flush_placed(norm_dirty, bot_id)
+            except Exception:
+                pass
+        try:
+            from vmtools_next.data.db import get_session_factory
+            from vmtools_next.data.models.build_map_art import MapArtTask
+            Session = get_session_factory()
+            s = Session()
+            try:
+                t = s.query(MapArtTask).filter(MapArtTask.task_id == self.task_id).first()
+                if t is not None:
+                    t.placed_blocks = int(placed or 0)
+                    s.commit()
+            finally:
+                s.close()
+        except Exception:
+            pass
 
     async def _final_verify(self) -> tuple:
         """用任一在线 bot 对每个小区做世界真值批量复核，返回 (placed, total, mismatches)。"""
@@ -3611,6 +4319,8 @@ class MapArtMultiStripCoordinator:
         self._completed = True
         self._stop.set()
         placed, total, mism = await self._final_verify()
+        if placed == 0 and self._done_cache:
+            placed = min(total, len(self._done_cache))
         true_complete = (placed >= total) and total > 0
         if final_status == "completed" and not true_complete:
             final_status = "failed"
@@ -3636,6 +4346,13 @@ class MapArtMultiStripCoordinator:
                             t.completed_at = now
                             if reason:
                                 t.error_message = reason
+                            if self._done_cache:
+                                rows = s.query(MapArtBlockState).filter(
+                                    MapArtBlockState.task_id == self.task_id).all()
+                                for r in rows:
+                                    if (r.x, r.y, r.z) in self._done_cache:
+                                        r.placed = True
+                                        r.verified = True
                         s.commit()
                 finally:
                     s.close()
@@ -3660,6 +4377,12 @@ class MapArtMultiStripCoordinator:
             "info" if final_status == "completed" else "warn",
             f"多 bot strip 终态：{final_status} {reason}（真实 {placed}/{total}，{len(self._workers_spec)} bot，"
             f"速率 {rate:.2f} 块/s）")
+        try:
+            if self.plugin is not None and hasattr(self.plugin, "unbind_task"):
+                for w in self._workers_spec:
+                    self.plugin.unbind_task(w["bot_id"])
+        except Exception:
+            pass
         try:
             from vmtools_next.core.task_scheduler import get_task_scheduler
             sched = get_task_scheduler()

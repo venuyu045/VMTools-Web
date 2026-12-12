@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from vmtools_next.core import dispatch_contract as _dc
+from vmtools_next.core.dispatch_contract import Band
 
 STACK_SIZE = 64
 # 背包主背包可用槽位（36×64）；留 4~6 槽给手持/工具/食物等非方块物品。

@@ -324,7 +324,16 @@ class _AsyncServer:
 # ── loguru ────────────────────────────────────────────────
 
 class _Logger:
-    """所有方法调用都是 no-op，返回 None。"""
+    """所有方法调用都是 no-op；bind/opt 返回自身，日志方法返回 None。"""
+
+    def bind(self, *args, **kwargs):
+        return self
+
+    def opt(self, *args, **kwargs):
+        return self
+
+    def contextualize(self, *args, **kwargs):
+        return contextlib.nullcontext()
 
     def __getattr__(self, item):
         def _f(*args, **kwargs):

@@ -6,9 +6,11 @@
       <el-radio-group v-model="detailMode" size="small" class="log-mode">
         <el-radio-button :value="false">简略</el-radio-button>
         <el-radio-button :value="true">详细</el-radio-button>
+        <el-radio-button value="warn">仅告警/错误</el-radio-button>
       </el-radio-group>
-      <span class="log-toolbar-label">详细模式显示所有操作（含 debug）</span>
-      <el-button size="small" text type="danger" class="log-clear" @click="clearLog">清空</el-button>
+      <span class="log-toolbar-label">共 {{ filteredLogs.length }} 条</span>
+      <el-button size="small" text class="log-clear" @click="copyLog">复制</el-button>
+      <el-button size="small" text type="danger" @click="clearLog">清空</el-button>
     </div>
     <!-- 2026-08-19：per-bot 独立日志窗口 —— 全部（全局事件流）/ 各Bot 独立终端 -->
     <div class="log-bot-filter">
@@ -22,7 +24,7 @@
       </el-radio-group>
     </div>
     <div ref="logBody" class="log-body">
-      <div v-for="(entry, i) in filteredLogs" :key="i" class="log-line" :class="`log-${entry.level || 'info'}`">
+      <div v-for="(entry, i) in filteredLogs" :key="`${entry.ts || ''}-${i}`" class="log-line" :class="`log-${entry.level || 'info'}`">
         <span class="log-time mono">{{ formatTime(entry.ts) }}</span>
         <span class="log-bot">{{ entry.bot_name || entry.bot_id }}</span>
         <span class="log-msg">{{ entry.message }}</span>
@@ -37,20 +39,19 @@ import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useSocketIO } from '@/composables/useSocketIO'
 import { mapArtApi } from '@/api/mapArt'
 
+import { ElMessage } from 'element-plus'
+
 /**
  * 实时日志终端（2026-08-14）：
  * 材料列表下方，实时反馈「什么时间、哪个 bot、在做什么」——补货（缺少材料→传送→
  * 寻路→开箱→取货→返回）、建造、食物、错误，颜色区分 info/warn/error。
- * 双通道：socket build_log/build_log_history 实时推送 + REST /logs 每 3s 轮询兜底
- * （防 socket 事件丢失/浏览器缓存导致终端空白）。
- * 双模式（2026-08-14）：简略=只显示 info/warn/error；详细=全部含 debug（所有操作细节）。
  */
-const props = defineProps<{ taskId: string }>()
-const { on: sockOn, off: sockOff, connect: sockConnect } = useSocketIO()
+const props = defineProps<{ taskId: string; status?: string }>()
+const { on: sockOn, off: sockOff, connect: sockConnect, isConnected: sockConnected } = useSocketIO()
 
 const logs = ref<any[]>([])
 const autoScroll = ref(true)
-const detailMode = ref(false)
+const detailMode = ref<boolean | 'warn'>(false)
 const logBody = ref<HTMLElement>()
 // 2026-08-19：per-bot 日志筛选（'' = 全部/全局事件流）
 const selectedBot = ref('')
@@ -77,6 +78,7 @@ const filteredLogs = computed(() => {
   if (selectedBot.value) {
     list = list.filter((l: any) => (l.bot_id || l.bot_name) === selectedBot.value)
   }
+  if (detailMode.value === 'warn') return list.filter((l: any) => l.level === 'warn' || l.level === 'error')
   if (detailMode.value) return list
   return list.filter((l: any) => l.level !== 'debug')
 })
@@ -137,9 +139,23 @@ function clearLog() {
   logs.value = []
 }
 
-/** REST 轮询兜底：每 3s 拉取后端日志缓冲，增量追加（按 ts+message 去重） */
-async function pollLogs() {
+async function copyLog() {
+  const txt = filteredLogs.value
+    .map((e: any) => `[${formatTime(e.ts)}] [${e.bot_name || e.bot_id || 'SYS'}] ${e.message}`)
+    .join('\n')
+  try {
+    await navigator.clipboard.writeText(txt)
+    ElMessage.success('已复制日志')
+  } catch {
+    ElMessage.warning('剪贴板不可用')
+  }
+}
+
+/** REST 轮询兜底：终态停轮询；Socket 已连接时跳过常规轮询 */
+async function pollLogs(force = false) {
   if (!props.taskId) return
+  if (!force && ['completed', 'failed', 'cancelled'].includes(props.status || '')) return
+  if (!force && sockConnected() && logs.value.length > 0) return
   try {
     const { data } = await mapArtApi.getLogs(props.taskId)
     const remote = (data.logs || []) as any[]
@@ -168,9 +184,9 @@ onMounted(() => {
   sockOn('build_log', onLog)
   sockOn('build_log_history', onLogHistory)
   sockOn('build_alert', onBuildAlert)
-  // REST 轮询兜底（3s）
-  pollTimer = window.setInterval(pollLogs, 3000)
-  pollLogs()
+  // REST 轮询兜底（仅断线/空日志时拉取）
+  pollTimer = window.setInterval(() => pollLogs(false), 3000)
+  pollLogs(true)
 })
 
 onUnmounted(() => {

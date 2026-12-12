@@ -25,6 +25,13 @@
 
 const { positionKey, normId, isFallingBlockName, isStairBlock, resolvePlacement } = require('./schematic');
 
+// 安全 Vec3 构造：测试/无 node_modules 环境下优雅退化为普通 {x, y, z}，避免热路径反复 require('vec3')
+let _Vec3 = null;
+try { _Vec3 = require('vec3').Vec3 || require('vec3'); } catch (e) { _Vec3 = null; }
+function makeVec3(x, y, z) {
+  return _Vec3 ? new _Vec3(x, y, z) : { x, y, z };
+}
+
 /** 默认配置（可被 loadJob/start 传入的 config 覆盖） */
 const DEFAULT_OPTIONS = {
   // 放置半径（格，欧氏距离；服务器交互距离约 4.5，默认 4.5 用满可达范围）
@@ -266,6 +273,10 @@ class PrinterEngine {
     this.remaining = new Map();
     /** @type {Map<string, Set<string>>} 分区索引：'sx,sy,sz' -> Set<key> */
     this._sectionIndex = new Map();
+    /** @type {Set<number>} 已存在的区块段 Y（y >> 4），加速条带分块查询 */
+    this._activeSectionYs = new Set();
+    /** @type {Array<{x:number,y:number,z:number,block:string}>} 最近已完成放置队列（供 Python 增量同步画布/DB） */
+    this._placedQueue = [];
     /** @type {Map<string, number>} 单格冷却 key -> untilMs */
     this._cooldowns = new Map();
     /** @type {Map<string, number>} 材料整组冷却 item -> untilMs */
@@ -295,6 +306,8 @@ class PrinterEngine {
     // 停滞超时检测：进度签名（done+skipped+failed）与最后一次变化的时间
     this._stallSig = -1;
     this._stallRefAt = 0;
+    this._pausedAt = 0;
+    this._tickCount = 0;
     this._standFallbackWarned = false;
     // 主循环是否在运行。避免用「Promise 是否 settled」判断（Node 无法直接查），
     // 修复「第一次任务完成后 _loopPromise 未置空 → 第二次 start 不再启动循环 → done 永远 0」。
@@ -324,6 +337,8 @@ class PrinterEngine {
 
     this.remaining.clear();
     this._sectionIndex.clear();
+    this._activeSectionYs.clear();
+    this._placedQueue = [];
     this._cooldowns.clear();
     this._itemCooldowns.clear();
     this._failCount.clear();
@@ -387,6 +402,12 @@ class PrinterEngine {
   pause() {
     if (this.state === 'running') {
       this.state = 'paused';
+      this._pausedAt = Date.now();
+      try {
+        if (this.bot && this.bot.pathfinder && typeof this.bot.pathfinder.stop === 'function') {
+          this.bot.pathfinder.stop();
+        }
+      } catch (e) { /* ignore */ }
       this._emitProgress(true);
     }
     return this.getStatus();
@@ -394,11 +415,53 @@ class PrinterEngine {
 
   resume() {
     if (this.state === 'paused') {
+      const now = Date.now();
       this.state = 'running';
-      if (!this._loopPromise || this._isLoopDead()) this._loopPromise = this._runLoop();
+      // 暂停期间（补货/睡觉/死亡恢复）不计入停滞超时；若已进入恢复，重置停滞基准防瞬间误判 failed
+      if (this._pausedAt > 0) {
+        const pausedDur = Math.max(0, now - this._pausedAt);
+        this._stallRefAt = Math.min(now, (this._stallRefAt || now) + pausedDur);
+        this._pausedAt = 0;
+      } else {
+        this._stallRefAt = now;
+      }
+      if (!this._loopRunning) {
+        this._loopRunning = true;
+        this._loopPromise = this.opts.stripSweep ? this._runStripLoop() : this._runLoop();
+      }
       this._emitProgress(true);
     }
     return this.getStatus();
+  }
+
+  /** 取出并清空最近已确认放置的格子增量队列（O(delta)，供上层实时同步 2D 画布与 DB） */
+  drainPlaced(limit = 5000) {
+    if (!this._placedQueue.length) return [];
+    const n = Math.max(1, Number(limit) || 5000);
+    if (this._placedQueue.length <= n) {
+      const out = this._placedQueue;
+      this._placedQueue = [];
+      return out;
+    }
+    return this._placedQueue.splice(0, n);
+  }
+
+  /** 清除缺失材料缓存与冷却（上层补货完成后调用，立即恢复尝试该材料） */
+  clearMissing(items = null) {
+    if (!items || !Array.isArray(items) || !items.length) {
+      this.missing.clear();
+      this._itemCooldowns.clear();
+      return;
+    }
+    for (const raw of items) {
+      const k = normId(raw);
+      for (const mk of Array.from(this.missing.keys())) {
+        if (normId(mk) === k) this.missing.delete(mk);
+      }
+      for (const ck of Array.from(this._itemCooldowns.keys())) {
+        if (normId(ck) === k) this._itemCooldowns.delete(ck);
+      }
+    }
   }
 
   /** 停止（异步等待循环退出） */
@@ -407,6 +470,11 @@ class PrinterEngine {
     if (this.state === 'running' || this.state === 'paused' || this.state === 'reconciling') {
       this.state = 'stopped';
     }
+    try {
+      if (this.bot && this.bot.pathfinder && typeof this.bot.pathfinder.stop === 'function') {
+        this.bot.pathfinder.stop();
+      }
+    } catch (e) { /* ignore */ }
     if (this._loopPromise) {
       try { await this._loopPromise; } catch (e) { /* ignore */ }
       this._loopPromise = null;
@@ -572,13 +640,29 @@ class PrinterEngine {
       : { x: walkCoord, y, z: bandCoord };
   }
 
-  /** 本带内尚未放置的目标（按分带/行走轴闭区间 + 同放置层过滤）。 */
+  /** 本带内尚未放置的目标（用 _sectionIndex 按区块区间筛选，避免 O(总图) 全表扫描）。 */
   _stripTargetsInBand(band) {
     const out = [];
-    for (const t of this.remaining.values()) {
-      const bc = band.bandAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
-      const wc = band.walkAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
-      if (bc >= band.bandLo && bc <= band.bandHi && wc >= band.walkLo && wc <= band.walkHi) out.push(t);
+    const xLo = band.bandAxis === 'x' ? band.bandLo : band.walkLo;
+    const xHi = band.bandAxis === 'x' ? band.bandHi : band.walkHi;
+    const zLo = band.bandAxis === 'z' ? band.bandLo : band.walkLo;
+    const zHi = band.bandAxis === 'z' ? band.bandHi : band.walkHi;
+    const sx0 = xLo >> 4, sx1 = xHi >> 4;
+    const sz0 = zLo >> 4, sz1 = zHi >> 4;
+    for (const sy of this._activeSectionYs) {
+      for (let sx = sx0; sx <= sx1; sx++) {
+        for (let sz = sz0; sz <= sz1; sz++) {
+          const set = this._sectionIndex.get(`${sx},${sy},${sz}`);
+          if (!set || !set.size) continue;
+          for (const key of set) {
+            const t = this.remaining.get(key);
+            if (!t) continue;
+            const bc = band.bandAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
+            const wc = band.walkAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
+            if (bc >= band.bandLo && bc <= band.bandHi && wc >= band.walkLo && wc <= band.walkHi) out.push(t);
+          }
+        }
+      }
     }
     return out;
   }
@@ -620,9 +704,25 @@ class PrinterEngine {
     const dir = band.direction;
     const step = this._stripAdvanceStep();
     const startWalk = dir > 0 ? band.walkLo - 1 : band.walkHi + 1;
-    // 摆到带中线起点（带外一格，避免起始即站在待放格上）
-    await this._stripMoveTo(this._stripWorld(band, band.center, startWalk, standY), this.opts.stripMoveTimeoutMs);
-    let curWalk = startWalk;
+    // 摆到带中线起点（带外一格，避免起始即站在待放格上）；若起点不可达则尝试带内首个目标对应行走坐标
+    let entered = await this._stripMoveTo(this._stripWorld(band, band.center, startWalk, standY), this.opts.stripMoveTimeoutMs);
+    if (!entered) {
+      const firstList = this._stripTargetsInBand(band);
+      if (firstList.length) {
+        const ft = firstList[0];
+        const fw = band.walkAxis === 'x' ? Math.floor(ft.x) : Math.floor(ft.z);
+        entered = await this._stripMoveTo(this._stripWorld(band, band.center, fw, standY), this.opts.stripMoveTimeoutMs);
+      }
+    }
+    const posInit = this.bot && this.bot.entity && this.bot.entity.position;
+    let curWalk = posInit
+      ? (band.walkAxis === 'x' ? Math.round(posInit.x) : Math.round(posInit.z))
+      : startWalk;
+    if (!entered && posInit) {
+      // 如果起跳移动失败但 bot 离起点很远，仍保留期望基准以便推进步测距
+      const wDist = Math.abs(curWalk - startWalk);
+      if (wDist > 64) curWalk = startWalk;
+    }
     let stagnant = 0;
     let iter = 0;
     while (!this._stopRequested) {
@@ -643,9 +743,12 @@ class PrinterEngine {
       if (dir > 0) nextWalk = Math.min(nextWalk, band.walkHi);
       else nextWalk = Math.max(nextWalk, band.walkLo);
       const wp = this._stripWorld(band, band.center, nextWalk, standY);
-      const before = { x: this.bot.entity.position.x, z: this.bot.entity.position.z };
+      const beforePos = this.bot && this.bot.entity && this.bot.entity.position;
+      if (!beforePos) { await sleep(150); continue; }
+      const before = { x: beforePos.x, z: beforePos.z };
       const ok = await this._stripMoveTo(wp, this.opts.stripMoveTimeoutMs);
-      const after = this.bot.entity.position;
+      const after = this.bot && this.bot.entity && this.bot.entity.position;
+      if (!after) { await sleep(150); continue; }
       curWalk = band.walkAxis === 'x' ? Math.round(after.x) : Math.round(after.z);
       const moved = Math.hypot(after.x - before.x, after.z - before.z);
       if (!ok && moved < 0.5) { if (stagnant++ >= 1) break; } else stagnant = 0;
@@ -672,7 +775,8 @@ class PrinterEngine {
     for (const t of left) {
       if (this._stopRequested || this.state !== 'running') break;
       if (!this.remaining.has(t.key)) continue;
-      const p = this.bot.entity.position;
+      const p = this.bot && this.bot.entity && this.bot.entity.position;
+      if (!p) break;
       const dx = t.x + 0.5 - p.x, dy = t.y + 0.5 - p.y, dz = t.z + 0.5 - p.z;
       if (Math.sqrt(dx * dx + dy * dy + dz * dz) > (this.opts.range || 4.5)) {
         if (moveBudget-- <= 0) break;
@@ -693,12 +797,16 @@ class PrinterEngine {
       if (!this.strips || !this.strips.length) this._recomputeStrips();
       for (const band of this.strips) {
         if (this._stopRequested) break;
-        while (this.state === 'paused' && !this._stopRequested) await sleep(100);
+        while ((this.state === 'paused' || !this.bot || !this.bot.entity) && !this._stopRequested) {
+          this._stallRefAt = Date.now();
+          await sleep(100);
+        }
         if (this.state !== 'running') break;
         await this._stripSweepBand(band);
         this._emitProgress(true);
       }
       // 残差补放：所有带扫完后仍剩的目标，用最近邻爬行兜底（有移动原语时）
+      this._stallRefAt = Date.now();
       let guard = 0;
       while (!this._stopRequested && this.state === 'running' && this.remaining.size > 0 && guard++ < 1200) {
         const n = await this._tick();
@@ -732,7 +840,11 @@ class PrinterEngine {
       this._stallSig = this._progressSig();
       this._stallRefAt = Date.now();
       while (!this._stopRequested) {
-        if (this.state === 'paused') { await sleep(100); continue; }
+        if (this.state === 'paused' || !this.bot || !this.bot.entity) {
+          this._stallRefAt = Date.now();
+          await sleep(100);
+          continue;
+        }
         if (this.state !== 'running') break;
 
         let placed = 0;
@@ -945,12 +1057,12 @@ class PrinterEngine {
     if (this.opts.fastLook && chunk.length && this.bot && typeof this.bot.lookAt === 'function'
         && chunk.every((c) => !isStairBlock(c.target.block))) {
       try {
-        const Vec3 = require('vec3');
         let cx = 0, cy = 0, cz = 0;
         for (const c of chunk) { cx += c.target.x + 0.5; cy += c.target.y + 0.5; cz += c.target.z + 0.5; }
-        await this.bot.lookAt(new Vec3(cx / chunk.length, cy / chunk.length, cz / chunk.length), true);
-        // 让 force look 的旋转包先 flush 一帧，再发本批 block_place（否则首批可能用旧朝向被拒）
-        await sleep(40);
+        await this.bot.lookAt(makeVec3(cx / chunk.length, cy / chunk.length, cz / chunk.length), true);
+        // 让 force look 的旋转包先 flush 一帧再发包；fastLookSettleMs 默认 15ms（旧 40ms），减少批间空等
+        const settleMs = this.opts.fastLookSettleMs == null ? 15 : Math.max(0, this.opts.fastLookSettleMs | 0);
+        if (settleMs > 0) await sleep(settleMs);
       } catch (e) { /* ignore */ }
     }
     for (const cand of chunk) {
@@ -1044,17 +1156,24 @@ class PrinterEngine {
     const minSY = Math.floor((py - r) / 16), maxSY = Math.floor((py + r) / 16);
     const minSZ = Math.floor((pz - r) / 16), maxSZ = Math.floor((pz + r) / 16);
 
+    // 定期清理已过期的单格/材料冷却，防长跑数小时 Map 体积无界膨胀
+    if ((++this._tickCount % 500) === 0) {
+      for (const [ck, until] of this._cooldowns) { if (until <= now) this._cooldowns.delete(ck); }
+      for (const [ik, until] of this._itemCooldowns) { if (until <= now) this._itemCooldowns.delete(ik); }
+    }
+
     const out = [];
     for (let sx = minSX; sx <= maxSX; sx++) {
       for (let sy = minSY; sy <= maxSY; sy++) {
         for (let sz = minSZ; sz <= maxSZ; sz++) {
           const set = this._sectionIndex.get(`${sx},${sy},${sz}`);
-          if (!set) continue;
-          for (const key of Array.from(set)) {
+          if (!set || set.size === 0) continue;
+          let stale = null;
+          for (const key of set) {
             const t = this.remaining.get(key);
-            if (!t) { set.delete(key); continue; }
+            if (!t) { (stale || (stale = [])).push(key); continue; }
             // 跳过指定方块（对应 mod PRINT_SKIP）：命中即标记 skipped，不放置、不算失败
-            if (this._isSkippedBlock(t.block)) { this._markSkipped(key); continue; }
+            if (this._isSkippedBlock(t.block)) { (stale || (stale = [])).push(key); this._markSkipped(key); continue; }
             // 单格冷却
             const cd = this._cooldowns.get(key);
             if (cd && now < cd) continue;
@@ -1073,6 +1192,7 @@ class PrinterEngine {
             }
             out.push({ target: t, dist, item: t.item });
           }
+          if (stale) for (const k of stale) set.delete(k);
         }
       }
     }
@@ -1406,7 +1526,8 @@ class PrinterEngine {
   // ────────────────────────────── 自动靠近（启发式） ──────────────────────────────
 
   async _advance() {
-    const pos = this.bot.entity.position;
+    const pos = this.bot && this.bot.entity && this.bot.entity.position;
+    if (!pos) return;
     // 最近（3D 距离）的未完成目标
     let best = null, bestD = Infinity;
     for (const t of this.remaining.values()) {
@@ -1500,8 +1621,7 @@ class PrinterEngine {
       if (this.io.readBlock) {
         blk = this.io.readBlock(x, y, z);
       } else if (this.bot && typeof this.bot.blockAt === 'function') {
-        const Vec3 = require('vec3');
-        blk = this.bot.blockAt(new Vec3(x, y, z));
+        blk = this.bot.blockAt(makeVec3(x, y, z));
       }
       if (!blk) return { name: 'air', props: {} };
       let props = {};
@@ -1578,7 +1698,9 @@ class PrinterEngine {
   }
 
   _indexAdd(t) {
-    const sk = this._sectionKey(t.x, t.y, t.z);
+    const sy = t.y >> 4;
+    this._activeSectionYs.add(sy);
+    const sk = `${t.x >> 4},${sy},${t.z >> 4}`;
     let set = this._sectionIndex.get(sk);
     if (!set) { set = new Set(); this._sectionIndex.set(sk, set); }
     set.add(t.key);
@@ -1599,6 +1721,9 @@ class PrinterEngine {
     this._cooldowns.delete(key);
     this._stateMismatch.delete(key);
     this.doneCount++;
+    if (this._placedQueue.length < 100000) {
+      this._placedQueue.push({ x: t.x, y: t.y, z: t.z, block: t.block });
+    }
     this._noteBandKey(key);
   }
 

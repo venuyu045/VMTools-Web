@@ -20,7 +20,6 @@
 
 const { PrinterJob, normId } = require('../printer/schematic');
 const { PrinterEngine } = require('../printer/printer_engine');
-const { Vec3 } = require('vec3');
 
 /**
  * @param {import('mineflayer').Bot} bot
@@ -120,9 +119,8 @@ function createPrinterHandlers(bot, deps = {}) {
     return {
       placeBlock: async (params) => {
         if (!blockHandlers || !blockHandlers.place_block) return { success: false, error: 'place_block 不可用' };
-        // 打印机：禁止本地伪造方块（force_local=false），让引擎 verify 读服务器真实同步状态，
-        // 避免「服务器没放上却被本地标记成已放」的假成功（实机验证 2026-12-09）。
-        return await blockHandlers.place_block({ ...params, force_local: false });
+        // 打印机：禁止本地伪造方块（force_local=false），跳过已加载区块的 1.5s 参考重等（retry_wait_ms=0）。
+        return await blockHandlers.place_block({ retry_wait_ms: 0, ...params, force_local: false });
       },
       digBlock: async (params) => {
         if (!blockHandlers || !blockHandlers.dig_block) return { success: false, error: 'dig_block 不可用' };
@@ -130,7 +128,7 @@ function createPrinterHandlers(bot, deps = {}) {
       },
       selectItem: async (itemType) => {
         if (!inventoryHandlers || !inventoryHandlers.select_hotbar_item) return { success: false, error: 'select_hotbar_item 不可用' };
-        return await inventoryHandlers.select_hotbar_item({ item_type: itemType });
+        return await inventoryHandlers.select_hotbar_item({ item_type: itemType, fast_fail: true });
       },
       getHeldItemName: () => (bot.heldItem ? bot.heldItem.name : null),
       moveTo: async (params) => {
@@ -261,8 +259,23 @@ function createPrinterHandlers(bot, deps = {}) {
     return { success: true, status };
   }
 
-  function printer_status() {
+  function printer_status(params = {}) {
     if (!engine) return { success: true, status: null };
+    const status = engine.getStatus();
+    if (params && params.drain_placed) {
+      status.placed_cells = engine.drainPlaced(params.drain_limit || 5000);
+    }
+    return { success: true, status };
+  }
+
+  function printer_drain_placed(params = {}) {
+    if (!engine) return { success: true, placed: [] };
+    return { success: true, placed: engine.drainPlaced(params.limit || 5000) };
+  }
+
+  function printer_clear_missing(params = {}) {
+    if (!engine) return { success: false, error: '无活动引擎' };
+    engine.clearMissing(params.items || null);
     return { success: true, status: engine.getStatus() };
   }
 
@@ -299,6 +312,8 @@ function createPrinterHandlers(bot, deps = {}) {
       printer_resume,
       printer_stop,
       printer_status,
+      printer_drain_placed,
+      printer_clear_missing,
       printer_config,
       printer_unload,
     },

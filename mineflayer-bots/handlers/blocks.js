@@ -102,7 +102,7 @@ function createBlockHandlers(bot) {
   //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
   //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
   //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false } = {}) {
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, retry_wait_ms = 1500, allow_pad = true } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
@@ -150,28 +150,36 @@ function createBlockHandlers(bot) {
       }
 
       if (!isUsableReference(refBlock)) {
-        // 2026-08-15 修复：参考全失效可能是 chunk 未加载（传送后/跨 chunk 边界，
-        // bot 刚落地 blockAt 读到 null/空气）→ 等 1.5s 重读一次（chunk 加载中），
-        // 仍失效才走垫块兜底。
-        await new Promise(r => setTimeout(r, 1500));
-        refBlock = bot.blockAt(refPos);
-        if (!isUsableReference(refBlock)) {
-          // 重扫候选面（chunk 加载后可能已有参考）
-          let chosen = null;
-          let fallback = null;
-          for (const f of CANDIDATE_FACES) {
-            const fv = FACE_VECTORS[f];
-            const rp = pos.minus(fv);
-            const rb = bot.blockAt(rp);
-            if (!isUsableReference(rb)) continue;
-            if (!fallback) fallback = { fv, rp, rb };
-            if (!isInteractiveBlock(rb)) { chosen = { fv, rp, rb }; break; }
-          }
-          const finalRef = chosen || fallback;
-          if (finalRef) {
-            faceVec = finalRef.fv;
-            refPos = finalRef.rp;
-            refBlock = finalRef.rb;
+        // 2026-08-15 修复：参考全失效可能是 chunk 未加载（传送后/跨 chunk 边界）。
+        // 2026-12-13 优化：若目标所在 chunk 已加载且调用方指定 retry_wait_ms <= 0，
+        // 立即跳过 1.5s 睡眠（打印机高频流水线不能为已加载区块的空参考白等 1.5s）。
+        const refChunkLoaded = (() => {
+          try {
+            return !!(bot.world && typeof bot.world.hasChunk === 'function'
+              && bot.world.hasChunk(Math.floor(refPos.x / 16), Math.floor(refPos.z / 16)));
+          } catch (e) { return false; }
+        })();
+        const effectiveWait = (!refChunkLoaded || retry_wait_ms > 0) ? Math.max(0, Number(retry_wait_ms) || 0) : 0;
+        if (effectiveWait > 0 && !(refChunkLoaded && retry_wait_ms === 0)) {
+          await new Promise(r => setTimeout(r, effectiveWait));
+          refBlock = bot.blockAt(refPos);
+          if (!isUsableReference(refBlock)) {
+            let chosen = null;
+            let fallback = null;
+            for (const f of CANDIDATE_FACES) {
+              const fv = FACE_VECTORS[f];
+              const rp = pos.minus(fv);
+              const rb = bot.blockAt(rp);
+              if (!isUsableReference(rb)) continue;
+              if (!fallback) fallback = { fv, rp, rb };
+              if (!isInteractiveBlock(rb)) { chosen = { fv, rp, rb }; break; }
+            }
+            const finalRef = chosen || fallback;
+            if (finalRef) {
+              faceVec = finalRef.fv;
+              refPos = finalRef.rp;
+              refBlock = finalRef.rb;
+            }
           }
         }
       }
@@ -198,7 +206,9 @@ function createBlockHandlers(bot) {
               // 经 Via 服务器放置成功但客户端可能收不到块更新，waitForUpdate 5s 必超时误判失败）
               await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
               if (force_local) await forceLocalBlock(pos, bot.heldItem);
-              console.log(`[place-diag] trust_down OK placed ${x},${y},${z}`);
+              if (process.env.VMT_PLACE_DIAG === '1') {
+                console.log(`[place-diag] trust_down OK placed ${x},${y},${z}`);
+              }
               return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face: 'DOWN' };
             }
           } catch (e) { /* trust_down 放置失败 → 走垫块 */ }
@@ -214,6 +224,9 @@ function createBlockHandlers(bot) {
             return { success: false, error: `垫块后仍无参考（${pos}）` };
           }
         } else {
+          if (!allow_pad) {
+            return { success: false, no_reference: true, error: `No reference block near ${pos}` };
+          }
           // 2026-08-15 修复「No reference block near」：目标方块周围全是空气
           // （地图画建在平台边缘/悬空处，目标正下方无地面支撑）——参考面全失效。
           // 用背包方块先垫到目标正下方（参考 = bot 脚下/附近的相邻实心方块），
@@ -242,15 +255,19 @@ function createBlockHandlers(bot) {
       //    mineflayer 的 placeBlock 会 waitForUpdate 5s，经 Via 服务器放置成功但
       //    客户端收不到 blockUpdate → 必超时抛错误判失败。发出即成功（信任服务器），
       //    forceLocalBlock 本地标记供 verify/A* 读取。
-      try {
-        const bp = bot.entity?.position;
-        console.log(`[place-diag] target=(${x},${y},${z}) ref=${refBlock.name || '?'}@(${refPos.x},${refPos.y},${refPos.z}) face=${faceVec} held=${bot.heldItem.name}x${bot.heldItem.count} botPos=(${bp ? bp.x.toFixed(2) : '?'},${bp ? bp.y.toFixed(2) : '?'},${bp ? bp.z.toFixed(2) : '?'}) ground=${bot.entity?.onGround}`);
-      } catch (e) { /* 日志失败忽略 */ }
+      if (process.env.VMT_PLACE_DIAG === '1') {
+        try {
+          const bp = bot.entity?.position;
+          console.log(`[place-diag] target=(${x},${y},${z}) ref=${refBlock.name || '?'}@(${refPos.x},${refPos.y},${refPos.z}) face=${faceVec} held=${bot.heldItem.name}x${bot.heldItem.count} botPos=(${bp ? bp.x.toFixed(2) : '?'},${bp ? bp.y.toFixed(2) : '?'},${bp ? bp.z.toFixed(2) : '?'}) ground=${bot.entity?.onGround}`);
+        } catch (e) { /* 日志失败忽略 */ }
+      }
       await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
       // 本地强制同步（服务器已放置，客户端 blockAt 可能未更新）
       // ⚠️ 打印机（force_local=false）不做本地伪造，交给引擎读真实同步状态校验。
       if (force_local) { try { await forceLocalBlock(pos, bot.heldItem); } catch (e) { /* 忽略 */ } }
-      console.log(`[place-diag] OK placed ${x},${y},${z}`);
+      if (process.env.VMT_PLACE_DIAG === '1') {
+        console.log(`[place-diag] OK placed ${x},${y},${z}`);
+      }
       return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face };
     } catch (err) {
       return { success: false, error: err.message };
