@@ -94,6 +94,11 @@ class MapArtStore:
                                 out["supply_config"]["use_item_homes"] = bool(d.get("use_item_homes"))
                             if d.get("warehouse_anchor"):
                                 out["supply_config"]["warehouse_anchor"] = str(d.get("warehouse_anchor"))
+                            # 2026-12-12：任务级建造推进模式 + strip 每区复位方式（透传给协调器）
+                            if d.get("path_mode"):
+                                out["supply_config"]["path_mode"] = str(d.get("path_mode"))
+                            if d.get("strip_reset_mode"):
+                                out["supply_config"]["strip_reset_mode"] = str(d.get("strip_reset_mode"))
                     except Exception:
                         pass
                 # 任务级潜影盒 + 全局仓库（任务级优先）

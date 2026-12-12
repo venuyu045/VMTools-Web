@@ -327,6 +327,11 @@ class SupplyConfigRequest(BaseModel):
     item_commands: dict[str, str] = {}
     # 是否启用逐色自定义指令（True=引擎按 color 取 item_commands 传送）
     use_item_commands: bool = False
+    # 2026-12-12：建造推进模式（任务级）。""/"region"=默认区域前沿爬行（稳）；
+    #   "strip_sweep"=条带扫掠单 Bot R3（快，用 /ehomes 复位，无 /tp 亦可）。
+    path_mode: str = ""
+    # 2026-12-12：strip 每区开工复位方式：""(跟随全局/默认 ehomes) | ehomes | tp | off
+    strip_reset_mode: str = ""
 
 
 class SupplyBoxCoord(BaseModel):
@@ -396,10 +401,12 @@ def _default_supply_config() -> dict:
             "save": getattr(mf, "map_art_supply_save_command", "/esethomes dth") or "/esethomes dth",
             "return": getattr(mf, "map_art_supply_return_command", "/ehomes dth") or "/ehomes dth",
             "return_fixed": getattr(mf, "map_art_supply_fixed_return_command", "/ehomes mapart") or "/ehomes mapart",
+            "path_mode": "",
+            "strip_reset_mode": "",
         }
     except Exception:
         return {"go": "/ehomes mdssj", "save": "/esethomes dth", "return": "/ehomes dth",
-                "return_fixed": "/ehomes mapart"}
+                "return_fixed": "/ehomes mapart", "path_mode": "", "strip_reset_mode": ""}
 
 
 def _parse_supply_config(raw: Optional[str]) -> dict:
@@ -426,6 +433,9 @@ def _parse_supply_config(raw: Optional[str]) -> dict:
                 str(k): str(v) for k, v in (data.get("item_commands") or {}).items()
             } if isinstance(data.get("item_commands"), dict) else {},
             "use_item_commands": bool(data.get("use_item_commands", False)),
+            # 2026-12-12：任务级建造推进模式（""/region/strip_sweep）与 strip 复位方式
+            "path_mode": str(data.get("path_mode") or ""),
+            "strip_reset_mode": str(data.get("strip_reset_mode") or ""),
         }
     except Exception:
         return default
@@ -1298,6 +1308,9 @@ def put_supply_config(task_id: str, data: SupplyConfigRequest, db: Session = Dep
             if v is not None and str(v).strip()
         },
         "use_item_commands": bool(data.use_item_commands),
+        # 2026-12-12：任务级建造推进模式 + strip 每区复位方式（空=跟随全局默认）
+        "path_mode": (data.path_mode or "").strip().lower(),
+        "strip_reset_mode": (data.strip_reset_mode or "").strip().lower(),
     }
     task.supply_config = json.dumps(cfg, ensure_ascii=False)
     db.commit()

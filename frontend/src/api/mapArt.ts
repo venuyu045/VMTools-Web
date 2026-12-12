@@ -315,6 +315,10 @@ export interface SupplyConfigResponse {
   /** 契约新增：可选颜色清单（供映射表单渲染） */
   colors?: SupplyColorMapping[]
   warehouse_anchor?: string
+  /** 2026-12-12：任务级建造推进模式：region(默认) / strip_sweep(单Bot条带扫掠R3) */
+  path_mode?: string
+  /** 2026-12-12：strip 每区复位方式：ehomes(默认) / tp / off */
+  strip_reset_mode?: string
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -483,6 +487,10 @@ export const mapArtApi = {
     item_commands?: Record<string, string>
     /** 契约 §3.3：是否启用自定义每色指令（false 时回退默认 go/save/return） */
     use_item_commands?: boolean
+    /** 2026-12-12：任务级建造推进模式 region / strip_sweep */
+    path_mode?: string
+    /** 2026-12-12：strip 每区复位方式 ehomes / tp / off */
+    strip_reset_mode?: string
   }) {
     return client.put(`/build/map-art/tasks/${taskId}/supply-config`, cfg)
   },

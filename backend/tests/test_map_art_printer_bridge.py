@@ -636,3 +636,87 @@ async def test_multibot_strip_drop_reassign():
         pytest.fail(f"掉线重分配未完成：{len(world)}/1024")
     assert len(world) == 1024, f"在线 bot 应补全 1024，实际 {len(world)}"
     assert coord._final_status == "completed", coord._final_status
+
+
+# ───────────────────────── 2026-12-12：单bot R3 开关 + /ehomes 复位（无 /tp） ─────────────────────────
+class _RecordingClient(FakeClient):
+    """记录 send_chat / move_to 的 FakeClient，用于验证复位指令。"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.chats = []
+
+    async def send_chat(self, msg):
+        self.chats.append(msg)
+        return {"success": True}
+
+
+@pytest.mark.asyncio
+async def test_strip_reset_mode_default_ehomes_and_override():
+    """默认复位方式=ehomes（芒果无 /tp）；任务级 supply_config.strip_reset_mode 可覆盖。"""
+    targets = _flat_targets(8, 8)
+    coord = MapArtSweeperCoordinator(
+        task_id="t-rm", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=_RecordingClient(targets, start=(0, 64, -1)),
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep", supply_config={},
+    )
+    assert coord._strip_reset_mode == "ehomes"
+
+    coord2 = MapArtSweeperCoordinator(
+        task_id="t-rm2", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=_RecordingClient(targets, start=(0, 64, -1)),
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep", supply_config={"strip_reset_mode": "tp"},
+    )
+    assert coord2._strip_reset_mode == "tp"
+
+
+@pytest.mark.asyncio
+async def test_strip_save_anchor_and_region_reset_ehomes():
+    """建开始时 /esethomes dth 存锚点；区复位 /ehomes dth 后寻路到本区西缘。"""
+    targets = _flat_targets(8, 8)
+    client = _RecordingClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-anchor", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=client,
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep",
+        supply_config={"save": "/esethomes dth", "return": "/ehomes dth"},
+    )
+    coord._strip_region_size = 16
+    coord._build_strip_regions()
+    assert coord._regions, "应切出至少一个小区"
+
+    await coord._strip_save_anchor()
+    assert coord._strip_anchor_saved is True
+    assert "/esethomes dth" in client.chats
+
+    reg = coord._regions[0]
+    client.chats.clear()
+    client.moves.clear()
+    await coord._strip_region_reset(reg)
+    assert "/ehomes dth" in client.chats, f"复位应使用 /ehomes dth，实际 {client.chats}"
+    assert client.moves, "复位后应发起前往本区西缘的 move_to"
+    # 目标西缘 x0-2
+    moved_x = client.moves[-1][0]
+    assert moved_x == int(getattr(reg, "x0", 0)) - 2
+
+
+def test_parse_supply_config_carries_path_mode():
+    """任务级 supply_config 的 path_mode / strip_reset_mode 应被解析保留。"""
+    try:
+        from vmtools_next.api.routers.build_map_art import _parse_supply_config
+    except Exception as exc:  # 依赖较重时跳过（不阻断核心单测）
+        pytest.skip(f"router import 不可用：{exc}")
+    import json as _json
+    cfg = _parse_supply_config(_json.dumps({"path_mode": "strip_sweep", "strip_reset_mode": "ehomes"}))
+    assert cfg["path_mode"] == "strip_sweep"
+    assert cfg["strip_reset_mode"] == "ehomes"
+    # 缺省回退空串（= 跟随全局默认 region）
+    cfg2 = _parse_supply_config(_json.dumps({}))
+    assert cfg2["path_mode"] == ""
+    assert cfg2["strip_reset_mode"] == ""

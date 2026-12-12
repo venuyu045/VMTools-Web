@@ -1,5 +1,24 @@
 <template>
   <div class="supply-config-panel">
+    <!-- 2026-12-12：建造推进模式（任务级开关，仅单 Bot） -->
+    <el-card class="panel" header="建造推进模式（单 Bot）">
+      <el-form label-width="130px" size="small" class="cfg-form">
+        <el-form-item label="推进模式">
+          <el-select v-model="cfg.pathMode" style="width: 100%">
+            <el-option value="region" label="默认（区域前沿爬行 · 稳）" />
+            <el-option value="strip_sweep" label="条带扫掠 R3（单 Bot · 快，约 2×）" />
+          </el-select>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" size="small" :loading="savingCfg" @click="saveCfg">保存推进模式</el-button>
+          <span class="cfg-hint">
+            默认 region 稳定；条带扫掠单 Bot R3 更快。每区开工需复位——无 /tp 权限服默认走
+            「建开始时自动 /esethomes dth 存点 → /ehomes dth 复位」，沿用下方「暂存/返回」指令。
+          </span>
+        </el-form-item>
+      </el-form>
+    </el-card>
+
     <!-- 传送指令设置（需求7：三个指令均可自定义 + 2026-08-14 固定返回兜底） -->
     <el-card class="panel" header="补货传送指令（可自定义）">
       <el-form label-width="130px" size="small" class="cfg-form">
@@ -199,7 +218,7 @@ const loading = ref(false)
 const savingCfg = ref(false)
 const savingBoxes = ref(false)
 const items = ref<SupplyItem[]>([])
-const cfg = reactive({ go: '/ehomes mdssj', save: '/esethomes dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart' })
+const cfg = reactive({ go: '/ehomes mdssj', save: '/esethomes dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart', pathMode: 'region' })
 // 2026-08-14：补货潜影盒配置默认折叠（配置一次后基本不用动）
 const boxesCollapsed = ref(true)
 
@@ -368,6 +387,7 @@ async function load() {
     cfg.save = c.save || '/esethomes dth'
     cfg.returnCmd = c.return || '/ehomes dth'
     cfg.returnFixed = c.return_fixed || '/ehomes mapart'
+    cfg.pathMode = c.path_mode || 'region'
     items.value = (boxResp.data?.items || []).map((it: any) => ({
       item_id: it.item_id,
       display_name: it.display_name || '',
@@ -454,10 +474,11 @@ async function saveCfg() {
       save: cfg.save.trim(),
       return: cfg.returnCmd.trim(),
       return_fixed: cfg.returnFixed.trim(),
+      path_mode: cfg.pathMode,
       ...(itemCommands ? { item_commands: itemCommands } : {}),
       ...(useItemCommands != null ? { use_item_commands: useItemCommands } : {}),
     })
-    ElMessage.success('传送指令已保存')
+    ElMessage.success('配置已保存')
   } catch (e) {
     ElMessage.error(errMsg(e, '保存指令失败'))
   } finally {

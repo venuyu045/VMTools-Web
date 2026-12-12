@@ -496,6 +496,22 @@ class MapArtSweeperCoordinator:
         self._strip_region_stats: list = []  # 每区 {index, blocks, done, elapsed_s}
         self._strip_region_moves = 0
 
+        # 2026-12-12：strip 每区开工复位方式。芒果生产无 /tp 权限 → 默认 ehomes：
+        #   建开始时 /esethomes dth 存动态锚点，区切换时 /ehomes dth 传回锚点再寻路到本区起点。
+        #   可选 tp（需 op）/ off（不复位，纯寻路）。任务级 supply_config.strip_reset_mode 优先，
+        #   其次环境变量 VMT_MAPART_STRIP_RESET（默认 ehomes）。
+        try:
+            _reset_cfg = (self._supply_config or {}).get("strip_reset_mode") or ""
+        except Exception:
+            _reset_cfg = ""
+        self._strip_reset_mode = str(_reset_cfg or os.environ.get("VMT_MAPART_STRIP_RESET", "ehomes")).strip().lower()
+        if self._strip_reset_mode == "auto":
+            self._strip_reset_mode = (
+                "tp" if os.environ.get("VMT_MAPART_STRIP_REGION_TP", "0") in ("1", "true", "True") else "ehomes")
+        if self._strip_reset_mode not in ("tp", "ehomes", "off"):
+            self._strip_reset_mode = "ehomes"
+        self._strip_anchor_saved = False
+
         # ══════════════════════════════════════════════════════════════
         # 需求 1.1：S 型带状扫描（X/Z 水平面，严禁用 Y）
         #   bands = plan_bands(targets, radius=R 默认 4, step=2R+1 或 2R 重叠)
@@ -1817,6 +1833,71 @@ class MapArtSweeperCoordinator:
             logger.warning("[%s] 构建 strip 小区失败：%s", self.task_id, exc)
             self._regions = []
 
+    def _strip_staging_point(self):
+        """建造区西侧安全暂存点（用于存 dth 锚点）：(x, y, z)。"""
+        xs = [int(t["x"]) for t in self.targets]
+        ys = [int(t["y"]) for t in self.targets]
+        zs = [int(t["z"]) for t in self.targets]
+        if not xs:
+            return None
+        return (min(xs) - 2, min(ys), (min(zs) + max(zs)) // 2)
+
+    async def _strip_save_anchor(self) -> None:
+        """建开始时把 bot 挪到建造区西侧暂存点并 /esethomes dth 存动态锚点。
+
+        仅 ehomes 复位模式需要；失败不阻断（后续区复位会退化为普通寻路）。
+        """
+        if self._strip_reset_mode != "ehomes" or self._strip_anchor_saved:
+            return
+        pt = self._strip_staging_point()
+        if pt is None:
+            return
+        sx, sy, sz = pt
+        try:
+            await self.client.move_to(int(sx), int(sy), int(sz), max_offset=1, timeout_ms=15000)
+        except Exception as exc:
+            logger.debug("[%s] 暂存点寻路失败（继续存点）：%s", self.task_id, exc)
+            self.activity.push("warn", f"建造锚点暂存点寻路失败（继续在当前位存 dth）：{exc}")
+        cmd = (self._supply_config.get("save") or "/esethomes dth").strip()
+        try:
+            await self.client.send_chat(cmd)
+            await self._sleep(0.5)
+            self._strip_anchor_saved = True
+            self.activity.push("info", f"已保存建造锚点 dth（{cmd}），区切换用 "
+                                       f"{self._supply_config.get('return') or '/ehomes dth'} 复位")
+        except Exception as exc:
+            logger.debug("[%s] 保存 dth 锚点失败（忽略）：%s", self.task_id, exc)
+
+    async def _strip_region_reset(self, reg) -> None:
+        """每区开工复位：tp（op）/ ehomes（默认，传回 dth 锚点再寻路本区西缘）/ off。"""
+        mode = self._strip_reset_mode
+        if mode == "off" or not reg.targets:
+            return
+        _y = int(reg.targets[0]["y"])
+        _cx = int(getattr(reg, "x0", 0)) - 2
+        _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
+        if mode == "tp":
+            try:
+                await self.client.send_chat(f"/tp @s {_cx + 0.5} {_y} {_cz + 0.5}")
+                await self._sleep(1.3)
+            except Exception as exc:
+                logger.debug("[%s] 区#%s tp 复位失败（忽略）：%s", self.task_id, reg.index, exc)
+            return
+        # ehomes：先 /ehomes dth 传回锚点（干净、不在已铺画层上），再寻路到本区西缘
+        if not self._strip_anchor_saved:
+            await self._strip_save_anchor()
+        cmd = (self._supply_config.get("return") or "/ehomes dth").strip()
+        try:
+            await self.client.send_chat(cmd)
+            await self._sleep(1.5)
+            self.activity.push("info", f"区#{reg.index} 复位：{cmd} → 寻路到本区起点")
+        except Exception as exc:
+            logger.debug("[%s] 区#%s ehomes 复位失败（继续寻路）：%s", self.task_id, reg.index, exc)
+        try:
+            await self.client.move_to(int(_cx), int(_y), int(_cz), max_offset=1, timeout_ms=15000)
+        except Exception as exc:
+            logger.debug("[%s] 区#%s 复位寻路失败（忽略）：%s", self.task_id, reg.index, exc)
+
     async def _load_and_start_strip_region(self, reg) -> bool:
         """停止/卸载当前作业 → 下发本区 targets（stripSweep=true）→ 启动引擎。"""
         cfg = dict(self._strip_engine_config)
@@ -1839,18 +1920,12 @@ class MapArtSweeperCoordinator:
             self._strip_cur_region = reg
             self.activity.push(
                 "info", f"区#{reg.index} 开工（{reg.label()}）：strip 扫掠 R={self._strip_band_radius}")
-            # 每区开工前单次 tp 回本区起点平台：干净重置，避免 bot 从上一区（已铺画层）跨区行走
-            # 走失/跌落（大图多区时区域切换是主要不稳定源）。单次 tp（不连发，防 Wrong teleport id）。
-            # 需 op/tp 权限；无权限服会自动失败（忽略），退化为普通 pathfinder 行走。可用环境变量关闭。
+            # 每区开工前复位（2026-12-12：芒果无 /tp，默认走 /ehomes dth 存锚点复位；
+            #   tp 需 op；off 纯寻路）。复位失败不阻断本区（引擎仍会尝试建造）。
             try:
-                if os.environ.get("VMT_MAPART_STRIP_REGION_TP", "1") in ("1", "true", "True"):
-                    _y = int(reg.targets[0]["y"]) if reg.targets else 0
-                    _cx = int(getattr(reg, "x0", 0)) - 2
-                    _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
-                    await self.client.send_chat(f"/tp @s {_cx + 0.5} {_y} {_cz + 0.5}")
-                    await self._sleep(1.3)
+                await self._strip_region_reset(reg)
             except Exception as exc:
-                logger.debug("[%s] 区#%s 开工 tp 复位失败（忽略）：%s", self.task_id, reg.index, exc)
+                logger.debug("[%s] 区#%s 开工复位失败（忽略）：%s", self.task_id, reg.index, exc)
             return True
         except Exception as exc:
             logger.warning("[%s] 区#%s 装载异常：%s", self.task_id, reg.index, exc)
@@ -2012,6 +2087,11 @@ class MapArtSweeperCoordinator:
             self._done_baseline = 0
             base = 0
             total = int(self._task_total or len(self.targets))
+            # 2026-12-12：ehomes 复位模式 → 建开始时先保存 dth 动态锚点（无 /tp 时用于区切换复位）
+            try:
+                await self._strip_save_anchor()
+            except Exception as exc:
+                logger.debug("[%s] strip 锚点保存失败（忽略）：%s", self.task_id, exc)
             for reg in self._regions:
                 if self._stop.is_set():
                     break
@@ -2660,11 +2740,15 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     except Exception as exc:
         logger.warning("[%s] 载入补货/食物配置失败（将仅建造不补货）：%s", task_id, exc)
 
-    # 寻路推进模式：settings 优先 → 环境变量 → 默认 region（保持现有行为）
+    # 寻路推进模式：任务级 supply_config.path_mode 优先 → settings → 环境变量 → 默认 region
     try:
-        path_mode = getattr(settings, "path_mode", None) if settings is not None else None
+        task_path_mode = str((supply_config or {}).get("path_mode") or "").strip().lower()
     except Exception:
-        path_mode = None
+        task_path_mode = ""
+    try:
+        path_mode = task_path_mode or (getattr(settings, "path_mode", None) if settings is not None else None)
+    except Exception:
+        path_mode = task_path_mode or None
     if not path_mode:
         path_mode = os.environ.get("VMT_MAPART_PATH_MODE", "region")
     path_mode = str(path_mode or "region").strip().lower()
