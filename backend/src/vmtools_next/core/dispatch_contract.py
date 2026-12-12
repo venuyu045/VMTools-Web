@@ -18,8 +18,11 @@ class PauseReason:
     PAUSED_BY_USER = "PAUSED_BY_USER"                # 用户手动暂停：恢复时绝不自动重启
     PAUSED_BY_MAINTENANCE = "PAUSED_BY_MAINTENANCE"  # 服务器维护/掉线自动暂停：恢复后自动续建
     PAUSED_BY_DEATH_LOOP = "PAUSED_BY_DEATH_LOOP"    # 连续死亡保护：需人工确认后重启
+    # 环境/维度守卫保护（2026-12-12）：bot 不在建造维度/建造区、且多轮传送复位失败时暂停，
+    # 避免「在主世界反复寻路末地仓库」「在错误维度反复 move_to 建造区坐标」的死循环。
+    PAUSED_BY_ENV_GUARD = "PAUSED_BY_ENV_GUARD"      # 维度/位置守卫失败：需人工确认后重启
 
-    ALL = (PAUSED_BY_USER, PAUSED_BY_MAINTENANCE, PAUSED_BY_DEATH_LOOP)
+    ALL = (PAUSED_BY_USER, PAUSED_BY_MAINTENANCE, PAUSED_BY_DEATH_LOOP, PAUSED_BY_ENV_GUARD)
 
 
 # ──────────────────────────────────────────────────────────────

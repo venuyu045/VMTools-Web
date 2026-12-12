@@ -569,6 +569,8 @@ class MapArtSweeperCoordinator:
         self._death_window_s: float = float(os.environ.get("VMT_MAPART_DEATH_WINDOW_S", "120"))
         self._death_threshold: int = int(os.environ.get("VMT_MAPART_DEATH_THRESHOLD", "3"))
         self._paused_by_death_loop: bool = False
+        # 2026-12-12：环境/维度守卫失败暂停标志（与死亡循环分开，语义不同）
+        self._paused_by_env_guard: bool = False
         self._recover_events: int = 0
         self._checkpoint_interval_s: float = 0.0
         try:
@@ -666,6 +668,11 @@ class MapArtSweeperCoordinator:
     async def _maybe_restock(self, st: dict) -> None:
         """引擎报告缺料时触发一次补货：暂停引擎 → 复用 _do_full_restock → 恢复引擎。"""
         if self._restocking or self._paused_by_user:
+            return
+        # 2026-12-12：补货前确保在建造维度（避免 save dth 存到错误世界 + 补货后回不来）
+        if not await self._ensure_build_dimension("建造中缺料补货前"):
+            self.activity.push("error", "缺料补货前无法回到建造维度，暂停任务")
+            await self._pause_for_env_guard("缺料补货前维度复位失败")
             return
         missing = st.get("missing") or []
         if not missing:
@@ -898,6 +905,11 @@ class MapArtSweeperCoordinator:
 
     async def _ensure_region_restock(self, reg, need: dict) -> bool:
         """小区开工前批量补货（暂停引擎 → BotRuntime.ensure_region_supply → 恢复引擎）。"""
+        # 2026-12-12：补货前确保在建造维度（补货会 save dth / 传送仓库，错误维度会全跑偏）
+        if not await self._ensure_build_dimension(f"区#{reg.index} 补货前"):
+            self.activity.push("error", f"区#{reg.index} 补货前无法回到建造维度")
+            await self._pause_for_env_guard(f"区#{reg.index} 补货前维度复位失败")
+            return False
         rt = self._get_runtime()
         if rt is None:
             self.activity.push("warn", "补货 runtime 不可用，跳过本区补货")
@@ -961,6 +973,11 @@ class MapArtSweeperCoordinator:
             return
         reg = self._current_region()
         if reg is None:
+            return
+        # 2026-12-12：top-up 补货前确保在建造维度
+        if not await self._ensure_build_dimension(f"区#{reg.index} top-up 补货前"):
+            self.activity.push("error", f"区#{reg.index} top-up 补货前无法回到建造维度")
+            await self._pause_for_env_guard(f"区#{reg.index} top-up 补货前维度复位失败")
             return
         if getattr(self, "_region_topups", 0) >= 100:
             return
@@ -1371,32 +1388,56 @@ class MapArtSweeperCoordinator:
             logger.warning("[%s] sweeper death event error: %s", self.task_id, exc)
 
     async def _recover_after_death(self) -> None:
-        """等待重生 → 暂停引擎 → 传送回建造区 → 恢复引擎断点续建。"""
+        """等待复活（校验位置/血量/维度）→ 回建造维度与建造区 → 恢复引擎断点续建。
+
+        2026-12-12 重构（用户反馈「死亡后没查位置/状态/维度」）：
+          - 旧实现只判「位置能读到」就往下走，复活点在末地/异世界也会继续 → 后续跨维度寻路死循环。
+          - 现要求：复活后 pos 非空、血量>0、位置稳定/落地；再校验维度=建造维度；
+            不在则跨维度传送回建造点；仍失败则暂停（PAUSED_BY_ENV_GUARD），绝不死循环。
+        """
         try:
-            await self.client.printer_pause()
-        except Exception:
-            pass
-        self.activity.push("warn", "bot 死亡：已暂停放置，等待重生并传送回建造区")
-        self._recover_events += 1
-        self._report_retries = self._recover_events
-        # 等待重生（最多 60s，位置恢复且可查询即可）
-        for _ in range(120):
-            if self._stop.is_set():
+            try:
+                await self.client.printer_pause()
+            except Exception:
+                pass
+            self.activity.push("warn", "bot 死亡：已暂停放置，等待复活（校验位置/血量/维度）")
+            self._recover_events += 1
+            self._report_retries = self._recover_events
+            env = await self._wait_respawn(60.0)
+            if not env.get("online"):
+                self.activity.push("error", "死亡后 60s 未检测到复活（或无法读取位置），暂停等待人工处理")
+                await self._pause_for_env_guard("死亡后未复活/位置未知")
                 return
-            await self._sleep(0.5)
-            pos = await self._player_pos()
-            if pos is not None:
-                break
-        # 回建造区（优先正常寻路，必要时 /tp 兜底）
-        for _ in range(3):
-            if await self._ensure_in_area():
-                break
-            await self._sleep(1.0)
-        try:
-            await self.client.printer_resume()
-        except Exception:
-            pass
-        self.activity.push("info", "死亡恢复完成，已回到建造区并从断点续建")
+            self.activity.push(
+                "info", f"已复活：维度={env.get('dim')} 位置={env.get('pos')} 血量={env.get('health')}")
+            # 1) 若不在建造维度 → 跨维度传送回建造点
+            if not await self._ensure_build_dimension("死亡复活后"):
+                self.activity.push("error", "死亡复活后无法回到建造维度，暂停等待人工处理")
+                await self._pause_for_env_guard("死亡复活后维度复位失败")
+                return
+            # 2) 回建造区（_ensure_in_area 内含维度守卫 + 坐标复位）
+            moved = False
+            for _ in range(3):
+                if await self._ensure_in_area():
+                    moved = True
+                    break
+                await self._sleep(1.0)
+            if not moved:
+                self.activity.push("error", "死亡复活后多次仍无法回建造区，暂停等待人工处理")
+                await self._pause_for_env_guard("死亡复活后回建造区失败")
+                return
+            # 3) 恢复前再确认维度正确，防传送抖动
+            if not await self._ensure_build_dimension("死亡恢复复位后"):
+                await self._pause_for_env_guard("死亡恢复后维度校验失败")
+                return
+            try:
+                await self.client.printer_resume()
+            except Exception:
+                pass
+            self.activity.push("info", "死亡恢复完成，已回到建造区并从断点续建")
+        except Exception as exc:
+            logger.warning("[%s] recover_after_death error: %s", self.task_id, exc)
+            await self._pause_for_env_guard(f"死亡恢复异常：{exc}")
 
     async def _pause_for_death_loop(self) -> None:
         """死亡循环保护：置 PauseReason.PAUSED_BY_DEATH_LOOP 暂停告警，落库 pause_reason。"""
@@ -1670,6 +1711,9 @@ class MapArtSweeperCoordinator:
     async def _run(self) -> None:
         try:
             await self._sleep(1.2)  # 等引擎完成 reconcile 进入 running
+            # 2026-12-12：建造前环境/维度守卫
+            if not await self._guard_build_env("建造前"):
+                return
             self._last_progress_ts = time.monotonic()
             while not self._stop.is_set():
                 await self._paused.wait()
@@ -1687,7 +1731,8 @@ class MapArtSweeperCoordinator:
                 remaining_n = int(remaining_n) if remaining_n is not None else max(0, total_n - done_n)
 
                 # ── 需求 1/2：刷新位置/扫描带/区域标签/动作 + 击退/越界监测 ──
-                pos, health = await self._player_snapshot()
+                env = await self._player_env()
+                pos, health = env.get("pos"), env.get("health")
                 prev_pos = self._prev_pos
                 jump = 0.0
                 if pos is not None:
@@ -1730,11 +1775,14 @@ class MapArtSweeperCoordinator:
                     self._report_retries = self._recover_events
                 if health is not None:
                     self._last_health = health
-                # 建造区越界监测（需求 2.2）：建造中且在建造区外 → 挂起放置 + 立即回区
+                # 建造区越界监测（需求 2.2）：建造中且在建造区外，或维度不在建造维度 → 挂起放置 + 立即回区
+                wrong_dim = env.get("dim") is not None and env.get("dim") != self._build_world_kind()
                 if state == "running" and not self._restocking and not self._paused_by_user \
-                        and self._region_label not in ("build", "supply"):
+                        and not self._paused_by_env_guard \
+                        and (self._region_label not in ("build", "supply") or wrong_dim):
                     self.activity.push(
-                        "warn", f"Bot 越出建造区（{self._region_label}，坐标 {self._last_xyz}），挂起放置并触发回区")
+                        "warn",
+                        f"Bot 越出建造区/维度（{self._region_label}，dim={env.get('dim')}，坐标 {self._last_xyz}），挂起放置并触发回区")
                     try:
                         await self.client.printer_pause()
                     except Exception:
@@ -1901,6 +1949,11 @@ class MapArtSweeperCoordinator:
     async def _load_and_start_strip_region(self, reg) -> bool:
         """停止/卸载当前作业 → 下发本区 targets（stripSweep=true）→ 启动引擎。"""
         cfg = dict(self._strip_engine_config)
+        # 2026-12-12：每区开工前环境/维度守卫（上一区补货/死亡可能把 bot 留在末地/异世界）
+        if not await self._ensure_build_dimension(f"区#{reg.index} 开工"):
+            self.activity.push("error", f"区#{reg.index} 开工前无法回到建造维度")
+            await self._pause_for_env_guard(f"区#{reg.index} 开工前维度复位失败")
+            return False
         try:
             try:
                 await self.client.printer_unload()
@@ -1961,7 +2014,8 @@ class MapArtSweeperCoordinator:
             st = await self._status()
             state = str(st.get("state") or "").lower()
             done = int(st.get("done") or 0)
-            pos, health = await self._player_snapshot()
+            env = await self._player_env()
+            pos, health = env.get("pos"), env.get("health")
             if pos is not None:
                 self._last_xyz = pos
                 try:
@@ -1976,10 +2030,13 @@ class MapArtSweeperCoordinator:
                 await self._maybe_restock(st)
             except Exception:
                 pass
-            # 越界回区（掉平台/被传走）：仅当明显在建造/补给区外
-            if state == "running" and not self._restocking \
-                    and self._region_label not in ("build", "supply", "unknown"):
-                self.activity.push("warn", f"Bot 越出建造区（{self._region_label}），停止当前作业并回区")
+            # 越界回区（掉平台/被传走）：明显在建造/补给区外，或维度不在建造维度（2026-12-12 加维度判定）
+            wrong_dim = env.get("dim") is not None and env.get("dim") != self._build_world_kind()
+            if state == "running" and not self._restocking and not self._paused_by_env_guard \
+                    and (self._region_label not in ("build", "supply", "unknown") or wrong_dim):
+                self.activity.push(
+                    "warn",
+                    f"Bot 越出建造区/维度（{self._region_label}，dim={env.get('dim')}），停止当前作业并回区")
                 try:
                     await self.client.printer_pause()
                 except Exception:
@@ -2083,6 +2140,9 @@ class MapArtSweeperCoordinator:
         """逐区 strip 扫掠主循环：装载本区 → 轮询终态 → 世界真值复核 → 残差补放 → 下一区。"""
         try:
             await self._sleep(1.0)
+            # 2026-12-12：建造前环境/维度守卫（bot 可能上次补货后留在末地/异世界，先复位再开工）
+            if not await self._guard_build_env("建造前"):
+                return
             self._last_progress_ts = time.monotonic()
             self._done_baseline = 0
             base = 0
@@ -2140,6 +2200,11 @@ class MapArtSweeperCoordinator:
                         self._strip_base_done = base
 
             if self._stop.is_set() and not self._completed:
+                # 2026-12-12：死亡循环/环境守卫已落库 paused，避免被误改判 cancelled/completed
+                if getattr(self, "_paused_by_env_guard", False) \
+                        or getattr(self, "_paused_by_death_loop", False) \
+                        or getattr(self, "_paused_by_user", False):
+                    return
                 await self._finalize(final_status="cancelled", reason="用户停止")
                 return
             await self._finalize(final_status="completed", reason="strip_sweep 逐区完成")
@@ -2245,6 +2310,195 @@ class MapArtSweeperCoordinator:
             logger.debug("[%s] sync db failed: %s", self.task_id, exc)
 
     # ── 移动驱动：Python 前沿爬行 ──
+    # ══════════════════════════════════════════════════════════════
+    # 维度 / 位置 环境守卫（2026-12-12 用户反馈）
+    #   「死亡后没查位置/状态、补货前没查维度、建造前没查位置」→ bot 在错误维度
+    #   （如补货仓库末地）对建造区/仓库坐标反复 move_to，跨维度寻路必然失败 → 死循环。
+    #   这里统一提供：实时读 env（位置/血量/维度/落地）→ 校验 → 跨维度传送复位 → 失败暂停。
+    # ══════════════════════════════════════════════════════════════
+    @staticmethod
+    def _norm_dim(v) -> Optional[str]:
+        """把 mineflayer/配置里的维度值归一化为 overworld / world_nether / world_the_end。"""
+        if not v:
+            return None
+        s = str(v).strip().lower()
+        if s.startswith("minecraft:"):
+            s = s[len("minecraft:"):]
+        mp = {
+            "overworld": "overworld", "world": "overworld",
+            "nether": "world_nether", "the_nether": "world_nether", "world_nether": "world_nether",
+            "end": "world_the_end", "the_end": "world_the_end", "world_the_end": "world_the_end",
+        }
+        return mp.get(s, s)
+
+    def _build_world_kind(self) -> str:
+        """建造维度（归一化）。默认 overworld，可由 settings.build_world 覆盖。"""
+        try:
+            s = getattr(self._settings, "build_world", None) or "overworld"
+        except Exception:
+            s = "overworld"
+        return self._norm_dim(s) or "overworld"
+
+    def _warehouse_dims(self) -> set:
+        """补货仓库维度白名单（归一化）。默认 settings.whitelist_dimensions（末地）。"""
+        try:
+            wl = getattr(self._settings, "whitelist_dimensions", None) or ("world_the_end",)
+        except Exception:
+            wl = ("world_the_end",)
+        out = {self._norm_dim(x) for x in wl if x}
+        try:
+            extra = (self._supply_config or {}).get("warehouse_dimension")
+        except Exception:
+            extra = None
+        if extra:
+            out.add(self._norm_dim(extra))
+        out.discard(None)
+        return out or {"world_the_end"}
+
+    async def _player_env(self) -> dict:
+        """一次读取 bot 实时环境：{pos, health, dim, on_ground, online}。"""
+        try:
+            r = await self.client.get_player_state()
+            d = (r.get("data", r) if isinstance(r, dict) else {}) or {}
+            loc = d.get("location") or {}
+            pos = None
+            if isinstance(loc, dict) and loc.get("x") is not None:
+                pos = (float(loc["x"]), float(loc["y"]), float(loc["z"]))
+            return {
+                "pos": pos,
+                "health": d.get("health"),
+                "dim": self._norm_dim(d.get("dimension")),
+                "on_ground": d.get("is_on_ground"),
+                "online": pos is not None,
+            }
+        except Exception:
+            return {"pos": None, "health": None, "dim": None, "on_ground": None, "online": False}
+
+    async def _wait_respawn(self, timeout_s: float = 60.0) -> dict:
+        """轮询等待「复活并稳定」：pos 非空、血量>0、位置连续稳定或已落地。返回最后一次 env。"""
+        t0 = time.monotonic()
+        last = None
+        stable = 0
+        env: dict = {}
+        while time.monotonic() - t0 < timeout_s:
+            if self._stop.is_set():
+                return env
+            env = await self._player_env()
+            if env.get("online") and (env.get("health") or 0) > 0:
+                p = env["pos"]
+                if last is not None and math.hypot(p[0] - last[0], p[2] - last[2]) < 1.0 \
+                        and abs(p[1] - last[1]) < 1.0:
+                    stable += 1
+                    if stable >= 2 or env.get("on_ground") is True:
+                        return env
+                else:
+                    stable = 0
+                last = p
+            await self._sleep(0.5)
+        return env
+
+    async def _teleport_to_build(self, reason: str = "") -> bool:
+        """发跨维度传送指令回建造点（return → return_fixed），轮询直到维度=建造维度。"""
+        bw = self._build_world_kind()
+        cmds: list[str] = []
+        try:
+            for k, dflt in (("return", "/ehomes dth"), ("return_fixed", "/ehomes mapart")):
+                c = (self._supply_config.get(k) or dflt).strip()
+                if c and c not in cmds:
+                    cmds.append(c)
+        except Exception:
+            cmds = ["/ehomes dth", "/ehomes mapart"]
+        for cmd in cmds:
+            try:
+                await self.client.send_chat(cmd)
+            except Exception as exc:
+                logger.debug("[%s] 传送回建造点指令 %s 异常：%s", self.task_id, cmd, exc)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 10.0:
+                await self._sleep(1.0)
+                env = await self._player_env()
+                if env.get("online") and env.get("dim") == bw:
+                    self.activity.push("info", f"已传送回建造维度（{cmd}，{reason}）")
+                    await self._sleep(1.0)
+                    return True
+        self.activity.push("warn", f"传送回建造维度失败（{reason}）")
+        return False
+
+    async def _ensure_build_dimension(self, reason: str = "") -> bool:
+        """确保 bot 在建造维度：在→True；不在/未知→跨维度传送回建造点。"""
+        env = await self._player_env()
+        bw = self._build_world_kind()
+        dim = env.get("dim")
+        if dim == bw:
+            return True
+        if dim is None:
+            # 维度不可判定（客户端未上报 dimension）：仅要求位置可读即放行，避免在无维度数据的
+            # 旧客户端/测试上误判为错误维度并反复传送（真实 26.3 mineflayer 始终带 dimension）。
+            if not env.get("online"):
+                return False
+            logger.debug("[%s] 维度未知（%s），跳过维度判定", self.task_id, reason)
+            return True
+        self.activity.push(
+            "warn", f"bot 当前维度 {dim} ≠ 建造维度 {bw}（{reason}），尝试传送回建造点")
+        return await self._teleport_to_build(reason)
+
+    async def _guard_build_env(self, stage: str) -> bool:
+        """建造前/关键节点校验：在线 + 维度=建造维度 + 能回到建造区。失败→暂停（不死循环）。"""
+        env = await self._player_env()
+        if not env.get("online"):
+            self.activity.push("error", f"{stage}环境校验：bot 不在线/无法读取位置，暂停等待人工处理")
+            await self._pause_for_env_guard(f"{stage}：bot 不在线或位置未知")
+            return False
+        if not await self._ensure_build_dimension(f"{stage}"):
+            await self._pause_for_env_guard(f"{stage}：无法回到建造维度")
+            return False
+        # 位置：明显不在建造区 → 回区（_ensure_in_area 内含维度+坐标判断）
+        if not await self._ensure_in_area():
+            await self._pause_for_env_guard(f"{stage}：无法回到建造区")
+            return False
+        self.activity.push(
+            "info", f"{stage}环境校验通过：维度={self._build_world_kind()} 位置={env.get('pos')}")
+        return True
+
+    async def _pause_for_env_guard(self, reason: str) -> None:
+        """维度/位置守卫失败：暂停任务并落库 pause_reason，避免「错误维度反复寻路」死循环。"""
+        if getattr(self, "_paused_by_env_guard", False):
+            self._stop.set()
+            self._paused.set()
+            return
+        self._paused_by_env_guard = True
+        try:
+            from vmtools_next.core.dispatch_contract import PauseReason
+            pr = PauseReason.PAUSED_BY_ENV_GUARD
+        except Exception:
+            pr = "PAUSED_BY_ENV_GUARD"
+        self._pause_reason = pr
+        try:
+            await self.client.printer_pause()
+        except Exception:
+            pass
+        self.activity.push("error", f"环境/维度守卫失败：{reason}，已暂停任务（{pr}），需人工确认后重启")
+        if self._persist:
+            try:
+                from vmtools_next.data.db import get_session_factory
+                from vmtools_next.data.models.build_map_art import MapArtTask
+                Session = get_session_factory()
+                s = Session()
+                try:
+                    t = s.query(MapArtTask).filter(MapArtTask.task_id == self.task_id).first()
+                    if t is not None:
+                        t.status = "paused"
+                        if hasattr(t, "pause_reason"):
+                            t.pause_reason = pr
+                        t.error_message = f"环境/维度守卫失败：{reason}"
+                        s.commit()
+                finally:
+                    s.close()
+            except Exception as exc:
+                logger.warning("[%s] 写 env pause_reason 失败：%s", self.task_id, exc)
+        self._stop.set()
+        self._paused.set()
+
     async def _ensure_in_area(self) -> bool:
         """死亡/被传走/掉下平台 → 复位到建造区北缘。
 
@@ -2252,9 +2506,17 @@ class MapArtSweeperCoordinator:
         时使用（无 op 权限服务器不会无限刷指令）。返回是否已复位。
         """
         b = self._bounds
-        pos = await self._player_pos()
         if b is None:
             return True
+        # 2026-12-12：先校验维度。不在建造维度时 move_to 跨维度必然失败 → 先跨维度传送回建造点，
+        # 避免「bot 在末地却 move_to 主世界建造区坐标」反复失败。
+        if not await self._ensure_build_dimension("_ensure_in_area"):
+            self._recover_fail += 1
+            if self._recover_fail in (1, 10, 30):
+                self.activity.push(
+                    "warn", f"bot 不在建造维度且传送回建造点失败（第 {self._recover_fail} 次）")
+            return False
+        pos = await self._player_pos()
         x0, x1, y0, y1, z0, z1 = b
         need = False
         if pos is None:
@@ -3082,10 +3344,65 @@ class MapArtMultiStripCoordinator:
                 self.activity.push("warn", f"[{bid}] 区#{ridx} 未完成（{placed}/{blocks}），同 bot 重试")
                 continue
 
+    @staticmethod
+    def _norm_dim_multi(v):
+        """多bot：维度值归一化。"""
+        if not v:
+            return None
+        s = str(v).strip().lower()
+        if s.startswith("minecraft:"):
+            s = s[len("minecraft:"):]
+        return {
+            "overworld": "overworld", "world": "overworld",
+            "nether": "world_nether", "the_nether": "world_nether", "world_nether": "world_nether",
+            "end": "world_the_end", "the_end": "world_the_end", "world_the_end": "world_the_end",
+        }.get(s, s)
+
+    async def _ensure_worker_build_dimension(self, client, bid: str, reason: str = "") -> bool:
+        """多bot：开工前确保该 bot 在建造维度，否则跨维度传送回建造点；失败返回 False（交其它 bot）。
+
+        2026-12-12 用户反馈：补货仓库在末地，bot 可能在主世界反复寻路末地；
+        多 bot 场景同样需要开工前维度校验，避免在错误维度 move_to 建造区坐标死循环。
+        """
+        try:
+            bw = self._norm_dim_multi(getattr(self._settings, "build_world", None) or "overworld")
+        except Exception:
+            bw = "overworld"
+
+        async def _cur():
+            try:
+                st = await client.get_player_state()
+                d = st.get("data", st) if isinstance(st, dict) else {}
+                return self._norm_dim_multi(d.get("dimension"))
+            except Exception:
+                return None
+
+        dim = await _cur()
+        if dim is None or dim == bw:
+            # 维度未知（客户端未上报）：放行；已知且不等于建造维度才处理
+            return True
+        self.activity.push("warn", f"[{bid}] 区开工前维度={dim}≠建造维度{bw}（{reason}），尝试传回建造点")
+        for cmd in ("/ehomes dth", "/ehomes mapart"):
+            try:
+                await client.send_chat(cmd)
+            except Exception:
+                pass
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 8.0:
+                await self._sleep(1.0)
+                if (await _cur()) == bw:
+                    self.activity.push("info", f"[{bid}] 已回到建造维度（{cmd}）")
+                    return True
+        self.activity.push("error", f"[{bid}] 无法回到建造维度，跳过本区（交其它 bot）")
+        return False
+
     async def _run_region_on_bot(self, w: dict, reg) -> bool:
         """在指定 bot 上跑一个 strip 小区作业；返回该区是否世界真值完成。"""
         client = w["client"]; bid = w["bot_id"]
         cfg = dict(self._strip_cfg)
+        # 2026-12-12：开工前维度守卫（把错误维度的 bot 先传回建造点，避免跨维度寻路死循环）
+        if not await self._ensure_worker_build_dimension(client, bid, f"区#{reg.index}"):
+            return False
         try:
             try:
                 await client.printer_unload()

@@ -2360,6 +2360,11 @@ class BotRuntime:
                        f"{'，'.join(f'{n.item_id}({n.have}/{n.target})' for n in need_with_boxes)}")
 
         # 3) 暂存当前位置 → 传送仓库 → 等 chunk 加载
+        # 2026-12-12：补货前必须确认 bot 在建造维度，否则 save dth 会存到错误世界（如末地），
+        # 之后 return/寻路全部跑偏 → 跨维度死循环。不在建造维度则先传送回建造点。
+        if not await self._ensure_build_dimension_before_restock("full_restock"):
+            self._activity("error", "补货前无法回到建造维度，放弃本次补货（避免跨维度寻路死循环）")
+            return False
         self.progress.state = "restocking"
         # 需求 1.2：补货前腾挪空间（差额补货；仅当空闲槽不足阈值才丢杂物，绝不 /clear 清空）。
         try:
@@ -2381,6 +2386,21 @@ class BotRuntime:
             self._activity("debug", "传送指令已发出，等待 3.5s 让 chunk 加载、bot 落地...")
             await asyncio.sleep(3.5)
             self._activity("debug", "等待完成，开始逐个取货")
+            # 2026-12-12：传送仓库后必须确认已在补货仓库维度；否则（仍在主世界/传送被拦）
+            # 绝不逐箱 move_to（末地坐标跨维度寻路必失败 → 反复意图寻路仓库），直接返回建造点。
+            if not await self._verify_warehouse_dimension(timeout_s=8.0):
+                self._activity(
+                    "error",
+                    f"补货传送后不在仓库维度（期望 {self._warehouse_dims()}），"
+                    f"放弃本次逐箱取货并返回建造点（防止主世界寻路末地死循环）")
+                try:
+                    await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                    await asyncio.sleep(1.5)
+                except Exception:
+                    pass
+                self._last_pos = None
+                self.progress.state = "placing"
+                return False
 
             # 4) ShulkerRestocker 逐个补齐（满足度最低优先；dryTicks/背包满/背包确认；补两轮）
             restocker = self._get_restocker()
@@ -2440,6 +2460,14 @@ class BotRuntime:
             except Exception as e:
                 self._activity("warn", f"返回指令异常：{e}")
                 await asyncio.sleep(1.5)
+            # 2026-12-12：返回后校验已回到建造维度；若仍不在，尝试固定返回点兜底
+            if (await self._in_build_dimension()) is False:
+                self._activity("warn", "补货返回后仍不在建造维度，尝试固定返回点兜底")
+                try:
+                    await self.mcp.send_chat(self._supply_cfg.get("return_fixed", "/ehomes mapart"))
+                    await asyncio.sleep(1.5)
+                except Exception:
+                    pass
             self._last_pos = None  # 传送后位置未知，强制下次寻路
             self.progress.state = "placing"
             # ⚠️ 2026-08-16 修复：Via 传送后客户端背包数据延迟且可能【部分】同步
@@ -2567,6 +2595,11 @@ class BotRuntime:
             f"{len(batches)} 批（色: {'，'.join(f'{c}={n}' for c, n in sorted(to_fetch.items()))}）"
             f"；传送模式={'逐色home' if per_color else '锚点+走位'}")
 
+        # 2026-12-12：补货前必须确认 bot 在建造维度（否则 save dth 存错世界、return 跑偏）
+        if not await self._ensure_build_dimension_before_restock("region_restock"):
+            self._activity("error", "小区补货前无法回到建造维度，放弃本区补货（避免跨维度寻路死循环）")
+            stat["ok"] = False
+            return stat
         self.progress.state = "restocking"
         # 需求 1.2：补货前盘点存量（差额已在上方按 need-have 计算），仅当空闲槽不足阈值时
         # 才丢弃非本任务/非白名单杂物——不再使用 /clear @s（生存服常被权限拒绝且触发反作弊）。
@@ -2608,6 +2641,13 @@ class BotRuntime:
                                 await asyncio.sleep(2.0)
                             except Exception as e:
                                 self._activity("warn", f"逐色传送 {cmd} 异常：{e}")
+                        else:
+                            self._activity("warn", f"{color} 未配置逐色传送指令/home，跳过该色取货（避免跨维度寻路）")
+                            continue
+                        # 2026-12-12：逐色传送后必须确认已在补货仓库维度，否则跳过该色（防跨维度寻路）
+                        if not await self._verify_warehouse_dimension(timeout_s=5.0):
+                            self._activity("warn", f"逐色传送 {cmd} 后不在仓库维度，跳过该色取货（避免跨维度寻路）")
+                            continue
                         boxes = self._supply_boxes_for(color)
                         cur = await self._check_inventory_level(color)
                         tgt = cur + int(extra)
@@ -2625,6 +2665,19 @@ class BotRuntime:
                         except Exception as e:
                             self._activity("warn", f"传送仓库异常：{e}")
                         await asyncio.sleep(3.5)
+                        # 2026-12-12：锚点传送后必须确认已在补货仓库维度；否则不逐箱 move_to
+                        if not await self._verify_warehouse_dimension(timeout_s=8.0):
+                            self._activity(
+                                "error",
+                                f"批量补货传送仓库后不在仓库维度（期望 {self._warehouse_dims()}），"
+                                f"放弃本批逐箱取货（防止主世界寻路末地死循环）")
+                            try:
+                                await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                                await asyncio.sleep(1.5)
+                            except Exception:
+                                pass
+                            stat["ok"] = False
+                            return stat
                         stat["used_homes"].append(f"anchor->{anchor}")
                     for color, extra in batch.items():
                         boxes = self._supply_boxes_for(color)
@@ -2641,6 +2694,14 @@ class BotRuntime:
                 await asyncio.sleep(1.5)
             except Exception:
                 pass
+            # 2026-12-12：返回后校验已回到建造维度；若仍不在，尝试固定返回点兜底
+            if (await self._in_build_dimension()) is False:
+                self._activity("warn", "小区补货返回后仍不在建造维度，尝试固定返回点兜底")
+                try:
+                    await self.mcp.send_chat(self._supply_cfg.get("return_fixed", "/ehomes mapart"))
+                    await asyncio.sleep(1.5)
+                except Exception:
+                    pass
             self._last_pos = None
 
             short = [c for c in to_fetch if stat["have_after"].get(c, 0) < norm_need[c]]
@@ -2663,6 +2724,109 @@ class BotRuntime:
             self.progress.state = "placing"
             stat["elapsed_s"] = round(time.monotonic() - t_start, 2)
         return stat
+
+    # ──────────────────────────────────────────────────────────────
+    # 维度守卫（2026-12-12 用户反馈：补货仓库在末地，bot 在主世界反复寻路末地）
+    #   · 补货前：必须确认 bot 在建造维度，否则 save dth 会存到错误世界 → return 跑偏
+    #   · 传送仓库后：必须用「实时 dimension 字段」确认真的到了补货仓库维度，
+    #     否则不能逐箱 move_to（主世界对末地坐标寻路必失败 → 死循环）
+    # ──────────────────────────────────────────────────────────────
+    @staticmethod
+    def _norm_dim(v) -> Optional[str]:
+        """把 mineflayer/配置里的维度值归一化为 overworld / world_nether / world_the_end。"""
+        if not v:
+            return None
+        s = str(v).strip().lower()
+        if s.startswith("minecraft:"):
+            s = s[len("minecraft:"):]
+        mp = {
+            "overworld": "overworld", "world": "overworld",
+            "nether": "world_nether", "the_nether": "world_nether", "world_nether": "world_nether",
+            "end": "world_the_end", "the_end": "world_the_end", "world_the_end": "world_the_end",
+        }
+        return mp.get(s, s)
+
+    async def _get_live_dimension(self) -> Optional[str]:
+        """实时读取 bot 当前维度（归一化）；失败返回 None。"""
+        try:
+            st = await self.mcp.get_player_state()
+            d = st.get("data", st) if isinstance(st, dict) else {}
+            return self._norm_dim(d.get("dimension"))
+        except Exception:
+            return None
+
+    def _warehouse_dims(self) -> set:
+        """补货仓库维度白名单（归一化）。
+
+        默认取 settings.whitelist_dimensions（默认末地 world_the_end），
+        额外支持 supply_config.warehouse_dimension 覆盖（如主世界仓库）。
+        """
+        out = {self._norm_dim(x) for x in (self._whitelist_dims or set()) if x}
+        extra = None
+        try:
+            extra = (self._supply_cfg or {}).get("warehouse_dimension")
+        except Exception:
+            extra = None
+        if extra:
+            out.add(self._norm_dim(extra))
+        out.discard(None)
+        return out or {"world_the_end"}
+
+    async def _in_warehouse_dimension(self) -> Optional[bool]:
+        """当前是否在补货仓库维度；维度未知返回 None。"""
+        cur = await self._get_live_dimension()
+        if cur is None:
+            return None
+        return cur in self._warehouse_dims()
+
+    async def _in_build_dimension(self) -> Optional[bool]:
+        """当前是否在建造维度（默认 overworld）；维度未知返回 None。"""
+        cur = await self._get_live_dimension()
+        if cur is None:
+            return None
+        bw = self._norm_dim(self._build_world) or "overworld"
+        return cur == bw
+
+    async def _verify_warehouse_dimension(self, timeout_s: float = 8.0) -> bool:
+        """补货传送后校验「是否真的到了补货仓库维度」（用实时 dimension 字段，不靠坐标距离）。
+
+        与 _verify_warehouse_arrived（纯水平距离）互补：不同世界的 X/Z 坐标数值可能相近，
+        纯距离会误判「已到仓库」；材料补货必须以维度为准，否则 bot 仍在主世界却去寻路
+        末地箱子坐标 → 跨维度寻路必然失败 → 「一直意图寻路到补货仓库」死循环。
+        """
+        t0 = time.monotonic()
+        saw_dim = False
+        while time.monotonic() - t0 < timeout_s:
+            cur = await self._get_live_dimension()
+            if cur is not None:
+                saw_dim = True
+                if cur in self._warehouse_dims():
+                    return True
+            await asyncio.sleep(1.0)
+        if not saw_dim:
+            # 整个窗口都读不到维度（客户端未上报 dimension）：视为无法判定，跳过校验（保底兼容）
+            self._activity("debug", "补货后无法读取维度（客户端未上报），跳过维度校验")
+            return True
+        return False
+
+    async def _ensure_build_dimension_before_restock(self, reason: str = "") -> bool:
+        """补货前确保 bot 在建造维度（否则 save dth / return 都会存到错误世界）。
+
+        不在建造维度 → 走 _try_teleport_home 回建造点；仍不在 → False（调用方应放弃本次补货）。
+        """
+        ok = await self._in_build_dimension()
+        if ok is True:
+            return True
+        if ok is None:
+            # 维度未知（客户端未上报 dimension）：无法判定，放行（保底兼容旧客户端/测试）
+            return True
+        self._activity("warn", f"补货前 bot 不在建造维度（{reason}），先传送回建造点")
+        try:
+            if await self._try_teleport_home(f"补货前维度复位：{reason}"):
+                return (await self._in_build_dimension()) is True
+        except Exception as e:
+            logger.warning("[%s] restock pre-dimension teleport failed: %s", self.bot_id, e)
+        return False
 
     async def _verify_warehouse_arrived(self, boxes: list, timeout_s: float = 10.0) -> bool:
         """传送后验证 bot 是否真的到了仓库（2026-08-16 用户反馈修复）。
