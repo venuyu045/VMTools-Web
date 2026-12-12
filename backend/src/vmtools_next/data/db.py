@@ -147,7 +147,7 @@ def init_db() -> None:
     # Import all model modules so Base.metadata knows about every table
     from vmtools_next.data.models import (  # noqa: F401
         warehouse, auth, logistics, build, build_map_art, mcc_session, mcc_remote, plugin, monitor, player_tracking,
-        lixiangxiang, scheduled_task, fashion,
+        lixiangxiang, scheduled_task, fashion, dispatch,
     )
 
     Base.metadata.create_all(bind=engine)
@@ -332,6 +332,10 @@ def _run_lightweight_migrations(engine) -> None:
                 mt_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_tasks)")).fetchall()}
                 if "supply_config" not in mt_columns:
                     conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN supply_config TEXT DEFAULT ''"))
+                # 暂停原因（2026-12-11 契约二.1）：PAUSED_BY_USER / PAUSED_BY_MAINTENANCE /
+                # PAUSED_BY_DEATH_LOOP。维护自动暂停写 PAUSED_BY_MAINTENANCE，恢复时据此过滤。
+                if "pause_reason" not in mt_columns:
+                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN pause_reason TEXT"))
                 # 地图画任务：投影朝向（rotation，2026-08-14）——0/1/2/3 = 0°/90°/180°/270°
                 if "rotation" not in mt_columns:
                     conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN rotation INTEGER DEFAULT 0"))

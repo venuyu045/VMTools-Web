@@ -98,7 +98,11 @@ function createBlockHandlers(bot) {
   //   默认 true 保持原地图画行为（Via 下客户端可能收不到 blockUpdate，靠本地标记供后续 A*/校验读取）。
   //   ⚠️ 打印机场景必须传 false：否则 verify 读到的是本地伪造值而非服务器真实方块，
   //   会把「服务器其实没放上」误判为成功（实机验证 2026-12-09 发现）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true } = {}) {
+  // force_look_ignore：跳过 mineflayer `_genericPlace` 内部的 `lookAt`（非 force 会等若干物理 tick ~80ms/块）。
+  //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
+  //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
+  //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
@@ -192,7 +196,7 @@ function createBlockHandlers(bot) {
             if (bot.heldItem) {
               // 2026-08-15 P3：用 _genericPlace 直接发送放置请求（不等待 blockUpdate——
               // 经 Via 服务器放置成功但客户端可能收不到块更新，waitForUpdate 5s 必超时误判失败）
-              await bot._genericPlace(refBlock, faceVec, { swingArm: 'right' });
+              await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
               if (force_local) await forceLocalBlock(pos, bot.heldItem);
               console.log(`[place-diag] trust_down OK placed ${x},${y},${z}`);
               return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face: 'DOWN' };
@@ -242,7 +246,7 @@ function createBlockHandlers(bot) {
         const bp = bot.entity?.position;
         console.log(`[place-diag] target=(${x},${y},${z}) ref=${refBlock.name || '?'}@(${refPos.x},${refPos.y},${refPos.z}) face=${faceVec} held=${bot.heldItem.name}x${bot.heldItem.count} botPos=(${bp ? bp.x.toFixed(2) : '?'},${bp ? bp.y.toFixed(2) : '?'},${bp ? bp.z.toFixed(2) : '?'}) ground=${bot.entity?.onGround}`);
       } catch (e) { /* 日志失败忽略 */ }
-      await bot._genericPlace(refBlock, faceVec, { swingArm: 'right' });
+      await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
       // 本地强制同步（服务器已放置，客户端 blockAt 可能未更新）
       // ⚠️ 打印机（force_local=false）不做本地伪造，交给引擎读真实同步状态校验。
       if (force_local) { try { await forceLocalBlock(pos, bot.heldItem); } catch (e) { /* 忽略 */ } }

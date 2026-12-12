@@ -1,6 +1,6 @@
 'use strict';
 /**
- * printer_real_bench.js — 打印机「真机」对照基准（直连 Mineflayer bot，经 ViaProxy → Pumpkin）
+ * printer_real_bench.js — 打印机「真机」对照基准（原生 26.3 直连 Mineflayer bot → Pumpkin :25565）
  *
  * 用途：在同一台真机测试服上，用「同一场景、同数量方块」对比
  *   - old : 复现改动前行为（楼梯 face=AUTO/不转头；校验固定 120ms×3）
@@ -27,7 +27,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = Math.floor(Math.random() * 1e6);
 const botName = 'PB' + rnd;
 
-const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25566, username: botName, auth: 'offline', version: '26.1' });
+// 2026-12-11 起：原生 26.3 直连 Pumpkin :25565（不再经 ViaProxy）
+const bot = mineflayer.createBot({ host: '127.0.0.1', port: 25565, username: botName, auth: 'offline', version: '26.3' });
 const chats = []; bot.on('message', (m) => chats.push(m.toString()));
 bot.on('kicked', (r) => log('KICKED', JSON.stringify(r)));
 bot.on('error', (e) => log('ERR', e.message));
@@ -69,7 +70,9 @@ bot.on('spawn', async () => {
     await wait(1800);
     // 先自封 op（Pumpkin default_op_level=4，可自 op）：否则出生点 16 格保护会阻止放置/填充
     bot.chat('/op ' + botName);
-    await wait(1200);
+    await wait(1500);
+    bot.chat('/op ' + botName); // 幂等重发，确保 op 已生效（首条偶发被吞）
+    await wait(1000);
     const p = bot.entity.position;
     // 选出生点外 >16 格（避开 spawn_protection 拦右键放置）、仍在初始视距内（区块可同步）的位点，
     // 并按运行号做抖动，避免复用上一轮遗留结构。
@@ -108,12 +111,26 @@ bot.on('spawn', async () => {
       return finish({ ok: false, error: 'fell_off_platform' });
     }
 
-    // 3) 发物品
-    bot.chat(`/give ${botName} minecraft:stone 64`);
-    bot.chat(`/give ${botName} minecraft:oak_slab 64`);
-    bot.chat(`/give ${botName} minecraft:oak_stairs 64`);
-    await wait(1500);
+    // 3) 发物品（逐条 give 并校验背包；Pumpkin 连续 give 偶发丢包，带重试）
+    const wantItems = ['minecraft:stone', 'minecraft:oak_slab', 'minecraft:oak_stairs'];
+    for (const it of wantItems) {
+      const bare = it.replace('minecraft:', '');
+      let okItem = false;
+      for (let attempt = 0; attempt < 6 && !okItem; attempt++) {
+        bot.chat(`/give ${botName} ${it} 64`);
+        await wait(800);
+        okItem = bot.inventory.items().some((x) => x.name === bare && (x.count || 0) > 0);
+      }
+      if (!okItem) log('GIVE_FAIL', it);
+    }
     log('inv', bot.inventory.items().map((i) => i.name + 'x' + i.count).join(','));
+    // 备料自检：缺料则直接判失败，避免把「缺料」误当成性能问题
+    {
+      const invNames = new Set(bot.inventory.items().map((i) => i.name));
+      const need = scenario.startsWith('slab') ? ['oak_slab'] : (scenario === 'stairs' ? ['oak_stairs'] : ['stone']);
+      const miss = need.filter((n) => !invNames.has(n));
+      if (miss.length) { log('SETUP_FAIL missing_inventory', JSON.stringify(miss)); return finish({ ok: false, error: 'missing_inventory', missing: miss, inv: Array.from(invNames) }); }
+    }
 
     // cal 场景：直接校准楼梯 yaw→facing
     if (scenario === 'cal') {
@@ -147,13 +164,38 @@ bot.on('spawn', async () => {
       broadcast: () => {}, createEvent: (e, d) => ({ e, d }),
     });
 
+    if (mode === 'default') {
+      // 2026-12-11：默认配置验证 —— 不覆盖 safeMode/batch/fastLook/bpt/tick，完全走 printer_engine DEFAULT_OPTIONS，
+      // 用于证明「不改任何配置」真机默认即 ≥20 块/s。
+      cfg = { verify: true, controlFacing: true, reconcileOnStart: false };
+    } else {
     const isNew = mode !== 'old';
     cfg = {
       range: 4.5, blocksPerTick: 8, tickIntervalMs: 20, verify: true,
       reconcileOnStart: false, controlFacing: isNew,
       verifyPollMs: isNew ? 8 : 120,
       verifyTimeoutMs: isNew ? 300 : 360,
+      // Phase3：old=逐块校验（复现改动前 6.2 块/s）；new/fast=批量流水线
+      batchVerify: isNew,
+      // bench 显式关掉 safeMode，避免把「限速」误当成性能上限；new 档单独开启以示保守档差异
+      safeMode: false,
+      // 参考就绪感知：墙/多层场景按「层」推进，避免客户端世界未同步导致垫块兜底（flat 不受影响）
+      referenceAware: true,
     };
+    if (mode === 'new') {
+      // 保守档对照：开启 safeMode（每秒≤20 包），展示「真实服安全档」与「高速档」差异
+      cfg.safeMode = true;
+      cfg.safeModeMaxPacketsPerSec = 20;
+    } else if (mode === 'fast') {
+      // 高速档：关闭限速、放大批量/每 tick、缩短 tick —— 冲刺 ≥20 块/s
+      cfg.batchSize = 16;
+      cfg.blocksPerTick = 32;
+      cfg.tickIntervalMs = 10;
+      cfg.verifyTimeoutMs = 400;
+      // 高速发 look 包：非朝向类跳过逐块 lookAt（每批一次 force look），单块 ~80ms→~1ms
+      cfg.fastLook = true;
+    }
+    }
     const lr = await handlers.methods.printer_load_job({ name: 'bench-' + scenario, targets, commit: true, config: cfg });
     if (!lr || !lr.success) { log('LOAD_FAIL', JSON.stringify(lr)); return finish({ ok: false, error: 'load_fail', lr }); }
 
@@ -178,6 +220,7 @@ bot.on('spawn', async () => {
     const out = {
       ok: true, scenario, mode, total: targets.length,
       engine: { state: st && st.state, done: st && st.done, failed: st && st.failed, remaining: st && st.remaining },
+      stats: st && st.stats,
       verified: check.matched, verifiedTotal: check.total, elapsedMs,
       ratePerSec: Number((check.matched / (elapsedMs / 1000)).toFixed(3)),
       mismatches: check.mismatches.slice(0, 20), cfg,
@@ -201,11 +244,19 @@ function buildTargets(S) {
       }
     }
   } else if (scenario === 'slab') {
-    // 5 块：3 底部 + 2 顶部（顶部需上方参考块，先放石头）
+    // 5 块：3 底部 + 2 顶部（顶部需上方参考块，先放石头）——精度场景
     for (let dx = -2; dx <= 2; dx++) {
       const isTop = (dx === -2 || dx === 2);
       if (isTop) bot.chat(`/setblock ${sx + dx} ${sy + 1} ${sz} minecraft:stone`);
       list.push([sx + dx, sy, sz, 'minecraft:oak_slab', { type: isTop ? 'top' : 'bottom' }]);
+    }
+  } else if (scenario === 'slab_big') {
+    // 15 块半砖平铺单层（5 宽 × 3 深，纯 bottom，参考=正下方平台）——半砖吞吐基准。
+    //   必须平铺而非竖向叠放：竖向叠半砖会触发「双击合并成 double」语义，属另一套状态，不代表吞吐。
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let rz = 0; rz <= 2; rz++) {
+        list.push([sx + dx, sy, sz - rz, 'minecraft:oak_slab', { type: 'bottom' }]);
+      }
     }
   } else if (scenario === 'stairs') {
     // 4 块底部楼梯（four facings） + 2 块顶部楼梯（带上方参考）

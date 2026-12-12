@@ -185,6 +185,7 @@ async def test_sweeper_crawls_and_completes_flat_plane():
         task_id="t-flat", task=_Task(), targets=targets,
         bot_id="mf-001", bot_name="MapBot", client=client,
         auto_advance=False, poll_ms=120, move_interval_ms=0, persist=False, sleep=sleep,
+        region_mode=False,
     )
     await coord.start({})
     try:
@@ -205,7 +206,7 @@ async def test_sweeper_stop():
         task_id="t-stop", task=_Task(), targets=targets,
         bot_id="mf-001", bot_name="MapBot", client=client,
         auto_advance=False, poll_ms=120, move_interval_ms=0, persist=False,
-        sleep=lambda s: asyncio.sleep(0),
+        sleep=lambda s: asyncio.sleep(0), region_mode=False,
     )
     await coord.start({})
     await coord.stop()
@@ -344,3 +345,294 @@ def test_M5_rebuild_assignments_printer_full_region():
             assert r.blocks_total == 256
     finally:
         db.close()
+
+
+# ───────────────────────── 需求 A/D：分区 + 蛇形覆盖单测 ─────────────────────────
+@pytest.mark.asyncio
+async def test_sweeper_region_mode_completes_flat_plane():
+    """分区模式（Regionsa 蛇形）应把单层平地建完，且 move_to 次数显著少于逐目标。"""
+    targets = _flat_targets(10, 10)  # 100 目标，单区（region_size=32）
+    client = FakeClient(targets, start=(0, 64, -1), rng=4)
+    coord = MapArtSweeperCoordinator(
+        task_id="t-region", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=100, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True, region_size=32,
+    )
+    await coord.start({})
+    import asyncio as _a
+    try:
+        await _a.wait_for(coord._run_task, timeout=20)
+    except _a.TimeoutError:
+        pytest.fail(f"分区模式未完成：placed={len(client.placed)}/{len(targets)}")
+    assert len(client.placed) == len(targets), f"应全部建成：{len(client.placed)}/{len(targets)}"
+    assert coord._completed is True
+    # 分区模式应有 move_to 但远少于逐目标 100 次
+    assert 0 < len(client.moves) < len(targets), f"move_to 应少于目标数，实际 {len(client.moves)}"
+
+
+@pytest.mark.asyncio
+async def test_find_frontier_region_snake_order():
+    """小区内前沿应按蛇形顺序选目标（行 z 升序，偶数行 x 升序）。"""
+    targets = _flat_targets(6, 4)  # x 0..5, z 0..3
+    client = FakeClient(targets, start=(-1, 64, 0))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-snake", task=_Task(), targets=targets, bot_id="b", bot_name="b",
+        client=client, auto_advance=False, persist=False, sleep=lambda s: asyncio.sleep(0),
+        region_mode=True, region_size=32,
+    )
+    coord._build_regions()
+    reg = coord._regions[0]
+    # 第一个可放目标应是蛇形首位（z=0 行最左且离起点最近）
+    stand, target = await coord._find_frontier_region(reg, (-1.0, 64.0, 0.0))
+    assert target is not None
+    assert target["z"] == 0, f"蛇形应先走 z=0 行，实际 z={target['z']}"
+
+
+# ───────────────────────── strip_sweep 逐区接入（方案①）单测 ─────────────────────────
+class StripFakeClient(FakeClient):
+    """模拟「每次 printer_load_job+printer_start 立即把本区目标全部放好」的引擎。
+
+    用于确定性验证 strip_sweep 逐区协调逻辑：是否按小区切分、逐区下发、进度累计、
+    终态以世界真值判定完成——不验证 Node 引擎内部条带几何（那由真机/探针覆盖）。
+    """
+
+    def __init__(self, targets, start, rng=4, y_ground=63):
+        super().__init__(targets, start, rng=rng, y_ground=y_ground)
+        self.jobs = []             # 每次 load 的 target 数（用于断言分区）
+        self._job_targets = []
+        self._job_done = 0
+
+    async def printer_load_job(self, targets=None, name=None, begin=False,
+                               append=False, commit=True, config=None):
+        self._job_targets = list(targets or [])
+        self._job_done = 0
+        self.jobs.append(len(self._job_targets))
+        return {"success": True, "loaded": True, "staged": False}
+
+    async def printer_start(self, config=None):
+        for t in self._job_targets:
+            self.placed.add((t["x"], t["y"], t["z"]))
+        self._job_done = len(self._job_targets)
+        return {"success": True, "status": {"state": "running"}}
+
+    async def printer_unload(self):
+        self._job_targets = []
+        self._job_done = 0
+        return {"success": True}
+
+    async def printer_status(self):
+        total = len(self._job_targets)
+        done = self._job_done
+        return {"success": True, "status": {
+            "state": "completed" if done >= total else "running",
+            "total": total, "done": done, "remaining": max(0, total - done),
+        }}
+
+
+def test_default_engine_config_strip_keys():
+    cfg = default_engine_config()
+    assert cfg["stripSweep"] is False  # 默认关闭，不影响现有行为
+    for k in ("stripBandAxis", "stripStandOffset", "stripAdvance", "stripMoveTimeoutMs"):
+        assert k in cfg
+
+
+@pytest.mark.asyncio
+async def test_sweeper_strip_mode_splits_regions_and_completes():
+    """32×32 在 strip_region_size=16 下应切成 4 个小区，逐区下发并全部建成。"""
+    targets = _flat_targets(32, 32)  # 1024 目标
+    client = StripFakeClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-strip32", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep",
+    )
+    # 显式设定小区尺寸，避免依赖环境变量
+    coord._strip_region_size = 16
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=20)
+    except asyncio.TimeoutError:
+        pytest.fail(f"strip 逐区未完成：placed={len(client.placed)}/{len(targets)}")
+    assert len(client.placed) == len(targets), f"应全部建成 {len(client.placed)}/{len(targets)}"
+    # 32×32 按 16 切 → 4 个小区，每区 256 块
+    assert len(coord._regions) == 4, f"应切成 4 区，实际 {len(coord._regions)}"
+    assert sorted(client.jobs) == [256, 256, 256, 256], client.jobs
+    assert coord._completed is True
+    assert coord._final_status == "completed", coord._final_status
+
+
+@pytest.mark.asyncio
+async def test_sweeper_strip_mode_single_region_small_map():
+    """16×16 在 strip_region_size=16 下为单一小区，逐区逻辑同样建成。"""
+    targets = _flat_targets(16, 16)
+    client = StripFakeClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-strip16", task=_Task(), targets=targets,
+        bot_id="mf-001", bot_name="MapBot", client=client,
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep",
+    )
+    coord._strip_region_size = 16
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=20)
+    except asyncio.TimeoutError:
+        pytest.fail("strip 单区未完成")
+    assert len(client.placed) == len(targets)
+    assert len(coord._regions) == 1
+    assert coord._final_status == "completed"
+
+
+# ───────────────────────── 批量世界真值复核（scan_region_blocks）正确性 ─────────────────────────
+class ScanFakeClient(FakeClient):
+    """在 FakeClient 上增加 scan_region_blocks（模拟一次往返读一片），用于验证批量复核正确性。"""
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.scan_calls = 0
+
+    async def scan_region_blocks(self, x_start, x_end, z_start, z_end, y, max_count=200000):
+        self.scan_calls += 1
+        blocks = []
+        for x in range(min(x_start, x_end), max(x_start, x_end) + 1):
+            for z in range(min(z_start, z_end), max(z_start, z_end) + 1):
+                blocks.append({"x": x, "z": z, "block": self._world_name(x, y, z)})
+        return {"success": True, "count": len(blocks), "blocks": blocks}
+
+
+@pytest.mark.asyncio
+async def test_batched_verify_matches_per_block():
+    """批量 scan 复核应与逐格读得到一致的「真实已放」集合，且只发起 1 次往返。"""
+    targets = _flat_targets(8, 8)
+    client = ScanFakeClient(targets, start=(0, 64, -1))
+    # 预置一半为已放
+    for i, t in enumerate(targets):
+        if i % 2 == 0:
+            client.placed.add((t["x"], t["y"], t["z"]))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-batch", task=_Task(), targets=targets, bot_id="b", bot_name="b",
+        client=client, auto_advance=False, persist=False, sleep=lambda s: asyncio.sleep(0),
+        region_mode=True, region_size=32,
+    )
+    coord._build_regions()
+    reg = coord._regions[0]
+    unplaced_batch = await coord._region_unplaced(reg)
+    # 逐格复核（绕过批量）
+    per_block = []
+    coord._done_cache = set()
+    for t in reg.targets:
+        cur = client._world_name(t["x"], t["y"], t["z"])
+        if not coord._matches(t, cur):
+            per_block.append((t["x"], t["y"], t["z"]))
+    assert {(t["x"], t["y"], t["z"]) for t in unplaced_batch} == set(per_block)
+    assert client.scan_calls >= 1, "应调用批量 scan"
+
+    # _scan_world_placed 批量路径
+    coord._done_cache = set()
+    placed = await coord._scan_world_placed()
+    assert placed == set(client.placed), f"批量复核结果应与真实已放一致：{len(placed)} vs {len(client.placed)}"
+
+
+# ───────────────────────── 多 bot strip 协同（task-10）单测 ─────────────────────────
+class MultiFakeClient:
+    """多 bot 单测用假客户端：共享同一「服务器世界」world 集合；printer_start 即时把本区目标写入世界。
+
+    fail=True 的 bot 永远放不上（模拟掉线/失败）→ 用于验证「未完成小区重分配」。
+    """
+    def __init__(self, world, fail=False):
+        self.world = world            # 共享 set[(x,y,z)]
+        self.fail = fail
+        self.is_connected = (not fail)   # fail=True 模拟掉线（连接断开）
+        self.job = []
+
+    async def printer_unload(self):
+        self.job = []
+
+    async def printer_load_job(self, targets=None, **kw):
+        self.job = list(targets or [])
+        return {"success": True}
+
+    async def printer_start(self, config=None):
+        if not self.fail:
+            for t in self.job:
+                self.world.add((t["x"], t["y"], t["z"]))
+        return {"success": True}
+
+    async def printer_status(self):
+        total = len(self.job)
+        done = 0 if self.fail else sum(1 for t in self.job if (t["x"], t["y"], t["z"]) in self.world)
+        state = "failed" if self.fail else ("completed" if total and done >= total else "running")
+        return {"success": True, "status": {"state": state, "total": total, "done": done,
+                                            "remaining": max(0, total - done)}}
+
+    async def printer_pause(self): return {"success": True}
+    async def printer_resume(self): return {"success": True}
+    async def printer_stop(self): return {"success": True}
+    async def send_chat(self, m): return {"success": True}
+
+    async def scan_region_blocks(self, x_start, x_end, z_start, z_end, y, max_count=200000):
+        blocks = []
+        for x in range(min(x_start, x_end), max(x_start, x_end) + 1):
+            for z in range(min(z_start, z_end), max(z_start, z_end) + 1):
+                blocks.append({"x": x, "z": z, "block": "stone" if (x, y, z) in self.world else "air"})
+        return {"success": True, "count": len(blocks), "blocks": blocks}
+
+    async def get_world_block_at(self, x, y, z):
+        present = (x, y, z) in self.world
+        return {"success": True, "exists": present, "name": "stone" if present else "air"}
+
+
+def _mb_targets(n):
+    from vmtools_next.core.map_art_printer_bridge import MapArtMultiStripCoordinator  # noqa: F401
+    return _flat_targets(n, n)
+
+
+@pytest.mark.asyncio
+async def test_multibot_strip_disjoint_and_complete():
+    """K=2 分 4 区（32×32）：各区只有一个 bot 建造（互不相交），聚合完成、世界真值 100%。"""
+    from vmtools_next.core.map_art_printer_bridge import MapArtMultiStripCoordinator
+    targets = _flat_targets(32, 32)
+    world = set()
+    clients = [MultiFakeClient(world), MultiFakeClient(world)]
+    workers = [{"bot_id": f"b{i}", "bot_name": f"b{i}", "client": clients[i]} for i in range(2)]
+    coord = MapArtMultiStripCoordinator(
+        task_id="t-mb", task=_Task(), targets=targets, workers=workers, region_size=16,
+        poll_ms=50, persist=False, sleep=lambda s: asyncio.sleep(0))
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=30)
+    except asyncio.TimeoutError:
+        pytest.fail("多bot 未完成")
+    assert len(coord._regions) == 4, f"应切 4 区，实际 {len(coord._regions)}"
+    assert len(world) == 1024, f"世界应满 1024，实际 {len(world)}"
+    # 互不相交：每个区的全部目标只由一个 bot（其世界贡献可归属）——这里校验每区都在 world 中且区域互不重叠
+    all_cells = set()
+    for reg in coord._regions:
+        cells = {(t["x"], t["y"], t["z"]) for t in reg.targets}
+        assert not (all_cells & cells), f"区#{reg.index} 与其它区重叠"
+        all_cells |= cells
+        assert cells <= world, f"区#{reg.index} 未全部建成"
+    assert coord._final_status == "completed", coord._final_status
+
+
+@pytest.mark.asyncio
+async def test_multibot_strip_drop_reassign():
+    """一个 bot 全程失败/掉线 → 其未完成小区重分配给在线 bot，最终仍 100%。"""
+    from vmtools_next.core.map_art_printer_bridge import MapArtMultiStripCoordinator
+    targets = _flat_targets(32, 32)
+    world = set()
+    clients = [MultiFakeClient(world, fail=True), MultiFakeClient(world)]
+    workers = [{"bot_id": f"b{i}", "bot_name": f"b{i}", "client": clients[i]} for i in range(2)]
+    coord = MapArtMultiStripCoordinator(
+        task_id="t-mb-drop", task=_Task(), targets=targets, workers=workers, region_size=16,
+        poll_ms=50, persist=False, sleep=lambda s: asyncio.sleep(0))
+    await coord.start({})
+    try:
+        await asyncio.wait_for(coord._run_task, timeout=30)
+    except asyncio.TimeoutError:
+        pytest.fail(f"掉线重分配未完成：{len(world)}/1024")
+    assert len(world) == 1024, f"在线 bot 应补全 1024，实际 {len(world)}"
+    assert coord._final_status == "completed", coord._final_status

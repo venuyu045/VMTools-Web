@@ -1,0 +1,202 @@
+{
+  "base": "http://127.0.0.1:8090",
+  "capturedAt": "2026-12-10T18:55:42.300Z",
+  "steps": {
+    "start": "2026-12-10T18:55:42.313Z",
+    "end": "2026-12-10T19:00:00.479Z"
+  },
+  "detail": [
+    {
+      "point": "t0",
+      "headerProgress": "0 / 16384 方块 · 0%",
+      "statusTag": "运行中",
+      "stats": [
+        "任务状态 运行中",
+        "投影朝向 0°（北 / 原方向）",
+        "建造模式 打印机",
+        "已放 / 总数 0 / 16384",
+        "进度 0%",
+        "已耗时 0分 0秒",
+        "当前速率 0.0 块/分钟",
+        "平均速率 0.0 块/分钟",
+        "剩余时间（整体） 计算中…",
+        "整体预计（净速率） 计算中…"
+      ],
+      "timestamp": "2026-12-10T18:56:02.276Z",
+      "consoleErrors": [
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+      ]
+    },
+    {
+      "point": "t+60s",
+      "headerProgress": "0 / 16384 方块 · 0%",
+      "statusTag": "运行中",
+      "stats": [
+        "任务状态 运行中",
+        "投影朝向 0°（北 / 原方向）",
+        "建造模式 打印机",
+        "已放 / 总数 0 / 16384",
+        "进度 0%",
+        "已耗时 0分 0秒",
+        "当前速率 0.0 块/分钟",
+        "平均速率 0.0 块/分钟",
+        "剩余时间（整体） 计算中…",
+        "整体预计（净速率） 计算中…"
+      ],
+      "timestamp": "2026-12-10T18:57:12.380Z"
+    },
+    {
+      "point": "t+205s",
+      "headerProgress": "0 / 16384 方块 · 0%",
+      "statusTag": "运行中",
+      "stats": [
+        "任务状态 运行中",
+        "投影朝向 0°（北 / 原方向）",
+        "建造模式 打印机",
+        "已放 / 总数 0 / 16384",
+        "进度 0%",
+        "已耗时 0分 0秒",
+        "当前速率 0.0 块/分钟",
+        "平均速率 0.0 块/分钟",
+        "剩余时间（整体） 计算中…",
+        "整体预计（净速率） 计算中…"
+      ],
+      "timestamp": "2026-12-10T18:59:37.178Z"
+    }
+  ],
+  "food": {
+    "defaultChecked": true,
+    "api": {
+      "putOffStatus": 200,
+      "getOff": {
+        "status": 200,
+        "json": {
+          "item_id": "minecraft:cooked_porkchop",
+          "go_command": "/res tp lixiangxiang.qwp",
+          "wait_after_go_ms": 5000,
+          "auto_food_enabled": false,
+          "eat_threshold_food": 15,
+          "eat_threshold_health": 15,
+          "food_boxes": []
+        }
+      },
+      "offVal": false,
+      "putOnStatus": 200,
+      "getOn": {
+        "status": 200,
+        "json": {
+          "item_id": "minecraft:cooked_porkchop",
+          "go_command": "/res tp lixiangxiang.qwp",
+          "wait_after_go_ms": 5000,
+          "auto_food_enabled": true,
+          "eat_threshold_food": 15,
+          "eat_threshold_health": 15,
+          "food_boxes": []
+        }
+      },
+      "onVal": true
+    },
+    "uiCheckedAfterOff": false,
+    "uiCheckedAfterOn": true,
+    "twoStateOk": true
+  },
+  "bigmap": {
+    "task_id": "b91b2104578a",
+    "name": "stress512",
+    "total": 262144,
+    "proj": "mapart_512_stress",
+    "headerProgress": "0 / 262144 方块 · 0%",
+    "statusTag": "草稿",
+    "stats": [
+      "任务状态 草稿",
+      "投影朝向 0°（北 / 原方向）",
+      "建造模式 打印机",
+      "已放 / 总数 0 / 262144",
+      "进度 0%",
+      "已耗时 0分 0秒",
+      "当前速率 0.0 块/分钟",
+      "平均速率 0.0 块/分钟",
+      "剩余时间（整体） 计算中…",
+      "整体预计（净速率） 计算中…"
+    ],
+    "timestamp": "2026-12-10T19:00:00.426Z"
+  },
+  "tasks": [
+    {
+      "task_id": "b91b2104578a",
+      "name": "stress512",
+      "status": "draft",
+      "placed": 0,
+      "total": 262144,
+      "proj": "mapart_512_stress"
+    },
+    {
+      "task_id": "b2ad3196764d",
+      "name": "flat16-scratch",
+      "status": "completed",
+      "placed": 256,
+      "total": 256,
+      "proj": "flat-16x16"
+    },
+    {
+      "task_id": "e355f7135a3c",
+      "name": "flat16-bug8b",
+      "status": "completed",
+      "placed": 256,
+      "total": 256,
+      "proj": "flat-16x16"
+    },
+    {
+      "task_id": "c763d0c0fe3e",
+      "name": "flat16-bug8",
+      "status": "cancelled",
+      "placed": 0,
+      "total": 256,
+      "proj": "flat-16x16"
+    },
+    {
+      "task_id": "480e166df9d3",
+      "name": "restock-flat8",
+      "status": "completed",
+      "placed": 64,
+      "total": 64,
+      "proj": "flat-8x8"
+    },
+    {
+      "task_id": "376f92b230f3",
+      "name": "restock-flat16",
+      "status": "draft",
+      "placed": 0,
+      "total": 256,
+      "proj": "flat-16x16"
+    },
+    {
+      "task_id": "645a1fe944b0",
+      "name": "flat16",
+      "status": "failed",
+      "placed": 251,
+      "total": 256,
+      "proj": "flat-16x16"
+    },
+    {
+      "task_id": "27d7549b8786",
+      "name": "full128",
+      "status": "running",
+      "placed": 4028,
+      "total": 16384,
+      "proj": "mapart_128_fullcolor"
+    },
+    {
+      "task_id": "f88a1fd7554e",
+      "name": "smoke-flat8",
+      "status": "completed",
+      "placed": 64,
+      "total": 64,
+      "proj": "flat-8x8"
+    }
+  ],
+  "runningTaskId": "27d7549b8786",
+  "detailConsoleErrors": [
+    "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+  ]
+}

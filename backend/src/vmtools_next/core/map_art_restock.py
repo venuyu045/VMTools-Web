@@ -35,6 +35,8 @@ logger = logging.getLogger("vmtools.map_art_restock")
 
 # 单次取货量（一组）
 STACK_SIZE = 64
+# 单坐标单趟最多连续取几组（2026-12-11 小区批量补货；16 组=1024 块，防一次搬空/塞满背包）
+MAX_STACKS_PER_TRIP = 16
 # withdraw 后背包确认轮询次数/间隔
 CONFIRM_ROUNDS = 10
 CONFIRM_INTERVAL_S = 0.3
@@ -282,12 +284,18 @@ class ShulkerRestocker:
     async def restock_material(self, clean_id: str, target_count: int, boxes: list) -> int:
         """按坐标列表取货直到背包 ≥ target_count（或坐标取尽）。
 
+        2026-12-11 需求 A（小区批量补货）：由「一次只取 1 组(64)就返回」改为
+        **按 target_count 连续多组取货**——小区一次要 white 400 时，会在箱内
+        连续 withdraw 直到够 400 / 箱空 / 背包无空槽。旧行为对 target≤64 完全等价
+        （单组），对 target>64 才真正生效（这是此前「补货永远只补 64、大图反复缺料」的根因）。
+
         Returns: 背包确认后的实际持有量（>0 表示有收获；可能 < target_count）。
         """
         if not boxes:
             self._activity("warn", f"{clean_id} 任务需要但未配置潜影盒坐标，跳过补货")
             return await self._check_inventory(clean_id)
 
+        target_count = max(0, int(target_count))
         for (bx, by, bz) in boxes:
             key = (bx, by, bz)
             if key in self._drained:
@@ -301,8 +309,12 @@ class ShulkerRestocker:
                 return have
 
             got = await self._restock_from_one(clean_id, target_count, bx, by, bz)
-            if got > 0:
+            if got >= target_count:
                 return got
+            # 本箱未取够（可能取空/容量不够）→ 继续下一个坐标做余量
+            if got > 0:
+                self._activity(
+                    "info", f"{clean_id} 已达 {got}/{target_count}，继续下一坐标补余量")
 
         return await self._check_inventory(clean_id)
 
@@ -310,58 +322,57 @@ class ShulkerRestocker:
 
     async def _restock_from_one(self, clean_id: str, target_count: int,
                                 bx: int, by: int, bz: int) -> int:
-        """单个坐标取货（寻路→开箱→取→关箱→确认）。返回背包确认后的持有量（>0=有收获）。"""
-        self._activity("info", f"寻路到潜影盒 ({bx},{by},{bz}) 取 {clean_id}")
+        """单个坐标取货（寻路→开箱→取多组→关箱→确认）。返回背包确认后的持有量。
+
+        2026-12-11 需求 A：开一次箱后，在窗口内**连续 withdraw 多组**直到
+        ``have + 已取 >= target_count`` / 无空槽 / 容器取空 / 达到 ``MAX_STACKS_PER_TRIP``。
+        服务器每次 withdraw 立即扣箱入包（客户端背包快照在窗口期滞后，故关箱后统一确认）。
+        """
+        self._activity("info", f"寻路到潜影盒 ({bx},{by},{bz}) 取 {clean_id}（目标 {target_count}）")
         t0 = time.monotonic()
         moved = await self._move_to_cb(bx, by, bz)
         self._activity("debug",
                        f"寻路到 ({bx},{by},{bz}) {'成功' if moved else '失败'}，耗时 {time.monotonic() - t0:.1f}s")
         if not moved:
-            # 2026-08-15 P3：寻路失败（客户端 chunk 数据旧/baritone no_path）≠箱子不可达——
-            # bot 传送到仓库后可能已在箱子 reach 内，直接尝试开箱（open_container_at
-            # 需要靠近才会成功；若太远会失败并返回 0，不影响正确性）。
             self._activity("debug",
                            f"寻路到 ({bx},{by},{bz}) 失败，尝试直接开箱（bot 可能在附近）")
         container_id = await self._open_box(bx, by, bz)
         if not container_id:
             return 0
 
-        # ⚠️ 2026-08-16 修复：Via 不推送窗口/背包更新——容器【打开期间】
-        # get_inventory_snapshot 读到的玩家背包恒为空（客户端未同步），
-        # 只有【关箱后】服务器才把背包数据同步给客户端。
-        # 原实现 with withdraw 后立即 check_inventory（窗口开着）→ 永远读到 0
-        # → 明明取到货却误判"未取到"→ 标记 drained → 补货全部失败（真机复现：
-        # withdraw success + 关箱后背包有 white_concrete×64，但日志报"未取到"）。
-        # 修复：先关箱，再轮询确认背包。
-        withdraw_ok = False
+        have_before = await self._check_inventory(clean_id)
+        need = max(0, int(target_count) - int(have_before))
+        # 需要取几组：受目标缺额与单趟上限约束
+        want_stacks = min(
+            MAX_STACKS_PER_TRIP,
+            int((need + STACK_SIZE - 1) // STACK_SIZE) if need > 0 else 0,
+        )
+        withdraw_ok_any = False
+        taken_stacks = 0
         try:
-            # 2026-08-15 用户实测纠正：一次只取【一组】（64），不循环到 target——
-            # 原循环在背包快照滞后时会把容器搬空（每种颜色拿 256+，背包塞满后续颜色装不下）。
-            withdraw_ok = await self._withdraw_once(clean_id, container_id, bx, by, bz)
+            for _ in range(want_stacks):
+                if not await self._has_free_slot():
+                    self._activity("warn", "背包无空槽，停止连续取货")
+                    break
+                ok = await self._withdraw_once(clean_id, container_id, bx, by, bz)
+                if not ok:
+                    break
+                withdraw_ok_any = True
+                taken_stacks += 1
         finally:
             await self._close_box(container_id)
-        # ⚠️ 2026-08-16：关箱是异步（服务器确认窗口关闭后才把背包数据同步给客户端），
-        # 立即读背包可能读到【窗口残留数据】→ 误判"取到"（实际背包无货 → 后续 select 失败）。
-        # 等 0.8s（Via 关箱同步）再确认。
+        # 关箱后（Via/服务端同步背包）轮询确认
         await asyncio.sleep(0.8)
-
-        if withdraw_ok:
-            # 关箱后（Via 客户端背包已同步）轮询确认
+        if withdraw_ok_any:
             for _i in range(CONFIRM_ROUNDS):
-                await asyncio.sleep(CONFIRM_INTERVAL_S)
                 if await self._check_inventory(clean_id) > 0:
                     break
-            have = await self._check_inventory(clean_id)
-            if have > 0:
-                self._activity("info", f"取到 {clean_id} ×{have}（{bx},{by},{bz}）")
-                return have
-        else:
-            # withdraw 返回失败（Node 端找不到物品等）：关箱后仍确认一次背包
-            # （防 Node 端误报——点击成功但客户端 selectedItem 未同步）
-            have = await self._check_inventory(clean_id)
-            if have > 0:
-                self._activity("info", f"取到 {clean_id} ×{have}（{bx},{by},{bz}）")
-                return have
+                await asyncio.sleep(CONFIRM_INTERVAL_S)
+        have = await self._check_inventory(clean_id)
+        if have > 0 and (withdraw_ok_any or have > have_before):
+            self._activity(
+                "info", f"取到 {clean_id} ×{have}（本次 {taken_stacks} 组，{bx},{by},{bz}）")
+            return have
 
         # 关箱后确认仍无 → 判定该坐标无货（dryTicks 记忆，本轮跳过）
         self._drained.add((bx, by, bz))
@@ -423,3 +434,129 @@ class ShulkerRestocker:
             return False
         except Exception:
             return True  # 查询失败不拦截（保持现状行为）
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 无 /clear 动态差额补货（需求模块 1.2）——纯逻辑（可单测，不依赖网络）
+#   补货前先 scan_inventory 盘点各色存量，只取「目标需求 - 当前存量」差额；
+#   背包空闲槽不足阈值时，才逐件丢弃「非本任务材料 且 不在 工具/食物/建造材料白名单」
+#   的杂物（苦力怕/骷髅掉落等），绝不丢工具/有效建材。
+# ──────────────────────────────────────────────────────────────────────────────
+# 工具/装备白名单（按名字后缀/整名匹配；宁可少丢，绝不丢工具）
+_TOOL_NAMES = {
+    "shears", "flint_and_steel", "shield", "bow", "crossbow", "arrow", "ender_pearl",
+    "water_bucket", "lava_bucket", "bucket", "milk_bucket", "compass", "clock",
+    "elytra", "totem_of_undying", "firework_rocket", "torch", "oak_torch",
+}
+_TOOL_SUFFIXES = ("_pickaxe", "_axe", "_shovel", "_hoe", "_sword", "_helmet",
+                  "_chestplate", "_leggings", "_boots", "_bucket")
+# 食物白名单（按名字片段，涵盖常见猪排/面包等；避免误丢副手食物）
+_FOOD_HINTS = ("cooked", "porkchop", "beef", "chicken", "mutton", "rabbit", "cod",
+               "salmon", "bread", "carrot", "apple", "potato", "stew", "berries",
+               "melon_slice", "cookie", "pumpkin_pie", "beetroot", "dried_kelp",
+               "honey_bottle", "golden_apple")
+# 建造材料白名单（按名字后缀/片段；地图画/建造常用方块，绝不丢）
+_BUILD_HINTS = (
+    "_concrete", "_concrete_powder", "_wool", "_terracotta", "_glazed_terracotta",
+    "_stained_glass", "_glass", "_planks", "_log", "_wood", "_stone", "_bricks",
+    "_block", "_slab", "_stairs", "_wall", "_fence", "_fence_gate", "_carpet",
+    "sandstone", "quartz", "prismarine", "deepslate", "blackstone", "calcite",
+    "dripstone", "basalt", "tuff", "mud_bricks", "copper", "amethyst", "purpur",
+    "netherrack", "end_stone", "obsidian", "bedrock", "gravel", "dirt", "grass_block",
+    "podzol", "mycelium", "snow_block", "ice", "packed_ice", "blue_ice", "magma_block",
+    "clay", "bricks", "glass", "sand",
+)
+
+
+def _norm_item(name: object) -> str:
+    """归一化物品名（去 minecraft: 前缀 / 去 [state] 后缀 / 小写）。"""
+    s = str(name or "").strip().lower()
+    s = s.split("[", 1)[0].strip()
+    if s.startswith("minecraft:"):
+        s = s[len("minecraft:"):]
+    return s
+
+
+def is_keep_item(name: object, keep: Optional[set] = None) -> bool:
+    """判断物品是否必须保留（工具/食物/建造材料/本任务材料白名单）。
+
+    ``keep``：本任务显式需要保留的归一化物品集合（如区域材料 / 食物 / 手持）。
+    只要命中任一白名单即视为「必须保留」，绝不作为杂物丢弃。
+    """
+    n = _norm_item(name)
+    if not n:
+        return True
+    if keep and n in keep:
+        return True
+    if n in _TOOL_NAMES or n.endswith(_TOOL_SUFFIXES):
+        return True
+    if any(h in n for h in _FOOD_HINTS):
+        return True
+    if any(h in n for h in _BUILD_HINTS):
+        return True
+    return False
+
+
+def differential_need(need: Optional[dict], have: Optional[dict]) -> dict:
+    """差额补货：返回 ``{color: max(0, need - have)}``（只含差额 > 0 的色）。
+
+    需求模块 1.2：只取「目标需求 - 当前存量」，绝不重复搬已持有材料。
+    """
+    have_norm: dict[str, int] = {}
+    for k, v in (have or {}).items():
+        nk = _norm_item(k)
+        try:
+            have_norm[nk] = have_norm.get(nk, 0) + max(0, int(v))
+        except (TypeError, ValueError):
+            continue
+    out: dict[str, int] = {}
+    for k, v in (need or {}).items():
+        nk = _norm_item(k)
+        if not nk:
+            continue
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            iv = 0
+        diff = iv - have_norm.get(nk, 0)
+        if diff > 0:
+            out[nk] = out.get(nk, 0) + diff
+    return out
+
+
+def select_junk_to_drop(
+    inventory: list[dict],
+    keep: Optional[set] = None,
+    free_slots: int = 0,
+    threshold: int = 8,
+    max_drop_kinds: int = 64,
+) -> list[dict]:
+    """选定要丢弃的杂物（纯函数）。仅当 ``free_slots < threshold`` 才返回非空。
+
+    - ``inventory``：[{item/type, count, slot?}]（物品名任意格式，内部归一化比较）；
+    - 逐件判断：命中工具/食物/建造材料/``keep`` 白名单 → 保留；否则作为杂物；
+    - 返回 ``[{item, count, slot}]``（item 用原样名字，供 drop_inventory_item 精确丢弃）；
+    - 绝不返回空名字/数量<=0/白名单物品；最多 ``max_drop_kinds`` 种，防误伤。
+    """
+    if int(free_slots) >= int(threshold):
+        return []
+    out: list[dict] = []
+    for it in (inventory or []):
+        if len(out) >= max_drop_kinds:
+            break
+        raw = it.get("item") or it.get("type") or it.get("name") or ""
+        n = _norm_item(raw)
+        try:
+            cnt = int(it.get("count", 0) or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        if not n or cnt <= 0:
+            continue
+        if is_keep_item(n, keep):
+            continue
+        rec = {"item": raw if raw else n, "count": cnt}
+        if it.get("slot") is not None:
+            rec["slot"] = it.get("slot")
+        out.append(rec)
+    return out
+

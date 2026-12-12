@@ -37,9 +37,9 @@ function makeIo(world, inventory, log, stateFn = null) {
       if (inventory.has(n)) { held = n; return { success: true, item: n }; }
       return { success: false, error: `Item ${itemType} not found in inventory` };
     },
-    placeBlock: async ({ x, y, z, face }) => {
+    placeBlock: async ({ x, y, z, face, trust_down, force_look_ignore }) => {
       if (!held) return { success: false, error: 'No item in hand' };
-      log.push({ x, y, z, block: held, face });
+      log.push({ x, y, z, block: held, face, trust_down, force_look_ignore });
       // 假放置：把世界该格设为手持方块；props 由 stateFn(face) 决定（用于模拟不同点击面得到不同状态）
       const props = stateFn ? (stateFn(face) || {}) : {};
       world.set(positionKey(x, y, z), { name: held, props });
@@ -126,7 +126,7 @@ async function testCase(name, fn) {
     ]);
     job.finalize();
     const engine = new PrinterEngine(makeBot({ x: 1, y: 64, z: 1 }), io, {
-      range: 10, blocksPerTick: 16, verify: true, verifyDelayMs: 0, reconcileOnStart: false, tickIntervalMs: 5,
+      range: 10, blocksPerTick: 16, verify: true, verifyDelayMs: 0, reconcileOnStart: false, tickIntervalMs: 5, referenceAware: false,
     });
     engine.loadJob(job);
     await runUntilComplete(engine);
@@ -152,7 +152,7 @@ async function testCase(name, fn) {
     ]);
     job.finalize();
     const engine = new PrinterEngine(makeBot({ x: 5, y: 80, z: 5 }), io, {
-      range: 10, blocksPerTick: 16, verify: true, verifyDelayMs: 0, reconcileOnStart: false, tickIntervalMs: 5,
+      range: 10, blocksPerTick: 16, verify: true, verifyDelayMs: 0, reconcileOnStart: false, tickIntervalMs: 5, referenceAware: false,
     });
     engine.loadJob(job);
     const s = await runUntilComplete(engine, 1500);
@@ -399,7 +399,7 @@ async function testCase(name, fn) {
     job.finalize();
     const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
       range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
-      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail', failCooldownMs: 1,
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, referenceAware: false, stallAction: 'fail', failCooldownMs: 1,
     });
     engine.loadJob(job);
     const s = await runUntilComplete(engine, 3000);
@@ -419,7 +419,7 @@ async function testCase(name, fn) {
     job.finalize();
     const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
       range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
-      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail',
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, referenceAware: false, stallAction: 'fail',
     });
     engine.loadJob(job);
     const s = await runUntilComplete(engine, 3000);
@@ -446,7 +446,7 @@ async function testCase(name, fn) {
     job.finalize();
     const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
       range: 8, blocksPerTick: 16, verify: true, verifyPollMs: 1, verifyTimeoutMs: 10,
-      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, stallAction: 'fail', failCooldownMs: 1,
+      reconcileOnStart: false, tickIntervalMs: 10, stallTimeoutMs: 30, referenceAware: false, stallAction: 'fail', failCooldownMs: 1,
     });
     engine.loadJob(job);
     const s = await runUntilComplete(engine, 4000);
@@ -571,6 +571,190 @@ async function testCase(name, fn) {
     assert.strictEqual(engine.opts.stairFacingMode, 'none', '应已回退为 none');
     const warns = log.filter((e) => e && e.event === 'printer_warn');
     assert.strictEqual(warns.length, 1, '应只 warn 一次，实际 ' + warns.length);
+  });
+
+  // ── T20：批量流水线——一次连发多块 → 批量校验，计数正确 ──
+  await testCase('T20 批量流水线：连发多块+批量校验计数正确', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const job = new PrinterJob('T20');
+    const targets = [];
+    for (let i = 0; i < 6; i++) targets.push([i, 64, 0, 'minecraft:stone']);
+    job.addTargets(targets);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, batchSize: 6, batchVerify: true, safeMode: false, referenceAware: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 30, reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 6, '应完成 6 块，实际 ' + s.done);
+    assert.strictEqual(s.remaining, 0);
+    const places = log.filter((x) => x.block);
+    assert.strictEqual(places.length, 6, '应发 6 次放置，实际 ' + places.length);
+    // 批量证据：同一批内一次 sent 了多块，且批量校验轮次 > 0
+    assert.ok(engine._stats.maxBatch >= 4, '应一次连发多块(maxBatch>=4)，实际 ' + engine._stats.maxBatch);
+    assert.strictEqual(engine._stats.packetsSent, 6, '发包数应为 6，实际 ' + engine._stats.packetsSent);
+    assert.ok(engine._stats.verifiedBatches >= 1, '应发生过批量校验');
+  });
+
+  // ── T21：批量校验未确认（服务器未落地）→ 绝不计入 done ──
+  await testCase('T21 批量校验未确认不计 done（不假成功）', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    // 覆盖 placeBlock：返回成功但「服务器不落地」（世界不更新），模拟发包被吞/未同步
+    io.placeBlock = async ({ x, y, z }) => { log.push({ x, y, z, block: 'stone', ghost: true }); return { success: true }; };
+    const job = new PrinterJob('T21');
+    job.addTargets([[0, 64, 0, 'stone'], [1, 64, 0, 'stone'], [2, 64, 0, 'stone'], [3, 64, 0, 'stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 1, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, batchSize: 8, batchVerify: true, safeMode: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 30, reconcileOnStart: false,
+      tickIntervalMs: 5, failCooldownMs: 500, referenceAware: false,
+    });
+    engine.loadJob(job);
+    await engine.start();
+    await new Promise((r) => setTimeout(r, 250));
+    const s = engine.getStatus();
+    await engine.stop();
+    assert.strictEqual(s.done, 0, '未落地不应计入 done，实际 ' + s.done);
+    assert.strictEqual(s.remaining, 4, '未确认目标应保留在 remaining，实际 ' + s.remaining);
+    assert.ok(engine._stats.packetsSent >= 1, '应尝试过发包');
+  });
+
+  // ── T22：safeMode 生效上限 + 发包节流；高速档不受限 ──
+  await testCase('T22 safeMode 生效上限与发包节流', async () => {
+    const mk = (opts) => new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), makeIo(makeWorld({}), new Set(['stone']), []), opts);
+    const eSafe = mk({ safeMode: true, blocksPerTick: 32, batchSize: 16, safeModeMaxPerTick: 2, safeModeMaxBatch: 3 });
+    assert.strictEqual(eSafe._effectiveBlocksPerTick(), 2, 'safeMode 应把每 tick 上限压到 2');
+    assert.strictEqual(eSafe._effectiveBatchSize(), 3, 'safeMode 应把批量上限压到 3');
+    const eFast = mk({ safeMode: false, blocksPerTick: 32, batchSize: 16 });
+    assert.strictEqual(eFast._effectiveBlocksPerTick(), 32, '高速档每 tick 上限=blocksPerTick');
+    assert.strictEqual(eFast._effectiveBatchSize(), 16, '高速档批量=batchSize');
+    // 发包节流计时：maxPerSec=100 → 间隔 10ms；连续 5 次至少约 40ms
+    const eRate = mk({ safeMode: true, safeModeMaxPacketsPerSec: 100 });
+    const t0 = Date.now();
+    for (let i = 0; i < 5; i++) await eRate._awaitPacketSlot();
+    const dt = Date.now() - t0;
+    assert.ok(dt >= 30, 'safeMode 连续 5 次发包应被节流(>=30ms)，实际 ' + dt + 'ms');
+    // 高速档不节流（立即返回）
+    const eNo = mk({ safeMode: false, safeModeMaxPacketsPerSec: 1 });
+    const t1 = Date.now();
+    for (let i = 0; i < 5; i++) await eNo._awaitPacketSlot();
+    assert.ok(Date.now() - t1 < 30, 'safeMode=false 不应节流');
+  });
+
+  // ── T23：batchVerify=false 回到逐块校验（对照/回滚路径） ──
+  await testCase('T23 batchVerify=false 回逐块校验（对照/回滚）', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const job = new PrinterJob('T23');
+    job.addTargets([[0, 64, 0, 'stone'], [1, 64, 0, 'stone'], [2, 64, 0, 'stone'], [3, 64, 0, 'stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 1, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 16, batchSize: 8, batchVerify: false, safeMode: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 4, '逐块校验也应完成 4 块，实际 ' + s.done);
+    assert.strictEqual(engine._stats.batches, 0, 'batchVerify=false 不应使用批量校验');
+    const places = log.filter((x) => x.block);
+    assert.strictEqual(places.length, 4, '应放 4 次，实际 ' + places.length);
+  });
+
+  // ── T24：trustDown 开关透传到 placeBlock（平坦地图画快路径） ──
+  await testCase('T24 trustDown 透传到 placeBlock（平坦快路径开关）', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone']), log);
+    const job = new PrinterJob('T24');
+    job.addTargets([[0, 64, 0, 'stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+      range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false,
+      trustDown: true, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+      reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 1, '应完成 1 块');
+    const place = log.find((x) => x.block);
+    assert.strictEqual(place.trust_down, true, 'trustDown=true 应透传 trust_down 给 placeBlock');
+  });
+
+  // ── T25：referenceAware 分层推进（依赖块延后，不误触发垫块） ──
+  await testCase('T25 referenceAware 分层推进（依赖块延后）', async () => {
+    // 平台在 (0,63,0)；目标 (0,64,0) 底层 + (0,65,0) 顶层（顶层依赖底层先放）
+    const run = async (referenceAware) => {
+      const world = makeWorld({ '0,63,0': 'stone' });
+      const log = [];
+      const io = makeIo(world, new Set(['stone']), log);
+      const job = new PrinterJob('T25');
+      job.addTargets([[0, 64, 0, 'minecraft:stone'], [0, 65, 0, 'minecraft:stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false,
+        referenceAware, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, tickIntervalMs: 5,
+      });
+      engine.loadJob(job);
+      const s = await runUntilComplete(engine, 3000);
+      const seq = log.filter((x) => x.block).map((x) => [x.x, x.y, x.z].join(','));
+      return { s, seq, stats: engine._stats };
+    };
+    // 开启：底层先放、顶层后放（不同批），最终都完成
+    const on = await run(true);
+    assert.strictEqual(on.s.done, 2, 'referenceAware 应最终完成 2 块，实际 ' + on.s.done);
+    assert.deepStrictEqual(on.seq, ['0,64,0', '0,65,0'], '应先放下层再放上层，实际 ' + JSON.stringify(on.seq));
+    assert.ok(on.stats.maxBatch <= 1, '依赖块不应同批发送，实际 maxBatch=' + on.stats.maxBatch);
+    // 关闭：fake 无需真实参考，两块可同批发送
+    const off = await run(false);
+    assert.strictEqual(off.s.done, 2, '关闭时也应完成 2 块，实际 ' + off.s.done);
+    assert.ok(off.stats.maxBatch >= 2, '关闭时两块应同批发送，实际 maxBatch=' + off.stats.maxBatch);
+  });
+
+  // ── T26：fastLook 非朝向类跳过逐块 lookAt（force_look_ignore），楼梯不受影响 ──
+  await testCase('T26 fastLook 非朝向类用 force_look_ignore', async () => {
+    const world = makeWorld({});
+    const log = [];
+    const io = makeIo(world, new Set(['stone', 'oak_stairs']), log);
+    let lookAtCalls = 0;
+    const bot = { entity: { position: { x: 0, y: 64, z: 0 } }, look: async () => {}, lookAt: async () => { lookAtCalls++; } };
+    const job = new PrinterJob('T26');
+    job.addTargets([[0, 64, 0, 'minecraft:stone'], [1, 64, 0, 'minecraft:stone']]);
+    job.finalize();
+    const engine = new PrinterEngine(bot, io, {
+      range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false, fastLook: true, referenceAware: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false, tickIntervalMs: 5,
+    });
+    engine.loadJob(job);
+    const s = await runUntilComplete(engine, 3000);
+    assert.strictEqual(s.done, 2, '应完成 2 块');
+    const places = log.filter((x) => x.block);
+    assert.ok(places.every((p) => p.force_look_ignore === true), '非朝向类应 force_look_ignore=true，实际 ' + JSON.stringify(places.map((p) => p.force_look_ignore)));
+    assert.ok(lookAtCalls >= 1, '每批应调用一次 bot.lookAt(force)');
+
+    // 楼梯：即使 fastLook=true 也不得用 ignore（保留真实 lookAt 决定朝向）
+    const world2 = makeWorld({});
+    const log2 = [];
+    const io2 = makeIo(world2, new Set(['oak_stairs']), log2);
+    const bot2 = { entity: { position: { x: 0, y: 64, z: 0 } }, look: async () => {}, lookAt: async () => {} };
+    const job2 = new PrinterJob('T26b');
+    job2.addTargets([[0, 64, 0, 'minecraft:oak_stairs', { facing: 'east', half: 'bottom' }]]);
+    job2.finalize();
+    const engine2 = new PrinterEngine(bot2, io2, {
+      range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false, fastLook: true, referenceAware: false,
+      verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false, tickIntervalMs: 5,
+      stateMismatchMax: 3, failCooldownMs: 1,
+    });
+    engine2.loadJob(job2);
+    await runUntilComplete(engine2, 2000);
+    const p2 = log2.find((x) => x.block);
+    assert.ok(p2 && p2.force_look_ignore === false, '楼梯不应 force_look_ignore');
   });
 
   // ── 汇总 ──

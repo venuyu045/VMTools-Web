@@ -85,6 +85,8 @@ interface NavItem {
   path: string
   label: string
   minRole: MinRole
+  /** 访客（未登录）是否隐藏该项；用于把「仅管理员」入口从访客侧栏移除（默认 false） */
+  guestHidden?: boolean
 }
 
 interface NavGroup {
@@ -142,7 +144,7 @@ function onNavClick() {
 /**
  * 侧边栏导航（抽屉式，分组可折叠）
  * - 用户(1)：仪表盘、玩家列表、妙妙工具、MCC/MF 状态、仓库状态
- * - 管理员(2)：+ MCC 管理、MF 管理、上下线提醒、仓库管理、地图画建造、物流管理、系统监控
+ * - 管理员(2)：+ 调度中心、MCC 管理、MF 管理、上下线提醒、仓库管理、地图画建造、物流管理、系统监控
  * - 站点管理员(3)：全部 + 成员管理、系统配置、插件管理
  *
  * 可见性规则（2026-08-12 权限可见性改造）：
@@ -169,7 +171,6 @@ const navGroups: NavGroup[] = [
     guestExpandable: true,
     items: [
       { path: '/player-tracking', label: '玩家列表', minRole: 1 },
-      { path: '/tasks', label: '任务中心', minRole: 1 },
       // 时装相关入口已收拢到「时装中心」（顶部入口 + 专属侧边栏），此处不再显示
       { path: '/miaomiao', label: '妙妙工具', minRole: 1 },
       { path: '/mcc-status', label: 'MCC 状态', minRole: 1 },
@@ -183,6 +184,8 @@ const navGroups: NavGroup[] = [
     guestVisible: true,
     guestExpandable: true,
     items: [
+      // 调度中心：仅管理员（admin / site_admin）可见可访问；访客侧栏亦隐藏（2026-12-11）
+      { path: '/tasks', label: '调度中心', minRole: 2, guestHidden: true },
       { path: '/task-manage', label: '任务管理', minRole: 2 },
       { path: '/mcc-instances', label: 'MCC 管理', minRole: 2 },
       { path: '/mf-instances', label: 'MF 管理', minRole: 2 },
@@ -222,7 +225,7 @@ const visibleGroups = computed<VisibleGroup[]>(() => {
       const expandable = loggedIn ? rank >= group.expandMinRank : (group.guestExpandable ?? false)
       const items = loggedIn
         ? group.items.filter(item => item.minRole <= rank)
-        : group.items
+        : group.items.filter(item => !item.guestHidden)
       return { ...group, visible, expandable, items }
     })
     .filter(group => group.visible)

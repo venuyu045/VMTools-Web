@@ -52,10 +52,19 @@
       <span v-if="isPaused" class="paused-hint">已暂停 · Bot 保持待命，点「继续」从断点恢复</span>
     </div>
 
-    <!-- 主体：左侧面板（预览已彻底移除 2026-08-18，用户确认不需要）+ 右侧面板 -->
+    <!-- 主体：左侧预览 + 补货/日志/背包；右侧状态 -->
     <div class="main-content">
-      <!-- 左侧：补货仓库配置 + 实时日志 + Bot 背包 -->
+      <!-- 左侧：2D 实时预览（2026-12-11 重建 Canvas 2D）+ 补货配置 + 实时日志 + Bot 背包 -->
       <div class="canvas-area">
+        <MapProgressCanvas
+          :task-id="taskId"
+          :task-name="task?.name"
+          :materials="materials"
+          :bots="bots"
+          :status="displayStatus"
+          class="progress-canvas"
+        />
+
         <SupplyConfigPanel :task-id="taskId" class="supply-panel" />
 
         <!-- 实时日志终端（2026-08-14：仓库补货列表下面，bot 活动实时反馈） -->
@@ -228,6 +237,7 @@ import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import SupplyConfigPanel from '@/components/build/SupplyConfigPanel.vue'
+import MapProgressCanvas from '@/components/build/MapProgressCanvas.vue'
 import BuildLogPanel from '@/components/build/BuildLogPanel.vue'
 import BotInventoryPanel from '@/components/build/BotInventoryPanel.vue'
 import ItemIcon from '@/components/ItemIcon.vue'
@@ -555,7 +565,10 @@ function formatEta(secs: number | null | undefined): string {
   if (secs === null || secs === undefined || !Number.isFinite(Number(secs))) return '计算中…'
   const n = Number(secs)
   if (n <= 0) {
-    if (displayStatus.value === 'completed') return '已完成'
+    const s = displayStatus.value
+    if (s === 'completed') return '已完成'
+    // 2026-12-10 修复：失败/取消也是终态，剩余时间应显示「已结束」而非永远停在「计算中…」
+    if (s === 'failed' || s === 'cancelled') return '已结束'
     if (isPaused.value) return '已暂停'
     return '计算中…'
   }
@@ -663,6 +676,35 @@ async function fetchTask() {
   }
 }
 
+/**
+ * 2026-12-10：REST 兜底轮询（5s）。仅当 socket 未连接且任务未到终态时执行，
+ * 断线期间也能刷新状态/进度（连上后由 build_progress 实时推送接管，不再轮询，避免互相覆盖）。
+ * 进入终态后补齐 elapsed/eta/平均速率（与首次 REST 加载同口径），随后本定时器自然空转。
+ */
+const FALLBACK_POLL_MS = 5000
+let fallbackTimer: number | undefined
+
+async function pollFallback() {
+  if (sockConnected()) return
+  if (TERMINAL_STATUSES.includes(displayStatus.value)) return
+  try {
+    const { data } = await mapArtApi.getTask(taskId.value)
+    const nextStatus = data.status || ''
+    const placed = data.progress?.placed_blocks ?? data.placed_blocks
+    const total = data.progress?.total_blocks ?? data.total_blocks
+    task.value = {
+      ...(task.value || { task_id: taskId.value }),
+      ...(typeof placed === 'number' ? { placed_blocks: placed } : {}),
+      ...(typeof total === 'number' ? { total_blocks: total } : {}),
+      ...(nextStatus ? { status: nextStatus } : {}),
+    } as MapArtTaskDetail
+    if (nextStatus) restStatus.value = nextStatus
+    if (TERMINAL_STATUSES.includes(nextStatus)) applyRestStatsFallback(data)
+  } catch {
+    /* 静默：下一轮或重连后再试 */
+  }
+}
+
 const ACTION_LABELS: Record<string, string> = {
   start: '开始', pause: '暂停', resume: '继续', stop: '停止',
 }
@@ -724,6 +766,8 @@ onMounted(() => {
   sockOn('build_alert', onBuildAlert)
   void ensureJoined()
   fetchTask()
+  // 2026-12-10：REST 兜底轮询，仅在断线/未到终态时实际发请求（见 pollFallback）
+  fallbackTimer = window.setInterval(pollFallback, FALLBACK_POLL_MS)
 })
 
 onUnmounted(() => {
@@ -732,6 +776,10 @@ onUnmounted(() => {
   sockOff('build_bot_status', onBuildBotStatus)
   sockOff('build_squad_status', onBuildSquadStatus)
   sockOff('build_alert', onBuildAlert)
+  if (fallbackTimer !== undefined) {
+    window.clearInterval(fallbackTimer)
+    fallbackTimer = undefined
+  }
   sockEmit('build_map_leave', { task_id: taskId.value })
 })
 
@@ -850,6 +898,7 @@ function onBuildAlert(data: MapArtBuildAlert) {
   overflow-y: auto;
 }
 .supply-panel { margin-top: 4px; }
+.progress-canvas { flex-shrink: 0; }
 .bot-manage-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .bot-manage-bar .el-select { flex: 1; min-width: 0; }
 .manage-hint { font-size: 11px; color: var(--text-muted); white-space: nowrap; }

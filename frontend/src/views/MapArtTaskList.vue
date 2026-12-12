@@ -3,10 +3,24 @@
     <div class="page-header">
       <h2>地图画建造任务</h2>
       <div class="header-actions">
+        <el-button @click="openCmdDialog">补货指令映射</el-button>
         <el-button @click="showTemplates = true">补货仓库</el-button>
         <el-button type="primary" @click="showCreate = true">+ 新建任务</el-button>
       </div>
     </div>
+
+    <!-- 补货指令映射（颜色—传送指令，契约 §3.3；全局入口：选任务后编辑其映射） -->
+    <el-dialog v-model="cmdDialog" title="补货指令映射（颜色 → 传送指令）" width="800px" append-to-body>
+      <el-form inline size="small" class="cmd-task-form">
+        <el-form-item label="选择任务">
+          <el-select v-model="cmdTaskId" placeholder="选择要配置的地图画任务" style="width: 320px">
+            <el-option v-for="t in tasks" :key="t.task_id" :label="t.name || t.task_id" :value="t.task_id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <SupplyCommandEditor v-if="cmdTaskId" :key="cmdTaskId" :task-id="cmdTaskId" />
+      <div v-else class="cmd-empty">请选择一个任务后再配置补货指令映射</div>
+    </el-dialog>
 
     <!-- 补货仓库（2026-08-14 三期：全局仓库为主，模板保留为备份） -->
     <el-dialog v-model="showTemplates" title="补货仓库" width="760px">
@@ -120,6 +134,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { errMsg } from '@/utils/error'
 import SupplyTemplateManager from '@/components/build/SupplyTemplateManager.vue'
 import SupplyWarehouseEditor from '@/components/build/SupplyWarehouseEditor.vue'
+import SupplyCommandEditor from '@/components/build/SupplyCommandEditor.vue'
 
 const botStore = useBotStore()
 const mccStore = useMccInstanceStore()
@@ -133,6 +148,18 @@ const creating = ref(false)
 const uploadedPath = ref('')
 const allBots = ref<any[]>([])
 const showTemplates = ref(false) // 补货仓库模板弹窗（2026-08-14 二期）
+// 补货指令映射全局入口（2026-12-11）：选任务后编辑其「颜色—传送指令」
+const cmdDialog = ref(false)
+const cmdTaskId = ref('')
+
+function openCmdDialog() {
+  if (!tasks.value.length) {
+    ElMessage.info('暂无地图画任务，请先新建任务')
+    return
+  }
+  cmdTaskId.value = tasks.value[0].task_id
+  cmdDialog.value = true
+}
 
 /** 2026-12-09：放弃多 Bot 协作，创建默认且仅可选打印机引擎 */
 const DEFAULT_BUILD_MODE: MapArtBuildMode = 'printer'
@@ -338,6 +365,8 @@ onUnmounted(() => {
 .page-header h2 { margin: 0; font-size: 20px; }
 .list-progress { display: flex; flex-direction: column; gap: 2px; }
 .list-progress-text { font-size: 12px; color: var(--text-muted); }
+.cmd-task-form { margin-bottom: 4px; }
+.cmd-empty { color: var(--text-muted); font-size: 13px; padding: 20px 0; text-align: center; }
 
 /* ============ 移动端适配 ============ */
 @media (max-width: 768px) {

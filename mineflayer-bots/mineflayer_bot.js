@@ -249,6 +249,18 @@ async function createBotProcess(options) {
     });
 
     bot.on('death', () => {
+      // 记录死亡点（供 Essentials 兼容传送 shim 的 /eback、/back 使用）。
+      // 该记录纯属状态保存，未启用 VMT_ESS_EMULATE 时也不影响任何既有行为。
+      try {
+        const p = bot.entity && bot.entity.position;
+        if (p) {
+          bot._vmtLastDeathPos = {
+            x: Math.floor(p.x) + 0.5,
+            y: Math.round(p.y),
+            z: Math.floor(p.z) + 0.5,
+          };
+        }
+      } catch (e) { /* 忽略 */ }
       console.log(`${ANSI.red}[bot] died${ANSI.reset}`);
       broadcast(createEvent('bot_death', {}));
     });

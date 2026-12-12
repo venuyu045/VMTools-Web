@@ -59,6 +59,12 @@ class MapArtTask(Base):
     status = Column(String(20), default="draft")
     error_message = Column(Text, default="")
 
+    # 暂停原因（2026-12-11 契约二.1）：取值见 dispatch_contract.PauseReason
+    # （PAUSED_BY_USER / PAUSED_BY_MAINTENANCE / PAUSED_BY_DEATH_LOOP）。
+    # 服务器维护自动暂停 → PAUSED_BY_MAINTENANCE（恢复后自动续建）；
+    # 用户手动暂停 → PAUSED_BY_USER（恢复时绝不自动重启）。
+    pause_reason = Column(Text, nullable=True)
+
     # Aggregate progress
     total_blocks = Column(Integer, default=0)
     placed_blocks = Column(Integer, default=0)

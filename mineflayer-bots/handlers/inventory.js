@@ -323,6 +323,24 @@ function createInventoryHandlers(bot, opts = {}) {
     // （bot.inventory 瞬时为空），原逻辑一次找不到即失败 → 建造缺材料误判
     // → 放置缺块 → 转行踩空掉水。背包找不到时等待 0.8s 重试（最多 3 次）。
     const delay = (ms) => new Promise(r => setTimeout(r, ms));
+    // 2026-12-12（Subagent-G，最高杠杆性能优化）：把「切物品后固定等 500ms」改为
+    // 「轮询 bot.heldItem 直到匹配目标物品或超时（上限 500ms，15ms 轮询，命中即返回）」。
+    // ViaProxy 下通常 1~2 tick(~50ms) 即同步 → 换料从 500ms 降到 ~50ms（prof 显示换料占 68%）。
+    // ⚠️ 正确性优先：仅当 heldItem 真正匹配目标才判成功；超时未同步则返回 false（交外层 800ms 重试），
+    //    绝不因快而用手持错误物品去放置。
+    const HELD_WAIT_TIMEOUT_MS = 500;
+    const HELD_WAIT_POLL_MS = 15;
+    async function waitHeldMatch(itemType, timeoutMs = HELD_WAIT_TIMEOUT_MS, pollMs = HELD_WAIT_POLL_MS) {
+      // A/B 对照用：VMT_SELECT_HOTBAR_LEGACY=1 复现旧「固定 500ms 等待」行为（仅测量对照，勿在生产开）。
+      if (process.env.VMT_SELECT_HOTBAR_LEGACY === '1') { await delay(500); return true; }
+      const deadline = Date.now() + timeoutMs;
+      const ok = () => { try { return !!(bot.heldItem && itemMatches(bot.heldItem, itemType)); } catch (e) { return false; } };
+      while (Date.now() < deadline) {
+        if (ok()) return true;
+        await delay(pollMs);
+      }
+      return ok();
+    }
     let lastResult = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       lastResult = await selectOnce(item_type);
@@ -348,10 +366,11 @@ function createInventoryHandlers(bot, opts = {}) {
         // 计算快捷栏索引 (slot 36-44 → index 0-8)
         const hotbarIndex = match.slot - 36;
         bot.setQuickBarSlot(hotbarIndex);
-        // ⚠️ 2026-08-16：Via 下 setQuickBarSlot 只发包、服务器切换后客户端
-        // heldItem 可能延迟更新——立即读 heldItem 仍是旧物品（手持缓存校验误判/
-        // 放置用错物品）。等 0.5s 让服务器切换生效（对齐后续 Python 端手持验证）。
-        await delay(500);
+        // 2026-12-12：轮询 heldItem 直到匹配（上限 500ms，命中即返回），替代固定 500ms 等待。
+        const heldOk = await waitHeldMatch(item_type);
+        if (!heldOk) {
+          return { success: false, error: `heldItem 未在 500ms 内同步为 ${item_type}（Via 延迟）` };
+        }
         return {
           success: true,
           slot: hotbarIndex,
@@ -364,9 +383,11 @@ function createInventoryHandlers(bot, opts = {}) {
       if (invMatch) {
         try {
           await bot.equip(invMatch.type, 'hand');
-          // Via 下 equip 可能假成功（客户端 heldItem 未同步）→ 等 0.5s 再返回，
-          // 由 Python 端 get_player_state.held_item 验证实际手持。
-          await delay(500);
+          // 2026-12-12：轮询 heldItem 直到匹配（上限 500ms，命中即返回），正确性优先。
+          const heldOk = await waitHeldMatch(item_type);
+          if (!heldOk) {
+            return { success: false, error: `equip 后 heldItem 未在 500ms 内同步为 ${item_type}` };
+          }
           return {
             success: true,
             slot: -1,  // 非快捷栏（直接装备到主手）

@@ -1,0 +1,3 @@
+[sbench] spawn 34.5 111.0 307.5 SITE {"sx":58,"sy":96,"sz":331,"size":16} MODE strip
+[sbench] SETUP_FAIL platform null
+RESULT {"ok":false,"error":"platform_unreadable"}

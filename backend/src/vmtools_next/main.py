@@ -36,6 +36,8 @@ from vmtools_next.api.routers.build_map_art import router as map_art_router
 from vmtools_next.api.routers.lixiangxiang import router as lixiangxiang_router
 from vmtools_next.api.routers.tasks import router as tasks_router
 from vmtools_next.api.routers.access import router as access_router
+# 2026-12-11 调度中心（服务器维护状态机 / Bot 队列 / AFK / 状态快照）
+from vmtools_next.api.routers.dispatch import router as dispatch_router
 from vmtools_next.api.routers.fashion import router as fashion_router
 from vmtools_next.api.routers.ping import router as ping_router
 # 2026-12-08 打印机（投影自动建造）控制面
@@ -323,6 +325,14 @@ async def lifespan(app: FastAPI):
     await get_scheduled_task_scheduler().start()
     logger.info("Scheduled Task Scheduler started")
 
+    # 7.8 调度中心：服务器维护状态机自动探活 + build_progress_delta 增量广播
+    from vmtools_next.core.maintenance_state import get_maintenance_state
+    from vmtools_next.core.dispatch_service import get_dispatch_service
+
+    await get_maintenance_state().start()
+    await get_dispatch_service().start()
+    logger.info("Dispatch center services started (maintenance / progress-delta)")
+
     # 8. QQ Bot notification service
     from vmtools_next.core.qqbot_notify import start as qqbot_start
     await qqbot_start()
@@ -368,6 +378,15 @@ async def lifespan(app: FastAPI):
     _ts = get_task_scheduler()
     if _ts:
         await _ts.stop()
+    # 调度中心服务停止
+    try:
+        from vmtools_next.core.dispatch_service import get_dispatch_service
+        from vmtools_next.core.maintenance_state import get_maintenance_state
+
+        await get_dispatch_service().stop()
+        await get_maintenance_state().stop()
+    except Exception:
+        pass
     if _pool:
         await _pool.stop()
     if _mcc_pool:
@@ -586,6 +605,8 @@ def create_app() -> FastAPI:
     app.include_router(lixiangxiang_router)
     app.include_router(tasks_router)
     app.include_router(access_router)
+    # 调度中心（服务器维护状态机 / Bot 状态 / 队列 / AFK）
+    app.include_router(dispatch_router)
     # 打印机控制面（依赖 printer 插件已加载）
     app.include_router(printer_router)
     # VMT_FASHION__ENABLED（docs/fashion-api.md §11）：默认开启；关闭后不挂载时装路由

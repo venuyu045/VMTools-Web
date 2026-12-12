@@ -1,0 +1,268 @@
+[sbench] spawn 34.5 111.0 307.5 SITE {"sx":58,"sy":96,"sz":331,"size":16} MODE strip
+[sbench] stand pos 48.5 96.0 331.5
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+Chunk size is 15 but only 11 was read ; partial packet : {"name":"entity_metadata","params":{"entityId":3790,"metadata":[{"key":11,"type":"boolean","value":false},{"key":10,"type":"particles","value":[{"type":"sonic_boom"}]}]}}; buffer :65ce1d0b08000a11011cff87a363ff
+Chunk size is 15 but only 8 was read ; partial packet : {"name":"entity_metadata","params":{"entityId":3805,"metadata":[{"key":10,"type":"particles","value":[{"type":"sonic_boom"}]}]}}; buffer :65dd1d0a11011cff87a3630b0800ff
+Chunk size is 15 but only 13 was read ; partial packet : {"name":"entity_equipment","params":{"entityId":3805,"equipments":[{"slot":0,"item":{"itemCount":1,"itemId":1271,"addedComponentCount":1,"removedComponentCount":0,"components":[{"type":"suspicious_stew_effects","data":{"effects":[{"effect":24,"duration":0}]}}],"removeComponents":[]}}]}}; buffer :68dd1d0001f7090100350118000000
+Chunk size is 15 but only 13 was read ; partial packet : {"name":"entity_equipment","params":{"entityId":3805,"equipments":[{"slot":0,"item":{"itemCount":1,"itemId":1271,"addedComponentCount":1,"removedComponentCount":0,"components":[{"type":"suspicious_stew_effects","data":{"effects":[{"effect":24,"duration":0}]}}],"removeComponents":[]}}]}}; buffer :68dd1d0001f7090100350118000000
+[sbench] inv gray_concretex64,white_concretex64,orange_concretex64,orange_concretex64,orange_concretex64,magenta_concretex64,light_blue_concretex64,yellow_concretex64,lime_concretex64,pink_concretex64
+[sbench] targets 256 colors 8 layout 16x16
+[sbench] cfg {"verify":true,"controlFacing":true,"reconcileOnStart":false,"bandRadius":4,"bandStep":null,"bandMargin":0,"batchVerify":true,"blocksPerTick":32,"tickIntervalMs":10,"fastLook":true,"referenceAware":true,"safeMode":false,"stallTimeoutMs":60000,"stallAction":"skip","stripSweep":true,"stripBandAxis":"auto","stripStandOffset":1,"stripAdvance":0,"stripMoveTimeoutMs":10000,"autoAdvance":false}
+[place-diag] target=(51,96,327) ref=stone@(51,95,327) face=(0, 1, 0) held=gray_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,327
+[place-diag] target=(53,96,327) ref=stone@(53,95,327) face=(0, 1, 0) held=gray_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 53,96,327
+[place-diag] target=(53,96,326) ref=stone@(53,95,326) face=(0, 1, 0) held=gray_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 53,96,326
+[place-diag] target=(50,96,324) ref=stone@(50,95,324) face=(0, 1, 0) held=gray_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,324
+[place-diag] target=(50,96,325) ref=gray_concrete@(50,96,324) face=(0, 0, 1) held=pink_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,325
+[place-diag] target=(51,96,328) ref=gray_concrete@(51,96,327) face=(0, 0, 1) held=pink_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,328
+[place-diag] target=(53,96,328) ref=gray_concrete@(53,96,327) face=(0, 0, 1) held=pink_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 53,96,328
+[place-diag] target=(53,96,329) ref=stone@(53,95,329) face=(0, 1, 0) held=pink_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 53,96,329
+[place-diag] target=(52,96,327) ref=gray_concrete@(53,96,327) face=(-1, 0, 0) held=yellow_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,327
+[place-diag] target=(52,96,326) ref=gray_concrete@(53,96,326) face=(-1, 0, 0) held=yellow_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,326
+[place-diag] target=(50,96,327) ref=gray_concrete@(51,96,327) face=(-1, 0, 0) held=yellow_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,327
+[place-diag] target=(51,96,330) ref=stone@(51,95,330) face=(0, 1, 0) held=yellow_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,330
+[place-diag] target=(51,96,331) ref=yellow_concrete@(51,96,330) face=(0, 0, 1) held=light_blue_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,331
+[place-diag] target=(52,96,329) ref=pink_concrete@(53,96,329) face=(-1, 0, 0) held=light_blue_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,329
+[place-diag] target=(52,96,328) ref=yellow_concrete@(52,96,327) face=(0, 0, 1) held=light_blue_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,328
+[place-diag] target=(50,96,328) ref=yellow_concrete@(50,96,327) face=(0, 0, 1) held=light_blue_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,328
+[place-diag] target=(50,96,326) ref=pink_concrete@(50,96,325) face=(0, 0, 1) held=lime_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,326
+[place-diag] target=(52,96,325) ref=yellow_concrete@(52,96,326) face=(0, 0, -1) held=lime_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,325
+[place-diag] target=(51,96,329) ref=pink_concrete@(51,96,328) face=(0, 0, 1) held=lime_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,329
+Chunk size is 15 but only 13 was read ; partial packet : {"name":"entity_equipment","params":{"entityId":3805,"equipments":[{"slot":0,"item":{"itemCount":1,"itemId":1271,"addedComponentCount":1,"removedComponentCount":0,"components":[{"type":"suspicious_stew_effects","data":{"effects":[{"effect":24,"duration":0}]}}],"removeComponents":[]}}]}}; buffer :68dd1d0001f7090100350118000000
+[place-diag] target=(50,96,329) ref=light_blue_concrete@(50,96,328) face=(0, 0, 1) held=magenta_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,329
+[place-diag] target=(52,96,330) ref=light_blue_concrete@(52,96,329) face=(0, 0, 1) held=magenta_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 52,96,330
+[place-diag] target=(51,96,324) ref=gray_concrete@(50,96,324) face=(1, 0, 0) held=magenta_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,324
+[place-diag] target=(51,96,325) ref=magenta_concrete@(51,96,324) face=(0, 0, 1) held=orange_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,325
+[place-diag] target=(50,96,330) ref=magenta_concrete@(50,96,329) face=(0, 0, 1) held=orange_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,330
+[place-diag] target=(50,96,331) ref=orange_concrete@(50,96,330) face=(0, 0, 1) held=white_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 50,96,331
+[place-diag] target=(51,96,326) ref=orange_concrete@(51,96,325) face=(0, 0, 1) held=white_concretex64 botPos=(49.40,96.00,327.89) ground=true
+[place-diag] OK placed 51,96,326
+Chunk size is 15 but only 13 was read ; partial packet : {"name":"entity_equipment","params":{"entityId":3805,"equipments":[{"slot":0,"item":{"itemCount":1,"itemId":1271,"addedComponentCount":1,"removedComponentCount":0,"components":[{"type":"suspicious_stew_effects","data":{"effects":[{"effect":24,"duration":0}]}}],"removeComponents":[]}}]}}; buffer :68dd1d0001f7090100350118000000
+[place-diag] target=(54,96,328) ref=pink_concrete@(53,96,328) face=(1, 0, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,328
+[place-diag] target=(54,96,326) ref=gray_concrete@(53,96,326) face=(1, 0, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,326
+[place-diag] target=(54,96,324) ref=stone@(54,95,324) face=(0, 1, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,324
+[place-diag] target=(56,96,325) ref=stone@(56,95,325) face=(0, 1, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,325
+[place-diag] target=(56,96,328) ref=stone@(56,95,328) face=(0, 1, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,328
+[place-diag] target=(54,96,330) ref=stone@(54,95,330) face=(0, 1, 0) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,330
+[place-diag] target=(51,96,323) ref=magenta_concrete@(51,96,324) face=(0, 0, -1) held=light_blue_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 51,96,323
+[place-diag] target=(54,96,323) ref=light_blue_concrete@(54,96,324) face=(0, 0, -1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,323
+[place-diag] target=(54,96,325) ref=light_blue_concrete@(54,96,324) face=(0, 0, 1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,325
+[place-diag] target=(54,96,327) ref=light_blue_concrete@(54,96,326) face=(0, 0, 1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,327
+[place-diag] target=(56,96,327) ref=light_blue_concrete@(56,96,328) face=(0, 0, -1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,327
+[place-diag] target=(54,96,329) ref=light_blue_concrete@(54,96,328) face=(0, 0, 1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,329
+[place-diag] target=(54,96,331) ref=light_blue_concrete@(54,96,330) face=(0, 0, 1) held=yellow_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 54,96,331
+[place-diag] target=(55,96,330) ref=light_blue_concrete@(54,96,330) face=(1, 0, 0) held=pink_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,330
+[place-diag] target=(55,96,328) ref=light_blue_concrete@(56,96,328) face=(-1, 0, 0) held=pink_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,328
+[place-diag] target=(55,96,326) ref=light_blue_concrete@(54,96,326) face=(1, 0, 0) held=pink_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,326
+[place-diag] target=(53,96,330) ref=pink_concrete@(53,96,329) face=(0, 0, 1) held=lime_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 53,96,330
+[place-diag] target=(53,96,331) ref=yellow_concrete@(54,96,331) face=(-1, 0, 0) held=lime_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 53,96,331
+[place-diag] target=(56,96,329) ref=light_blue_concrete@(56,96,328) face=(0, 0, 1) held=lime_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,329
+[place-diag] target=(57,96,326) ref=stone@(57,95,326) face=(0, 1, 0) held=lime_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 57,96,326
+[place-diag] target=(52,96,324) ref=lime_concrete@(52,96,325) face=(0, 0, -1) held=lime_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 52,96,324
+[place-diag] target=(55,96,325) ref=pink_concrete@(55,96,326) face=(0, 0, -1) held=gray_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,325
+[place-diag] target=(55,96,327) ref=pink_concrete@(55,96,326) face=(0, 0, 1) held=gray_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,327
+[place-diag] target=(57,96,327) ref=lime_concrete@(57,96,326) face=(0, 0, 1) held=gray_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 57,96,327
+[place-diag] target=(55,96,329) ref=pink_concrete@(55,96,328) face=(0, 0, 1) held=gray_concretex60 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,329
+[place-diag] target=(57,96,328) ref=gray_concrete@(57,96,327) face=(0, 0, 1) held=pink_concretex57 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 57,96,328
+[place-diag] target=(55,96,324) ref=gray_concrete@(55,96,325) face=(0, 0, -1) held=pink_concretex57 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 55,96,324
+[place-diag] target=(52,96,323) ref=lime_concrete@(52,96,324) face=(0, 0, -1) held=pink_concretex57 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 52,96,323
+[place-diag] target=(56,96,326) ref=light_blue_concrete@(56,96,325) face=(0, 0, 1) held=magenta_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,326
+[place-diag] target=(52,96,331) ref=magenta_concrete@(52,96,330) face=(0, 0, 1) held=magenta_concretex61 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 52,96,331
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+[place-diag] target=(53,96,325) ref=gray_concrete@(53,96,326) face=(0, 0, -1) held=white_concretex62 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 53,96,325
+[place-diag] target=(53,96,324) ref=light_blue_concrete@(54,96,324) face=(-1, 0, 0) held=white_concretex62 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 53,96,324
+[place-diag] target=(53,96,323) ref=white_concrete@(53,96,324) face=(0, 0, -1) held=orange_concretex64 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 53,96,323
+[place-diag] target=(56,96,330) ref=lime_concrete@(56,96,329) face=(0, 0, 1) held=yellow_concretex54 botPos=(53.23,97.00,327.55) ground=true
+[place-diag] OK placed 56,96,330
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+[place-diag] target=(57,96,330) ref=yellow_concrete@(56,96,330) face=(1, 0, 0) held=gray_concretex56 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,330
+[place-diag] target=(55,96,331) ref=pink_concrete@(55,96,330) face=(0, 0, 1) held=gray_concretex56 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 55,96,331
+[place-diag] target=(58,96,324) ref=stone@(58,95,324) face=(0, 1, 0) held=gray_concretex56 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,324
+[place-diag] target=(55,96,323) ref=pink_concrete@(55,96,324) face=(0, 0, -1) held=gray_concretex56 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 55,96,323
+[place-diag] target=(56,96,324) ref=light_blue_concrete@(56,96,325) face=(0, 0, -1) held=orange_concretex63 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 56,96,324
+[place-diag] target=(58,96,326) ref=lime_concrete@(57,96,326) face=(1, 0, 0) held=orange_concretex63 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,326
+[place-diag] target=(57,96,331) ref=gray_concrete@(57,96,330) face=(0, 0, 1) held=orange_concretex63 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,331
+PartialReadError: Read error for undefined : Unexpected buffer end while reading VarInt
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.readVarInt [as varint] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/varint.js:19:40)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2315:45)
+    at Object.entityMetadataEntry (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2317:9)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2456:47)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+[place-diag] target=(56,96,331) ref=yellow_concrete@(56,96,330) face=(0, 0, 1) held=pink_concretex54 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 56,96,331
+[place-diag] target=(58,96,329) ref=stone@(58,95,329) face=(0, 1, 0) held=pink_concretex54 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,329
+[place-diag] target=(57,96,325) ref=lime_concrete@(57,96,326) face=(0, 0, -1) held=pink_concretex54 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,325
+[place-diag] target=(58,96,323) ref=gray_concrete@(58,96,324) face=(0, 0, -1) held=white_concretex60 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,323
+[place-diag] target=(57,96,329) ref=pink_concrete@(57,96,328) face=(0, 0, 1) held=white_concretex60 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,329
+[place-diag] target=(58,96,331) ref=orange_concrete@(57,96,331) face=(1, 0, 0) held=white_concretex60 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,331
+[place-diag] target=(58,96,325) ref=gray_concrete@(58,96,324) face=(0, 0, 1) held=magenta_concretex59 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,325
+[place-diag] target=(56,96,323) ref=orange_concrete@(56,96,324) face=(0, 0, -1) held=magenta_concretex59 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 56,96,323
+[place-diag] target=(57,96,323) ref=white_concrete@(58,96,323) face=(-1, 0, 0) held=lime_concretex56 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,323
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+PartialReadError: Read error for undefined : undefined
+    at new ExtendableError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:63:13)
+    at new PartialReadError (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:70:5)
+    at Object.reader [as u8] (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/datatypes/numeric.js:89:48)
+    at Object.entityMetadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:2455:17)
+    at Object.packet_entity_metadata (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:4546:73)
+    at eval (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5391:70)
+    at packet (eval at compile (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:262:12), <anonymous>:5436:9)
+    at CompiledProtodef.read (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:70:12)
+    at e.message (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/compiler.js:111:49)
+    at tryCatch (/workspace/VMTools-Web/vmtools-next/mineflayer-bots/node_modules/protodef/src/utils.js:50:16)
+[place-diag] target=(58,96,327) ref=orange_concrete@(58,96,326) face=(0, 0, 1) held=yellow_concretex53 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 58,96,327
+[place-diag] target=(57,96,324) ref=lime_concrete@(57,96,323) face=(0, 0, 1) held=yellow_concretex53 botPos=(57.17,97.00,327.52) ground=true
+[place-diag] OK placed 57,96,324
+[sbench] RESULT_OBJ {"ok":true,"label":"mb_0","mode":"strip","size":16,"colors":8,"R":4,"step":null,"bandAxis":"auto","standOffset":1,"advance":0,"total":256,"verified":76,"verifiedTotal":256,"successRate":0.2969,"ratePerSec":1.265,"elapsedMs":60066,"moveCount":207,"moveDist":82.2,"engine":{"state":"completed","done":76,"skipped":180,"failed":0,"remaining":0,"strips_total":2,"strips_done":2,"bands_total":2,"bands_done":2},"stats":{"packetsSent":79,"batches":7,"maxBatch":16,"verifiedBatches":7},"mismatches":[{"pos":[50,96,323],"expect":"minecraft:white_concrete","actual":"air"},{"pos":[50,96,332],"expect":"minecraft:gray_concrete","actual":"air"},{"pos":[50,96,333],"expect":"minecraft:pink_concrete","actual":"air"},{"pos":[50,96,334],"expect":"minecraft:lime_concrete","actual":"air"},{"pos":[50,96,335],"expect":"minecraft:yellow_concrete","actual":"air"},{"pos":[50,96,336],"expect":"minecraft:light_blue_concrete","actual":"air"},{"pos":[50,96,337],"expect":"minecraft:magenta_concrete","actual":"air"},{"pos":[50,96,338],"expect":"minecraft:orange_concrete","actual":"air"},{"pos":[51,96,332],"expect":"minecraft:magenta_concrete","actual":"air"},{"pos":[51,96,333],"expect":"minecraft:orange_concrete","actual":"air"}]}
+RESULT {"ok":true,"label":"mb_0","mode":"strip","size":16,"colors":8,"R":4,"step":null,"bandAxis":"auto","standOffset":1,"advance":0,"total":256,"verified":76,"verifiedTotal":256,"successRate":0.2969,"ratePerSec":1.265,"elapsedMs":60066,"moveCount":207,"moveDist":82.2,"engine":{"state":"completed","done":76,"skipped":180,"failed":0,"remaining":0,"strips_total":2,"strips_done":2,"bands_total":2,"bands_done":2},"stats":{"packetsSent":79,"batches":7,"maxBatch":16,"verifiedBatches":7},"mismatches":[{"pos":[50,96,323],"expect":"minecraft:white_concrete","actual":"air"},{"pos":[50,96,332],"expect":"minecraft:gray_concrete","actual":"air"},{"pos":[50,96,333],"expect":"minecraft:pink_concrete","actual":"air"},{"pos":[50,96,334],"expect":"minecraft:lime_concrete","actual":"air"},{"pos":[50,96,335],"expect":"minecraft:yellow_concrete","actual":"air"},{"pos":[50,96,336],"expect":"minecraft:light_blue_concrete","actual":"air"},{"pos":[50,96,337],"expect":"minecraft:magenta_concrete","actual":"air"},{"pos":[50,96,338],"expect":"minecraft:orange_concrete","actual":"air"},{"pos":[51,96,332],"expect":"minecraft:magenta_concrete","actual":"air"},{"pos":[51,96,333],"expect":"minecraft:orange_concrete","actual":"air"}]}

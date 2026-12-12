@@ -68,9 +68,15 @@ class TaskScheduler:
 
     async def start(self) -> None:
         self._running = True
-        # 孤儿清理：后端重启后内存 coordinator 已不存在，残留 running 任务无法恢复 → failed
+        # 孤儿清理：后端重启后内存 coordinator 已不存在。
+        # ⚠️ 2026-12-11（契约五.3 / Lead 补充）：**不能一律置 failed**——跨重启/维护
+        #   恢复要求「有断点的任务自动续建」。改为按断点判定：
+        #     · 有 MapArtTaskProgress 断点（或已标 PAUSED_BY_MAINTENANCE）→ 置 pending，
+        #       交调度循环重新启动（启动时 startup_sequence(reconcile=True) 以世界状态
+        #       对账续建）；
+        #     · 无任何断点的裸 running（崩溃时尚未落盘）→ 仍置 failed（无法可靠续建）。
         try:
-            from vmtools_next.data.models.build_map_art import MapArtTask
+            from vmtools_next.data.models.build_map_art import MapArtTask, MapArtTaskProgress
             Session = get_session_factory()
             db = Session()
             try:
@@ -79,12 +85,26 @@ class TaskScheduler:
                 ).all()
                 if orphans:
                     now = datetime.now(timezone.utc)
+                    resumed = failed = 0
                     for t in orphans:
-                        t.status = "failed"
-                        t.error_message = "后端重启，任务中断（调度器孤儿清理）"
-                        t.completed_at = now
+                        has_ckpt = db.query(MapArtTaskProgress.id).filter(
+                            MapArtTaskProgress.task_id == t.task_id,
+                        ).first() is not None
+                        if has_ckpt or getattr(t, "pause_reason", None) == "PAUSED_BY_MAINTENANCE":
+                            t.status = "pending"
+                            t.completed_at = None
+                            t.error_message = "后端重启，任务已转入待恢复队列（断点续建）"
+                            resumed += 1
+                        else:
+                            t.status = "failed"
+                            t.error_message = "后端重启，任务中断（无可恢复断点）"
+                            t.completed_at = now
+                            failed += 1
                     db.commit()
-                    logger.info("TaskScheduler cleaned {} orphan running tasks", len(orphans))
+                    logger.info(
+                        "TaskScheduler 启动恢复：{} 个有断点任务转待恢复(pending)，{} 个无断点置 failed",
+                        resumed, failed,
+                    )
             finally:
                 db.close()
         except Exception as e:

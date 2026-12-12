@@ -1,0 +1,229 @@
+{
+  "cases": [
+    {
+      "size": 16,
+      "height": 8,
+      "colors": 8,
+      "rows": [
+        {
+          "strategy": "greedy_nearest",
+          "blocks": 128,
+          "tour_len": 127.0,
+          "travel_blocks": 41.0,
+          "item_switches": 121,
+          "place_s": 6.4,
+          "move_s_model": 9.5,
+          "est_total_s": 15.9,
+          "est_rate_blocks_s": 8.03
+        },
+        {
+          "strategy": "material_grouped_greedy",
+          "blocks": 128,
+          "tour_len": 356.0,
+          "travel_blocks": 135.7,
+          "item_switches": 7,
+          "place_s": 6.4,
+          "move_s_model": 31.6,
+          "est_total_s": 38.0,
+          "est_rate_blocks_s": 3.37
+        },
+        {
+          "strategy": "band_Sscan_r4_s9",
+          "blocks": 128,
+          "tour_len": 212.0,
+          "travel_blocks": 83.0,
+          "item_switches": 126,
+          "place_s": 6.4,
+          "move_s_model": 19.3,
+          "est_total_s": 25.7,
+          "est_rate_blocks_s": 4.98
+        },
+        {
+          "strategy": "band_Sscan_r4_s8ov",
+          "blocks": 128,
+          "tour_len": 212.0,
+          "travel_blocks": 83.0,
+          "item_switches": 126,
+          "place_s": 6.4,
+          "move_s_model": 19.3,
+          "est_total_s": 25.7,
+          "est_rate_blocks_s": 4.98
+        },
+        {
+          "strategy": "region_snake",
+          "blocks": 128,
+          "tour_len": 127.0,
+          "travel_blocks": 42.8,
+          "item_switches": 127,
+          "place_s": 6.4,
+          "move_s_model": 10.0,
+          "est_total_s": 16.4,
+          "est_rate_blocks_s": 7.83
+        },
+        {
+          "strategy": "region_greedy",
+          "blocks": 128,
+          "tour_len": 127.0,
+          "travel_blocks": 41.4,
+          "item_switches": 122,
+          "place_s": 6.4,
+          "move_s_model": 9.6,
+          "est_total_s": 16.0,
+          "est_rate_blocks_s": 7.99
+        }
+      ]
+    },
+    {
+      "size": 16,
+      "height": 16,
+      "colors": 8,
+      "rows": [
+        {
+          "strategy": "greedy_nearest",
+          "blocks": 256,
+          "tour_len": 255.0,
+          "travel_blocks": 126.7,
+          "item_switches": 241,
+          "place_s": 12.8,
+          "move_s_model": 29.5,
+          "est_total_s": 42.3,
+          "est_rate_blocks_s": 6.06
+        },
+        {
+          "strategy": "material_grouped_greedy",
+          "blocks": 256,
+          "tour_len": 693.9,
+          "travel_blocks": 286.9,
+          "item_switches": 7,
+          "place_s": 12.8,
+          "move_s_model": 66.7,
+          "est_total_s": 79.5,
+          "est_rate_blocks_s": 3.22
+        },
+        {
+          "strategy": "band_Sscan_r4_s9",
+          "blocks": 256,
+          "tour_len": 437.2,
+          "travel_blocks": 166.7,
+          "item_switches": 239,
+          "place_s": 12.8,
+          "move_s_model": 38.8,
+          "est_total_s": 51.6,
+          "est_rate_blocks_s": 4.96
+        },
+        {
+          "strategy": "band_Sscan_r4_s8ov",
+          "blocks": 256,
+          "tour_len": 437.2,
+          "travel_blocks": 166.7,
+          "item_switches": 239,
+          "place_s": 12.8,
+          "move_s_model": 38.8,
+          "est_total_s": 51.6,
+          "est_rate_blocks_s": 4.96
+        },
+        {
+          "strategy": "region_snake",
+          "blocks": 256,
+          "tour_len": 255.0,
+          "travel_blocks": 126.7,
+          "item_switches": 241,
+          "place_s": 12.8,
+          "move_s_model": 29.5,
+          "est_total_s": 42.3,
+          "est_rate_blocks_s": 6.06
+        },
+        {
+          "strategy": "region_greedy",
+          "blocks": 256,
+          "tour_len": 255.0,
+          "travel_blocks": 80.1,
+          "item_switches": 241,
+          "place_s": 12.8,
+          "move_s_model": 18.6,
+          "est_total_s": 31.4,
+          "est_rate_blocks_s": 8.15
+        }
+      ]
+    },
+    {
+      "size": 32,
+      "height": 32,
+      "colors": 8,
+      "rows": [
+        {
+          "strategy": "greedy_nearest",
+          "blocks": 1024,
+          "tour_len": 1023.0,
+          "travel_blocks": 496.2,
+          "item_switches": 963,
+          "place_s": 51.2,
+          "move_s_model": 115.4,
+          "est_total_s": 166.6,
+          "est_rate_blocks_s": 6.15
+        },
+        {
+          "strategy": "material_grouped_greedy",
+          "blocks": 1024,
+          "tour_len": 2806.5,
+          "travel_blocks": 1267.9,
+          "item_switches": 7,
+          "place_s": 51.2,
+          "move_s_model": 294.8,
+          "est_total_s": 346.0,
+          "est_rate_blocks_s": 2.96
+        },
+        {
+          "strategy": "band_Sscan_r4_s9",
+          "blocks": 1024,
+          "tour_len": 1776.6,
+          "travel_blocks": 529.3,
+          "item_switches": 956,
+          "place_s": 51.2,
+          "move_s_model": 123.1,
+          "est_total_s": 174.3,
+          "est_rate_blocks_s": 5.88
+        },
+        {
+          "strategy": "band_Sscan_r4_s8ov",
+          "blocks": 1024,
+          "tour_len": 1775.9,
+          "travel_blocks": 651.5,
+          "item_switches": 944,
+          "place_s": 51.2,
+          "move_s_model": 151.5,
+          "est_total_s": 202.7,
+          "est_rate_blocks_s": 5.05
+        },
+        {
+          "strategy": "region_snake",
+          "blocks": 1024,
+          "tour_len": 1064.9,
+          "travel_blocks": 538.0,
+          "item_switches": 967,
+          "place_s": 51.2,
+          "move_s_model": 125.1,
+          "est_total_s": 176.3,
+          "est_rate_blocks_s": 5.81
+        },
+        {
+          "strategy": "region_greedy",
+          "blocks": 1024,
+          "tour_len": 1077.1,
+          "travel_blocks": 372.9,
+          "item_switches": 967,
+          "place_s": 51.2,
+          "move_s_model": 86.7,
+          "est_total_s": 137.9,
+          "est_rate_blocks_s": 7.43
+        }
+      ]
+    }
+  ],
+  "model": {
+    "RANGE": 4.5,
+    "REACH": 2.5,
+    "WALK_SPEED": 4.3,
+    "PLACE_SEC": 0.05
+  }
+}

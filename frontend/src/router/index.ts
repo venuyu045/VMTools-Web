@@ -55,8 +55,11 @@ const routes = [
       { path: 'player-alerts', name: 'PlayerAlerts', component: () => import('@/views/PlayerAlertsView.vue'), meta: { title: '上下线提醒', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'warehouse-status', name: 'WarehouseStatus', component: () => import('@/views/WarehouseStatusView.vue'), meta: { title: '仓库状态', roles: ALL_LOGGED_IN, guestReadable: true } },
       { path: 'warehouse-status/:id', name: 'WarehouseItems', component: () => import('@/views/WarehouseItemsView.vue'), meta: { title: '仓库物品', roles: ALL_LOGGED_IN, guestReadable: true } },
-      // 任务中心（工具组）：地图画+物流统一任务列表与 Bot 执行/排队视角；访客只读可浏览
-      { path: 'tasks', name: 'TaskCenter', component: () => import('@/views/TaskCenterView.vue'), meta: { title: '任务中心', roles: ALL_LOGGED_IN, guestReadable: true } },
+      // 调度中心：服务器维护状态 / Bot 状态与任务排布 / 队列 / 任务 CRUD
+      // 2026-12-11：由「任务中心」升级为「调度中心」，route name 保留 TaskCenter 兼容旧跳转
+      // 2026-12-11：改为「仅管理员（admin / site_admin）可访问」——移除 guestReadable：
+      //   未登录访客跳登录页，普通 user 角色访问回落 /dashboard。
+      { path: 'tasks', name: 'TaskCenter', component: () => import('@/views/DispatchCenterView.vue'), meta: { title: '调度中心', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 时装中心（VMFashion mod）：独立子应用——进入后侧边栏只保留时装内容
       // （时装商店 / 我的衣柜 / 时装管理）。由 AppLayout 依据 meta.fashionCenter
       // 切换到 FashionSidebar。入口在顶部「个人中心那一排」（AppHeader）。

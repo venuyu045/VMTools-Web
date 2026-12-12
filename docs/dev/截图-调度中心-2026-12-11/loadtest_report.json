@@ -1,0 +1,106 @@
+{
+  "time": "2026-12-11T16:08:27",
+  "base": "http://127.0.0.1:18080",
+  "results": [
+    {
+      "scenario": "big2d",
+      "task": "loadtest-big-50k",
+      "blocks": 50000,
+      "full_response_kb": 2875.59,
+      "full_latency_ms": 1419.3,
+      "incremental_avg_kb": 0.4,
+      "incremental_avg_ms": 836.4,
+      "bandwidth_reduction_x": 7242.0,
+      "rss_before_mb": 127.1,
+      "rss_after_mb": 221.9,
+      "rss_peak_mb": 221.9,
+      "rss_growth_mb": 94.8,
+      "polls_sample": [
+        {
+          "i": 0,
+          "ms": 797.1,
+          "bytes": 406,
+          "delta": 5
+        },
+        {
+          "i": 1,
+          "ms": 788.3,
+          "bytes": 406,
+          "delta": 5
+        },
+        {
+          "i": 2,
+          "ms": 885.9,
+          "bytes": 406,
+          "delta": 5
+        },
+        {
+          "i": 3,
+          "ms": 767.2,
+          "bytes": 406,
+          "delta": 5
+        },
+        {
+          "i": 4,
+          "ms": 980.0,
+          "bytes": 406,
+          "delta": 5
+        },
+        {
+          "i": 17,
+          "ms": 724.0,
+          "bytes": 407,
+          "delta": 5
+        },
+        {
+          "i": 18,
+          "ms": 925.0,
+          "bytes": 407,
+          "delta": 5
+        },
+        {
+          "i": 19,
+          "ms": 777.3,
+          "bytes": 407,
+          "delta": 5
+        }
+      ],
+      "anomaly": false
+    },
+    {
+      "scenario": "statusflood",
+      "duration_s": 20,
+      "target_rate_per_s": 50,
+      "requests": 887,
+      "ok": 887,
+      "err": 0,
+      "actual_rate_per_s": 44.4,
+      "lat_avg_ms": 7.0,
+      "lat_p95_ms": 11.5,
+      "lat_max_ms": 109.7,
+      "rss_before_mb": 220.9,
+      "rss_after_mb": 215.7,
+      "rss_peak_mb": 220.9,
+      "rss_growth_mb": -5.2,
+      "anomaly": false
+    },
+    {
+      "scenario": "multidrop",
+      "running_tasks": [
+        "8c91ad1b3403",
+        "ba67bd62d6ae",
+        "f9001e909624",
+        "5a01ab07b9e0",
+        "1c67b5fd3380"
+      ],
+      "state_after_fail": "SUSPECTED",
+      "consecutive_failures": 7,
+      "state_after_probe": "MAINTENANCE",
+      "paused_count": 5,
+      "expected_paused": 5,
+      "rss_before_mb": 215.7,
+      "rss_after_mb": 123.0,
+      "anomaly": false
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "meta": {
+    "date": "2026-12-11",
+    "server": "Pumpkin native 26.3 (protocol 777), 127.0.0.1:25565, offline/op(default_op_level=4)",
+    "bot": "mineflayer 26.3 (patched testedVersions), 单 bot",
+    "platform": "flat stone floor (sy-1), build at sy, spawn_protection 已用 op 规避",
+    "engine": "printer_engine DEFAULT_OPTIONS (bandScan 见各行), verify=true, safeMode=false, batchVerify=true",
+    "note": "纯放置小样本冷/暖机差异明显，下表取暖机稳定值；原始日志见 raw/"
+  },
+  "placement_ceiling": {
+    "stone_5x3_wall_15blocks": {"samples_rate": [36.855, 36.765, 36.765], "avg_rate": 36.795, "elapsed_ms": 408, "verified": "15/15"},
+    "slab_big_flat_15blocks": {"samples_rate": [24.793, 24.752, 24.752], "avg_rate": 24.766, "elapsed_ms": 606, "verified": "15/15"},
+    "cold_first_run": {"stone": 21.337, "slab_big": 18.541, "note": "首轮含进程/服务冷启动，不计入稳定值"}
+  },
+  "end_to_end_16x16_8colors_256blocks": [
+    {"strategy": "greedy_nearest(bandScan=false)", "verified": "256/256", "elapsed_ms": 94492, "rate": 2.709, "moveCount": 15},
+    {"strategy": "band_Sscan(R=4,step=9)", "verified": "256/256", "elapsed_ms": 105488, "rate": 2.427, "moveCount": 15},
+    {"strategy": "band_Sscan(R=4,step=8 overlap)", "verified": "256/256", "elapsed_ms": 105490, "rate": 2.427, "moveCount": 15}
+  ],
+  "astar_microbench_flat32": {"samples": 300, "pairs": 300, "avgPathMs": 0.647, "avgPathMs_range": "0.65~0.83", "avgSteps": 7.44, "avgStraightDist": 8.21, "detourRatio": 0.906},
+  "order_sim": {
+    "note": "离线仿真，见 order_sim.json；tour=连续目标欧氏距离和(纯排序指标)，cover=半径4.5覆盖移动模型，switch=换料次数",
+    "key_takeaways": [
+      "greedy_nearest 与 region_greedy 的 tour 最短(~N-1)，移动最省",
+      "band S-scan 的 tour 明显更长(16x16: 437 vs 255；32x32: 1777 vs 1023)——带间纵向穿越多",
+      "逐色全局材料分组：换料 241->7(省换手/补货)，但 tour 255->694(多走 2.7x)——平坦交错图上得不偿失",
+      "32x32 规模下 band 相对 greedy 的劣势更明显"
+    ]
+  }
+}

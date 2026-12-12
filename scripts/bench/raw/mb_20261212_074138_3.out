@@ -1,0 +1,527 @@
+[sbench] spawn 34.5 111.0 307.5 SITE {"sx":106,"sy":140,"sz":371,"size":16} MODE strip
+[sbench] stand pos 96.5 140.0 371.5
+[sbench] inv white_concretex64,orange_concretex64,magenta_concretex64,light_blue_concretex64,yellow_concretex64,lime_concretex64,pink_concretex64,gray_concretex64
+[sbench] targets 256 colors 8 layout 16x16
+[sbench] cfg {"verify":true,"controlFacing":true,"reconcileOnStart":false,"bandRadius":3,"bandStep":6,"bandMargin":0,"batchVerify":true,"blocksPerTick":32,"tickIntervalMs":10,"fastLook":true,"referenceAware":true,"safeMode":false,"stallTimeoutMs":60000,"stallAction":"skip","stripSweep":true,"stripBandAxis":"auto","stripStandOffset":1,"stripAdvance":2,"stripMoveTimeoutMs":10000,"autoAdvance":false}
+[place-diag] target=(99,140,367) ref=stone@(99,139,367) face=(0, 1, 0) held=gray_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 99,140,367
+[place-diag] target=(101,140,367) ref=stone@(101,139,367) face=(0, 1, 0) held=gray_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 101,140,367
+[place-diag] target=(101,140,366) ref=stone@(101,139,366) face=(0, 1, 0) held=gray_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 101,140,366
+[place-diag] target=(98,140,364) ref=stone@(98,139,364) face=(0, 1, 0) held=gray_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 98,140,364
+[place-diag] target=(100,140,364) ref=stone@(100,139,364) face=(0, 1, 0) held=lime_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,364
+[place-diag] target=(100,140,365) ref=stone@(100,139,365) face=(0, 1, 0) held=lime_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,365
+[place-diag] target=(98,140,366) ref=stone@(98,139,366) face=(0, 1, 0) held=lime_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 98,140,366
+[place-diag] target=(99,140,369) ref=stone@(99,139,369) face=(0, 1, 0) held=lime_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 99,140,369
+[place-diag] target=(99,140,370) ref=stone@(99,139,370) face=(0, 1, 0) held=yellow_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 99,140,370
+[place-diag] target=(98,140,367) ref=stone@(98,139,367) face=(0, 1, 0) held=yellow_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 98,140,367
+[place-diag] target=(100,140,367) ref=stone@(100,139,367) face=(0, 1, 0) held=yellow_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,367
+[place-diag] target=(100,140,366) ref=stone@(100,139,366) face=(0, 1, 0) held=yellow_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,366
+[place-diag] target=(100,140,368) ref=stone@(100,139,368) face=(0, 1, 0) held=light_blue_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,368
+[place-diag] target=(100,140,369) ref=stone@(100,139,369) face=(0, 1, 0) held=light_blue_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 100,140,369
+[place-diag] target=(98,140,368) ref=stone@(98,139,368) face=(0, 1, 0) held=light_blue_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 98,140,368
+[place-diag] target=(99,140,363) ref=stone@(99,139,363) face=(0, 1, 0) held=light_blue_concretex64 botPos=(97.42,140.00,366.88) ground=true
+[place-diag] OK placed 99,140,363
+[place-diag] target=(99,140,366) ref=gray_concrete@(99,140,367) face=(0, 0, -1) held=white_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 99,140,366
+[place-diag] target=(101,140,365) ref=gray_concrete@(101,140,366) face=(0, 0, -1) held=white_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 101,140,365
+[place-diag] target=(98,140,363) ref=gray_concrete@(98,140,364) face=(0, 0, -1) held=white_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 98,140,363
+[place-diag] target=(98,140,365) ref=gray_concrete@(98,140,364) face=(0, 0, 1) held=pink_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 98,140,365
+[place-diag] target=(99,140,368) ref=gray_concrete@(99,140,367) face=(0, 0, 1) held=pink_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 99,140,368
+[place-diag] target=(101,140,368) ref=gray_concrete@(101,140,367) face=(0, 0, 1) held=pink_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 101,140,368
+[place-diag] target=(98,140,369) ref=light_blue_concrete@(98,140,368) face=(0, 0, 1) held=magenta_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 98,140,369
+[place-diag] target=(99,140,364) ref=light_blue_concrete@(99,140,363) face=(0, 0, 1) held=magenta_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 99,140,364
+[place-diag] target=(99,140,365) ref=lime_concrete@(100,140,365) face=(-1, 0, 0) held=orange_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 99,140,365
+[place-diag] target=(98,140,370) ref=yellow_concrete@(99,140,370) face=(-1, 0, 0) held=orange_concretex64 botPos=(97.43,140.00,366.85) ground=true
+[place-diag] OK placed 98,140,370
+[place-diag] target=(102,140,366) ref=gray_concrete@(101,140,366) face=(1, 0, 0) held=light_blue_concretex60 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,366
+[place-diag] target=(102,140,364) ref=stone@(102,139,364) face=(0, 1, 0) held=light_blue_concretex60 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,364
+[place-diag] target=(102,140,368) ref=pink_concrete@(101,140,368) face=(1, 0, 0) held=light_blue_concretex60 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,368
+[place-diag] target=(101,140,369) ref=pink_concrete@(101,140,368) face=(0, 0, 1) held=pink_concretex61 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 101,140,369
+[place-diag] target=(100,140,363) ref=lime_concrete@(100,140,364) face=(0, 0, -1) held=pink_concretex61 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 100,140,363
+[place-diag] target=(102,140,365) ref=white_concrete@(101,140,365) face=(1, 0, 0) held=yellow_concretex60 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,365
+[place-diag] target=(102,140,367) ref=gray_concrete@(101,140,367) face=(1, 0, 0) held=yellow_concretex60 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,367
+[place-diag] target=(101,140,363) ref=stone@(101,139,363) face=(0, 1, 0) held=orange_concretex62 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 101,140,363
+[place-diag] target=(101,140,364) ref=white_concrete@(101,140,365) face=(0, 0, -1) held=white_concretex61 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 101,140,364
+[place-diag] target=(100,140,370) ref=light_blue_concrete@(100,140,369) face=(0, 0, 1) held=magenta_concretex62 botPos=(99.16,141.00,366.46) ground=true
+[place-diag] OK placed 100,140,370
+[place-diag] target=(103,140,365) ref=yellow_concrete@(102,140,365) face=(1, 0, 0) held=gray_concretex60 botPos=(99.21,141.00,366.46) ground=true
+[place-diag] OK placed 103,140,365
+[place-diag] target=(103,140,367) ref=yellow_concrete@(102,140,367) face=(1, 0, 0) held=gray_concretex60 botPos=(99.21,141.00,366.46) ground=true
+[place-diag] OK placed 103,140,367
+[place-diag] target=(102,140,363) ref=light_blue_concrete@(102,140,364) face=(0, 0, -1) held=yellow_concretex58 botPos=(99.21,141.00,366.46) ground=true
+[place-diag] OK placed 102,140,363
+[place-diag] target=(103,140,366) ref=light_blue_concrete@(102,140,366) face=(1, 0, 0) held=pink_concretex59 botPos=(99.21,141.00,366.46) ground=true
+[place-diag] OK placed 103,140,366
+[place-diag] target=(104,140,365) ref=gray_concrete@(103,140,365) face=(1, 0, 0) held=light_blue_concretex57 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 104,140,365
+[place-diag] target=(104,140,368) ref=stone@(104,139,368) face=(0, 1, 0) held=light_blue_concretex57 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 104,140,368
+[place-diag] target=(102,140,370) ref=stone@(102,139,370) face=(0, 1, 0) held=light_blue_concretex57 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 102,140,370
+[place-diag] target=(103,140,369) ref=stone@(103,139,369) face=(0, 1, 0) held=gray_concretex58 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 103,140,369
+[place-diag] target=(103,140,363) ref=yellow_concrete@(102,140,363) face=(1, 0, 0) held=gray_concretex58 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 103,140,363
+[place-diag] target=(103,140,364) ref=gray_concrete@(103,140,365) face=(0, 0, -1) held=pink_concretex58 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 103,140,364
+[place-diag] target=(103,140,368) ref=gray_concrete@(103,140,367) face=(0, 0, 1) held=pink_concretex58 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 103,140,368
+[place-diag] target=(104,140,367) ref=gray_concrete@(103,140,367) face=(1, 0, 0) held=yellow_concretex57 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 104,140,367
+[place-diag] target=(102,140,369) ref=light_blue_concrete@(102,140,368) face=(0, 0, 1) held=yellow_concretex57 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 102,140,369
+[place-diag] target=(104,140,364) ref=stone@(104,139,364) face=(0, 1, 0) held=orange_concretex61 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 104,140,364
+[place-diag] target=(104,140,366) ref=pink_concrete@(103,140,366) face=(1, 0, 0) held=magenta_concretex61 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 104,140,366
+[place-diag] target=(101,140,370) ref=pink_concrete@(101,140,369) face=(0, 0, 1) held=lime_concretex60 botPos=(100.92,141.00,366.48) ground=true
+[place-diag] OK placed 101,140,370
+[place-diag] target=(105,140,366) ref=magenta_concrete@(104,140,366) face=(1, 0, 0) held=lime_concretex59 botPos=(101.13,141.00,366.48) ground=true
+[place-diag] OK placed 105,140,366
+[place-diag] target=(105,140,365) ref=lime_concrete@(105,140,366) face=(0, 0, -1) held=pink_concretex56 botPos=(101.15,141.00,366.48) ground=true
+[place-diag] OK placed 105,140,365
+[place-diag] target=(105,140,367) ref=lime_concrete@(105,140,366) face=(0, 0, 1) held=gray_concretex56 botPos=(101.15,141.00,366.48) ground=true
+[place-diag] OK placed 105,140,367
+[place-diag] target=(104,140,363) ref=orange_concrete@(104,140,364) face=(0, 0, -1) held=magenta_concretex60 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 104,140,363
+[place-diag] target=(103,140,370) ref=gray_concrete@(103,140,369) face=(0, 0, 1) held=pink_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 103,140,370
+[place-diag] target=(104,140,369) ref=light_blue_concrete@(104,140,368) face=(0, 0, 1) held=lime_concretex58 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 104,140,369
+[place-diag] target=(104,140,370) ref=stone@(104,139,370) face=(0, 1, 0) held=yellow_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 104,140,370
+[place-diag] target=(105,140,364) ref=pink_concrete@(105,140,365) face=(0, 0, -1) held=yellow_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 105,140,364
+[place-diag] target=(106,140,367) ref=gray_concrete@(105,140,367) face=(1, 0, 0) held=yellow_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,367
+[place-diag] target=(105,140,363) ref=stone@(105,139,363) face=(0, 1, 0) held=lime_concretex58 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 105,140,363
+[place-diag] target=(106,140,364) ref=stone@(106,139,364) face=(0, 1, 0) held=gray_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,364
+[place-diag] target=(106,140,365) ref=pink_concrete@(105,140,365) face=(1, 0, 0) held=magenta_concretex60 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,365
+[place-diag] target=(106,140,366) ref=lime_concrete@(105,140,366) face=(1, 0, 0) held=orange_concretex60 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,366
+[place-diag] target=(105,140,368) ref=gray_concrete@(105,140,367) face=(0, 0, 1) held=pink_concretex55 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 105,140,368
+[place-diag] target=(105,140,369) ref=stone@(105,139,369) face=(0, 1, 0) held=white_concretex60 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 105,140,369
+[place-diag] target=(106,140,368) ref=stone@(106,139,368) face=(0, 1, 0) held=light_blue_concretex54 botPos=(102.98,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,368
+[place-diag] target=(107,140,365) ref=magenta_concrete@(106,140,365) face=(1, 0, 0) held=lime_concretex56 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,365
+[place-diag] target=(108,140,364) ref=stone@(108,139,364) face=(0, 1, 0) held=lime_concretex56 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 108,140,364
+[place-diag] target=(106,140,370) ref=stone@(106,139,370) face=(0, 1, 0) held=lime_concretex56 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,370
+[place-diag] target=(108,140,366) ref=stone@(108,139,366) face=(0, 1, 0) held=white_concretex59 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 108,140,366
+[place-diag] target=(106,140,363) ref=gray_concrete@(106,140,364) face=(0, 0, -1) held=white_concretex59 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,363
+[place-diag] target=(107,140,363) ref=stone@(107,139,363) face=(0, 1, 0) held=light_blue_concretex53 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,363
+[place-diag] target=(108,140,368) ref=stone@(108,139,368) face=(0, 1, 0) held=light_blue_concretex53 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 108,140,368
+[place-diag] target=(108,140,367) ref=stone@(108,139,367) face=(0, 1, 0) held=yellow_concretex52 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 108,140,367
+[place-diag] target=(107,140,366) ref=orange_concrete@(106,140,366) face=(1, 0, 0) held=yellow_concretex52 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,366
+[place-diag] target=(107,140,367) ref=yellow_concrete@(106,140,367) face=(1, 0, 0) held=gray_concretex54 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,367
+[place-diag] target=(105,140,370) ref=white_concrete@(105,140,369) face=(0, 0, 1) held=gray_concretex54 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 105,140,370
+[place-diag] target=(107,140,369) ref=stone@(107,139,369) face=(0, 1, 0) held=orange_concretex59 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,369
+[place-diag] target=(108,140,365) ref=stone@(108,139,365) face=(0, 1, 0) held=orange_concretex59 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 108,140,365
+[place-diag] target=(107,140,368) ref=light_blue_concrete@(106,140,368) face=(1, 0, 0) held=pink_concretex53 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,368
+[place-diag] target=(106,140,369) ref=light_blue_concrete@(106,140,368) face=(0, 0, 1) held=pink_concretex53 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 106,140,369
+[place-diag] target=(107,140,364) ref=gray_concrete@(106,140,364) face=(1, 0, 0) held=magenta_concretex58 botPos=(104.92,141.00,366.49) ground=true
+[place-diag] OK placed 107,140,364
+[place-diag] target=(109,140,368) ref=light_blue_concrete@(108,140,368) face=(1, 0, 0) held=pink_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,368
+[place-diag] target=(108,140,370) ref=stone@(108,139,370) face=(0, 1, 0) held=pink_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 108,140,370
+[place-diag] target=(108,140,363) ref=lime_concrete@(108,140,364) face=(0, 0, -1) held=pink_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 108,140,363
+[place-diag] target=(109,140,364) ref=lime_concrete@(108,140,364) face=(1, 0, 0) held=white_concretex57 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,364
+[place-diag] target=(110,140,365) ref=stone@(110,139,365) face=(0, 1, 0) held=white_concretex57 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,365
+[place-diag] target=(107,140,370) ref=orange_concrete@(107,140,369) face=(0, 0, 1) held=white_concretex57 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 107,140,370
+[place-diag] target=(110,140,368) ref=stone@(110,139,368) face=(0, 1, 0) held=light_blue_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,368
+[place-diag] target=(109,140,366) ref=white_concrete@(108,140,366) face=(1, 0, 0) held=light_blue_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,366
+[place-diag] target=(110,140,364) ref=stone@(110,139,364) face=(0, 1, 0) held=light_blue_concretex51 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,364
+[place-diag] target=(110,140,366) ref=stone@(110,139,366) face=(0, 1, 0) held=gray_concretex52 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,366
+[place-diag] target=(109,140,367) ref=yellow_concrete@(108,140,367) face=(1, 0, 0) held=gray_concretex52 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,367
+[place-diag] target=(108,140,369) ref=light_blue_concrete@(108,140,368) face=(0, 0, 1) held=gray_concretex52 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 108,140,369
+[place-diag] target=(110,140,367) ref=stone@(110,139,367) face=(0, 1, 0) held=yellow_concretex50 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,367
+[place-diag] target=(109,140,365) ref=orange_concrete@(108,140,365) face=(1, 0, 0) held=yellow_concretex50 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,365
+[place-diag] target=(109,140,363) ref=stone@(109,139,363) face=(0, 1, 0) held=orange_concretex57 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,363
+[place-diag] target=(109,140,369) ref=stone@(109,139,369) face=(0, 1, 0) held=magenta_concretex57 botPos=(107.08,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,369
+[place-diag] target=(111,140,365) ref=white_concrete@(110,140,365) face=(1, 0, 0) held=light_blue_concretex48 botPos=(107.18,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,365
+[place-diag] target=(111,140,366) ref=gray_concrete@(110,140,366) face=(1, 0, 0) held=magenta_concretex56 botPos=(107.18,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,366
+[place-diag] target=(110,140,363) ref=light_blue_concrete@(110,140,364) face=(0, 0, -1) held=yellow_concretex48 botPos=(107.21,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,363
+[place-diag] target=(110,140,369) ref=light_blue_concrete@(110,140,368) face=(0, 0, 1) held=white_concretex54 botPos=(107.21,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,369
+[place-diag] target=(111,140,367) ref=magenta_concrete@(111,140,366) face=(0, 0, 1) held=gray_concretex49 botPos=(107.21,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,367
+[place-diag] target=(109,140,370) ref=magenta_concrete@(109,140,369) face=(0, 0, 1) held=orange_concretex56 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 109,140,370
+[place-diag] target=(110,140,370) ref=white_concrete@(110,140,369) face=(0, 0, 1) held=gray_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 110,140,370
+[place-diag] target=(111,140,364) ref=light_blue_concrete@(111,140,365) face=(0, 0, -1) held=pink_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,364
+[place-diag] target=(112,140,366) ref=magenta_concrete@(111,140,366) face=(1, 0, 0) held=pink_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,366
+[place-diag] target=(111,140,368) ref=gray_concrete@(111,140,367) face=(0, 0, 1) held=pink_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,368
+[place-diag] target=(112,140,365) ref=light_blue_concrete@(111,140,365) face=(1, 0, 0) held=gray_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,365
+[place-diag] target=(111,140,363) ref=yellow_concrete@(110,140,363) face=(1, 0, 0) held=gray_concretex48 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,363
+[place-diag] target=(112,140,368) ref=stone@(112,139,368) face=(0, 1, 0) held=light_blue_concretex47 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,368
+[place-diag] target=(111,140,369) ref=white_concrete@(110,140,369) face=(1, 0, 0) held=light_blue_concretex47 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,369
+[place-diag] target=(112,140,364) ref=stone@(112,139,364) face=(0, 1, 0) held=orange_concretex56 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,364
+[place-diag] target=(112,140,367) ref=gray_concrete@(111,140,367) face=(1, 0, 0) held=yellow_concretex47 botPos=(109.02,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,367
+[place-diag] target=(113,140,366) ref=pink_concrete@(112,140,366) face=(1, 0, 0) held=orange_concretex54 botPos=(109.12,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,366
+[place-diag] target=(113,140,365) ref=orange_concrete@(113,140,366) face=(0, 0, -1) held=magenta_concretex55 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,365
+[place-diag] target=(112,140,363) ref=orange_concrete@(112,140,364) face=(0, 0, -1) held=magenta_concretex55 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,363
+[place-diag] target=(111,140,370) ref=light_blue_concrete@(111,140,369) face=(0, 0, 1) held=magenta_concretex55 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 111,140,370
+[place-diag] target=(113,140,369) ref=stone@(113,139,369) face=(0, 1, 0) held=yellow_concretex46 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,369
+[place-diag] target=(113,140,364) ref=orange_concrete@(112,140,364) face=(1, 0, 0) held=yellow_concretex46 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,364
+[place-diag] target=(113,140,363) ref=stone@(113,139,363) face=(0, 1, 0) held=lime_concretex53 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,363
+[place-diag] target=(113,140,367) ref=orange_concrete@(113,140,366) face=(0, 0, 1) held=gray_concretex45 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,367
+[place-diag] target=(112,140,369) ref=light_blue_concrete@(112,140,368) face=(0, 0, 1) held=orange_concretex53 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,369
+[place-diag] target=(112,140,370) ref=stone@(112,139,370) face=(0, 1, 0) held=white_concretex53 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 112,140,370
+[place-diag] target=(113,140,368) ref=light_blue_concrete@(112,140,368) face=(1, 0, 0) held=pink_concretex45 botPos=(110.85,141.00,366.50) ground=true
+[place-diag] OK placed 113,140,368
+[place-diag] target=(110,140,371) ref=gray_concrete@(110,140,370) face=(0, 0, 1) held=yellow_concretex44 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 110,140,371
+[place-diag] target=(110,140,372) ref=stone@(110,139,372) face=(0, 1, 0) held=light_blue_concretex45 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 110,140,372
+[place-diag] target=(110,140,373) ref=stone@(110,139,373) face=(0, 1, 0) held=white_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 110,140,373
+[place-diag] target=(113,140,370) ref=yellow_concrete@(113,140,369) face=(0, 0, 1) held=light_blue_concretex45 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 113,140,370
+[place-diag] target=(112,140,373) ref=stone@(112,139,373) face=(0, 1, 0) held=light_blue_concretex45 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 112,140,373
+[place-diag] target=(111,140,373) ref=stone@(111,139,373) face=(0, 1, 0) held=light_blue_concretex45 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 111,140,373
+[place-diag] target=(113,140,375) ref=stone@(113,139,375) face=(0, 1, 0) held=light_blue_concretex45 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 113,140,375
+[place-diag] target=(113,140,373) ref=stone@(113,139,373) face=(0, 1, 0) held=pink_concretex44 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 113,140,373
+[place-diag] target=(112,140,371) ref=white_concrete@(112,140,370) face=(0, 0, 1) held=pink_concretex44 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 112,140,371
+[place-diag] target=(111,140,372) ref=stone@(111,139,372) face=(0, 1, 0) held=pink_concretex44 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 111,140,372
+[place-diag] target=(111,140,374) ref=stone@(111,139,374) face=(0, 1, 0) held=magenta_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 111,140,374
+[place-diag] target=(112,140,374) ref=stone@(112,139,374) face=(0, 1, 0) held=magenta_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 112,140,374
+[place-diag] target=(113,140,374) ref=stone@(113,139,374) face=(0, 1, 0) held=lime_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 113,140,374
+[place-diag] target=(112,140,372) ref=stone@(112,139,372) face=(0, 1, 0) held=lime_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 112,140,372
+[place-diag] target=(113,140,372) ref=stone@(113,139,372) face=(0, 1, 0) held=white_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 113,140,372
+[place-diag] target=(112,140,375) ref=stone@(112,139,375) face=(0, 1, 0) held=white_concretex52 botPos=(114.22,140.00,372.01) ground=true
+[place-diag] OK placed 112,140,375
+[place-diag] target=(110,140,374) ref=white_concrete@(110,140,373) face=(0, 0, 1) held=gray_concretex44 botPos=(114.29,140.00,372.13) ground=true
+[place-diag] OK placed 110,140,374
+[place-diag] target=(111,140,371) ref=magenta_concrete@(111,140,370) face=(0, 0, 1) held=gray_concretex44 botPos=(114.29,140.00,372.13) ground=true
+[place-diag] OK placed 111,140,371
+[place-diag] target=(111,140,375) ref=magenta_concrete@(111,140,374) face=(0, 0, 1) held=gray_concretex44 botPos=(114.29,140.00,372.13) ground=true
+[place-diag] OK placed 111,140,375
+[place-diag] target=(113,140,371) ref=light_blue_concrete@(113,140,370) face=(0, 0, 1) held=orange_concretex52 botPos=(114.29,140.00,372.13) ground=true
+[place-diag] OK placed 113,140,371
+[place-diag] target=(113,140,376) ref=light_blue_concrete@(113,140,375) face=(0, 0, 1) held=magenta_concretex50 botPos=(114.29,140.00,372.13) ground=true
+[place-diag] OK placed 113,140,376
+[place-diag] target=(109,140,372) ref=light_blue_concrete@(110,140,372) face=(-1, 0, 0) held=yellow_concretex43 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 109,140,372
+[place-diag] target=(110,140,375) ref=gray_concrete@(110,140,374) face=(0, 0, 1) held=yellow_concretex43 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 110,140,375
+[place-diag] target=(109,140,371) ref=orange_concrete@(109,140,370) face=(0, 0, 1) held=lime_concretex50 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 109,140,371
+[place-diag] target=(109,140,373) ref=white_concrete@(110,140,373) face=(-1, 0, 0) held=white_concretex50 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 109,140,373
+[place-diag] target=(109,140,374) ref=gray_concrete@(110,140,374) face=(-1, 0, 0) held=gray_concretex41 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 109,140,374
+[place-diag] target=(111,140,376) ref=gray_concrete@(111,140,375) face=(0, 0, 1) held=pink_concretex41 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 111,140,376
+[place-diag] target=(112,140,376) ref=white_concrete@(112,140,375) face=(0, 0, 1) held=gray_concretex41 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 112,140,376
+[place-diag] target=(113,140,372) ref=pink_concrete@(113,140,373) face=(0, 0, -1) held=white_concretex50 botPos=(113.06,141.18,372.71) ground=false
+[place-diag] OK placed 113,140,372
+[place-diag] target=(113,140,371) ref=light_blue_concrete@(113,140,370) face=(0, 0, 1) held=orange_concretex52 botPos=(113.01,141.02,372.72) ground=false
+[place-diag] OK placed 113,140,371
+[place-diag] target=(108,140,372) ref=yellow_concrete@(109,140,372) face=(-1, 0, 0) held=orange_concretex51 botPos=(112.91,141.00,372.75) ground=true
+[place-diag] OK placed 108,140,372
+[place-diag] target=(109,140,375) ref=gray_concrete@(109,140,374) face=(0, 0, 1) held=light_blue_concretex40 botPos=(112.91,141.00,372.75) ground=true
+[place-diag] OK placed 109,140,375
+[place-diag] target=(108,140,373) ref=orange_concrete@(108,140,372) face=(0, 0, 1) held=lime_concretex49 botPos=(112.87,141.00,372.76) ground=true
+[place-diag] OK placed 108,140,373
+[place-diag] target=(110,140,376) ref=yellow_concrete@(110,140,375) face=(0, 0, 1) held=light_blue_concretex39 botPos=(112.87,141.00,372.76) ground=true
+[place-diag] OK placed 110,140,376
+[place-diag] target=(108,140,371) ref=pink_concrete@(108,140,370) face=(0, 0, 1) held=magenta_concretex49 botPos=(111.93,141.00,372.58) ground=true
+[place-diag] OK placed 108,140,371
+[place-diag] target=(108,140,374) ref=lime_concrete@(108,140,373) face=(0, 0, 1) held=yellow_concretex41 botPos=(111.93,141.00,372.58) ground=true
+[place-diag] OK placed 108,140,374
+[place-diag] target=(107,140,372) ref=orange_concrete@(108,140,372) face=(-1, 0, 0) held=magenta_concretex48 botPos=(111.87,141.00,372.57) ground=true
+[place-diag] OK placed 107,140,372
+[place-diag] target=(107,140,371) ref=white_concrete@(107,140,370) face=(0, 0, 1) held=light_blue_concretex38 botPos=(111.82,141.00,372.56) ground=true
+[place-diag] OK placed 107,140,371
+[place-diag] target=(107,140,373) ref=magenta_concrete@(107,140,372) face=(0, 0, 1) held=lime_concretex48 botPos=(111.82,141.00,372.56) ground=true
+[place-diag] OK placed 107,140,373
+[place-diag] target=(108,140,375) ref=yellow_concrete@(108,140,374) face=(0, 0, 1) held=white_concretex48 botPos=(111.82,141.00,372.56) ground=true
+[place-diag] OK placed 108,140,375
+[place-diag] target=(107,140,374) ref=lime_concrete@(107,140,373) face=(0, 0, 1) held=yellow_concretex40 botPos=(111.06,141.00,372.54) ground=true
+[place-diag] OK placed 107,140,374
+[place-diag] target=(109,140,376) ref=light_blue_concrete@(109,140,375) face=(0, 0, 1) held=magenta_concretex47 botPos=(111.06,141.00,372.54) ground=true
+[place-diag] OK placed 109,140,376
+[place-diag] target=(106,140,372) ref=magenta_concrete@(107,140,372) face=(-1, 0, 0) held=gray_concretex39 botPos=(110.95,141.00,372.54) ground=true
+[place-diag] OK placed 106,140,372
+[place-diag] target=(107,140,375) ref=yellow_concrete@(107,140,374) face=(0, 0, 1) held=gray_concretex38 botPos=(110.10,141.00,372.53) ground=true
+[place-diag] OK placed 107,140,375
+[place-diag] target=(108,140,376) ref=white_concrete@(108,140,375) face=(0, 0, 1) held=gray_concretex38 botPos=(110.10,141.00,372.53) ground=true
+[place-diag] OK placed 108,140,376
+[place-diag] target=(106,140,371) ref=lime_concrete@(106,140,370) face=(0, 0, 1) held=white_concretex47 botPos=(110.10,141.00,372.53) ground=true
+[place-diag] OK placed 106,140,371
+[place-diag] target=(106,140,373) ref=gray_concrete@(106,140,372) face=(0, 0, 1) held=magenta_concretex46 botPos=(110.10,141.00,372.53) ground=true
+[place-diag] OK placed 106,140,373
+[place-diag] target=(106,140,374) ref=yellow_concrete@(107,140,374) face=(-1, 0, 0) held=orange_concretex50 botPos=(110.10,141.00,372.53) ground=true
+[place-diag] OK placed 106,140,374
+[place-diag] target=(105,140,372) ref=gray_concrete@(106,140,372) face=(-1, 0, 0) held=white_concretex46 botPos=(109.88,141.00,372.53) ground=true
+[place-diag] OK placed 105,140,372
+[place-diag] target=(105,140,371) ref=gray_concrete@(105,140,370) face=(0, 0, 1) held=orange_concretex49 botPos=(109.02,141.00,372.52) ground=true
+[place-diag] OK placed 105,140,371
+[place-diag] target=(105,140,374) ref=orange_concrete@(106,140,374) face=(-1, 0, 0) held=orange_concretex49 botPos=(109.02,141.00,372.52) ground=true
+[place-diag] OK placed 105,140,374
+[place-diag] target=(105,140,373) ref=white_concrete@(105,140,372) face=(0, 0, 1) held=magenta_concretex45 botPos=(109.02,141.00,372.52) ground=true
+[place-diag] OK placed 105,140,373
+[place-diag] target=(106,140,375) ref=orange_concrete@(106,140,374) face=(0, 0, 1) held=yellow_concretex39 botPos=(109.02,141.00,372.52) ground=true
+[place-diag] OK placed 106,140,375
+[place-diag] target=(107,140,376) ref=gray_concrete@(107,140,375) face=(0, 0, 1) held=pink_concretex40 botPos=(109.02,141.00,372.52) ground=true
+[place-diag] OK placed 107,140,376
+[place-diag] target=(104,140,372) ref=white_concrete@(105,140,372) face=(-1, 0, 0) held=lime_concretex47 botPos=(108.85,141.00,372.52) ground=true
+[place-diag] OK placed 104,140,372
+[place-diag] target=(104,140,371) ref=yellow_concrete@(104,140,370) face=(0, 0, 1) held=pink_concretex39 botPos=(108.82,141.00,372.52) ground=true
+[place-diag] OK placed 104,140,371
+[place-diag] target=(104,140,373) ref=lime_concrete@(104,140,372) face=(0, 0, 1) held=gray_concretex36 botPos=(108.82,141.00,372.52) ground=true
+[place-diag] OK placed 104,140,373
+[place-diag] target=(105,140,375) ref=orange_concrete@(105,140,374) face=(0, 0, 1) held=light_blue_concretex37 botPos=(108.80,141.00,372.52) ground=true
+[place-diag] OK placed 105,140,375
+[place-diag] target=(104,140,374) ref=gray_concrete@(104,140,373) face=(0, 0, 1) held=pink_concretex38 botPos=(108.15,141.00,372.51) ground=true
+[place-diag] OK placed 104,140,374
+[place-diag] target=(106,140,376) ref=yellow_concrete@(106,140,375) face=(0, 0, 1) held=light_blue_concretex36 botPos=(108.15,141.00,372.51) ground=true
+[place-diag] OK placed 106,140,376
+[place-diag] target=(103,140,373) ref=gray_concrete@(104,140,373) face=(-1, 0, 0) held=gray_concretex35 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 103,140,373
+[place-diag] target=(103,140,371) ref=pink_concrete@(103,140,370) face=(0, 0, 1) held=gray_concretex35 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 103,140,371
+[place-diag] target=(103,140,372) ref=lime_concrete@(104,140,372) face=(-1, 0, 0) held=pink_concretex37 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 103,140,372
+[place-diag] target=(103,140,374) ref=pink_concrete@(104,140,374) face=(-1, 0, 0) held=pink_concretex37 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 103,140,374
+[place-diag] target=(104,140,375) ref=pink_concrete@(104,140,374) face=(0, 0, 1) held=white_concretex45 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 104,140,375
+[place-diag] target=(105,140,376) ref=light_blue_concrete@(105,140,375) face=(0, 0, 1) held=magenta_concretex44 botPos=(106.97,141.00,372.51) ground=true
+[place-diag] OK placed 105,140,376
+[place-diag] target=(102,140,372) ref=pink_concrete@(103,140,372) face=(-1, 0, 0) held=light_blue_concretex35 botPos=(106.91,141.00,372.51) ground=true
+[place-diag] OK placed 102,140,372
+[place-diag] target=(102,140,373) ref=light_blue_concrete@(102,140,372) face=(0, 0, 1) held=yellow_concretex38 botPos=(105.89,141.00,372.51) ground=true
+[place-diag] OK placed 102,140,373
+[place-diag] target=(102,140,371) ref=light_blue_concrete@(102,140,370) face=(0, 0, 1) held=yellow_concretex38 botPos=(105.89,141.00,372.51) ground=true
+[place-diag] OK placed 102,140,371
+[place-diag] target=(103,140,375) ref=pink_concrete@(103,140,374) face=(0, 0, 1) held=gray_concretex33 botPos=(105.89,141.00,372.51) ground=true
+[place-diag] OK placed 103,140,375
+[place-diag] target=(104,140,376) ref=white_concrete@(104,140,375) face=(0, 0, 1) held=gray_concretex33 botPos=(105.89,141.00,372.51) ground=true
+[place-diag] OK placed 104,140,376
+[place-diag] target=(102,140,374) ref=pink_concrete@(103,140,374) face=(-1, 0, 0) held=light_blue_concretex34 botPos=(105.89,141.00,372.51) ground=true
+[place-diag] OK placed 102,140,374
+[place-diag] target=(101,140,372) ref=light_blue_concrete@(102,140,372) face=(-1, 0, 0) held=yellow_concretex36 botPos=(105.83,141.00,372.51) ground=true
+[place-diag] OK placed 101,140,372
+[place-diag] target=(101,140,371) ref=lime_concrete@(101,140,370) face=(0, 0, 1) held=lime_concretex46 botPos=(105.79,141.00,372.51) ground=true
+[place-diag] OK placed 101,140,371
+[place-diag] target=(101,140,373) ref=yellow_concrete@(101,140,372) face=(0, 0, 1) held=yellow_concretex35 botPos=(105.79,141.00,372.51) ground=true
+[place-diag] OK placed 101,140,373
+[place-diag] target=(102,140,375) ref=light_blue_concrete@(102,140,374) face=(0, 0, 1) held=yellow_concretex34 botPos=(105.78,141.00,372.51) ground=true
+[place-diag] OK placed 102,140,375
+[place-diag] target=(101,140,374) ref=yellow_concrete@(101,140,373) face=(0, 0, 1) held=light_blue_concretex33 botPos=(105.13,141.00,372.50) ground=true
+[place-diag] OK placed 101,140,374
+[place-diag] target=(103,140,376) ref=gray_concrete@(103,140,375) face=(0, 0, 1) held=pink_concretex35 botPos=(105.13,141.00,372.50) ground=true
+[place-diag] OK placed 103,140,376
+[place-diag] target=(100,140,372) ref=yellow_concrete@(101,140,372) face=(-1, 0, 0) held=orange_concretex47 botPos=(104.96,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,372
+[place-diag] target=(101,140,375) ref=light_blue_concrete@(101,140,374) face=(0, 0, 1) held=light_blue_concretex32 botPos=(103.95,141.00,372.50) ground=true
+[place-diag] OK placed 101,140,375
+[place-diag] target=(102,140,376) ref=yellow_concrete@(102,140,375) face=(0, 0, 1) held=light_blue_concretex32 botPos=(103.95,141.00,372.50) ground=true
+[place-diag] OK placed 102,140,376
+[place-diag] target=(100,140,371) ref=magenta_concrete@(100,140,370) face=(0, 0, 1) held=magenta_concretex43 botPos=(103.95,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,371
+[place-diag] target=(100,140,373) ref=orange_concrete@(100,140,372) face=(0, 0, 1) held=orange_concretex46 botPos=(103.95,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,373
+[place-diag] target=(100,140,374) ref=light_blue_concrete@(101,140,374) face=(-1, 0, 0) held=white_concretex44 botPos=(103.95,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,374
+[place-diag] target=(99,140,372) ref=orange_concrete@(100,140,372) face=(-1, 0, 0) held=magenta_concretex42 botPos=(103.88,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,372
+[place-diag] target=(100,140,375) ref=white_concrete@(100,140,374) face=(0, 0, 1) held=white_concretex43 botPos=(103.19,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,375
+[place-diag] target=(99,140,374) ref=white_concrete@(100,140,374) face=(-1, 0, 0) held=white_concretex43 botPos=(103.19,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,374
+[place-diag] target=(99,140,371) ref=yellow_concrete@(99,140,370) face=(0, 0, 1) held=light_blue_concretex30 botPos=(103.19,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,371
+[place-diag] target=(99,140,373) ref=magenta_concrete@(99,140,372) face=(0, 0, 1) held=orange_concretex45 botPos=(103.19,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,373
+[place-diag] target=(101,140,376) ref=light_blue_concrete@(101,140,375) face=(0, 0, 1) held=magenta_concretex41 botPos=(103.19,141.00,372.50) ground=true
+[place-diag] OK placed 101,140,376
+[place-diag] target=(98,140,372) ref=magenta_concrete@(99,140,372) face=(-1, 0, 0) held=gray_concretex31 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 98,140,372
+[place-diag] target=(99,140,375) ref=white_concrete@(99,140,374) face=(0, 0, 1) held=gray_concretex31 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,375
+[place-diag] target=(100,140,376) ref=white_concrete@(100,140,375) face=(0, 0, 1) held=gray_concretex31 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 100,140,376
+[place-diag] target=(98,140,371) ref=orange_concrete@(98,140,370) face=(0, 0, 1) held=white_concretex41 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 98,140,371
+[place-diag] target=(98,140,373) ref=orange_concrete@(99,140,373) face=(-1, 0, 0) held=pink_concretex34 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 98,140,373
+[place-diag] target=(98,140,374) ref=white_concrete@(99,140,374) face=(-1, 0, 0) held=lime_concretex45 botPos=(102.01,141.00,372.50) ground=true
+[place-diag] OK placed 98,140,374
+[place-diag] target=(98,140,375) ref=lime_concrete@(98,140,374) face=(0, 0, 1) held=yellow_concretex33 botPos=(100.93,141.00,372.50) ground=true
+[place-diag] OK placed 98,140,375
+[place-diag] target=(99,140,376) ref=gray_concrete@(99,140,375) face=(0, 0, 1) held=pink_concretex33 botPos=(100.93,141.00,372.50) ground=true
+[place-diag] OK placed 99,140,376
+[place-diag] target=(98,140,377) ref=stone@(98,139,377) face=(0, 1, 0) held=magenta_concretex40 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 98,140,377
+[place-diag] target=(101,140,377) ref=magenta_concrete@(101,140,376) face=(0, 0, 1) held=magenta_concretex40 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 101,140,377
+[place-diag] target=(101,140,378) ref=stone@(101,139,378) face=(0, 1, 0) held=orange_concretex44 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 101,140,378
+[place-diag] target=(98,140,378) ref=stone@(98,139,378) face=(0, 1, 0) held=orange_concretex44 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 98,140,378
+[place-diag] target=(98,140,376) ref=yellow_concrete@(98,140,375) face=(0, 0, 1) held=light_blue_concretex29 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 98,140,376
+[place-diag] target=(99,140,377) ref=pink_concrete@(99,140,376) face=(0, 0, 1) held=lime_concretex44 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 99,140,377
+[place-diag] target=(99,140,378) ref=stone@(99,139,378) face=(0, 1, 0) held=yellow_concretex32 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 99,140,378
+[place-diag] target=(100,140,377) ref=gray_concrete@(100,140,376) face=(0, 0, 1) held=gray_concretex28 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 100,140,377
+[place-diag] target=(100,140,378) ref=stone@(100,139,378) face=(0, 1, 0) held=pink_concretex32 botPos=(97.74,140.00,378.05) ground=true
+[place-diag] OK placed 100,140,378
+[place-diag] target=(102,140,377) ref=light_blue_concrete@(102,140,376) face=(0, 0, 1) held=yellow_concretex31 botPos=(98.86,141.25,378.59) ground=false
+[place-diag] OK placed 102,140,377
+[place-diag] target=(102,140,378) ref=orange_concrete@(101,140,378) face=(1, 0, 0) held=light_blue_concretex28 botPos=(98.86,141.25,378.59) ground=false
+[place-diag] OK placed 102,140,378
+[place-diag] target=(98,140,378) ref=yellow_concrete@(99,140,378) face=(-1, 0, 0) held=orange_concretex43 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 98,140,378
+[place-diag] target=(104,140,377) ref=gray_concrete@(104,140,376) face=(0, 0, 1) held=orange_concretex43 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 104,140,377
+[place-diag] target=(98,140,377) ref=light_blue_concrete@(98,140,376) face=(0, 0, 1) held=magenta_concretex39 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 98,140,377
+[place-diag] target=(103,140,377) ref=pink_concrete@(103,140,376) face=(0, 0, 1) held=gray_concretex27 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 103,140,377
+[place-diag] target=(103,140,378) ref=light_blue_concrete@(102,140,378) face=(1, 0, 0) held=pink_concretex31 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 103,140,378
+[place-diag] target=(104,140,378) ref=stone@(104,139,378) face=(0, 1, 0) held=white_concretex40 botPos=(100.86,141.00,378.57) ground=true
+[place-diag] OK placed 104,140,378
+[place-diag] target=(105,140,377) ref=magenta_concrete@(105,140,376) face=(0, 0, 1) held=yellow_concretex30 botPos=(102.92,141.00,378.52) ground=true
+[place-diag] OK placed 105,140,377
+[place-diag] target=(105,140,378) ref=white_concrete@(104,140,378) face=(1, 0, 0) held=light_blue_concretex27 botPos=(102.92,141.00,378.52) ground=true
+[place-diag] OK placed 105,140,378
+[place-diag] target=(106,140,377) ref=light_blue_concrete@(106,140,376) face=(0, 0, 1) held=pink_concretex30 botPos=(102.92,141.00,378.52) ground=true
+[place-diag] OK placed 106,140,377
+[place-diag] target=(106,140,378) ref=stone@(106,139,378) face=(0, 1, 0) held=lime_concretex43 botPos=(102.92,141.00,378.52) ground=true
+[place-diag] OK placed 106,140,378
+[place-diag] target=(107,140,377) ref=pink_concrete@(107,140,376) face=(0, 0, 1) held=orange_concretex41 botPos=(105.08,141.00,378.51) ground=true
+[place-diag] OK placed 107,140,377
+[place-diag] target=(107,140,378) ref=lime_concrete@(106,140,378) face=(1, 0, 0) held=white_concretex39 botPos=(105.08,141.00,378.51) ground=true
+[place-diag] OK placed 107,140,378
+[place-diag] target=(108,140,377) ref=gray_concrete@(108,140,376) face=(0, 0, 1) held=light_blue_concretex26 botPos=(105.08,141.00,378.51) ground=true
+[place-diag] OK placed 108,140,377
+[place-diag] target=(108,140,378) ref=stone@(108,139,378) face=(0, 1, 0) held=magenta_concretex38 botPos=(105.08,141.00,378.51) ground=true
+[place-diag] OK placed 108,140,378
+[place-diag] target=(109,140,378) ref=magenta_concrete@(108,140,378) face=(1, 0, 0) held=lime_concretex42 botPos=(105.14,141.00,378.51) ground=true
+[place-diag] OK placed 109,140,378
+[place-diag] target=(109,140,377) ref=magenta_concrete@(109,140,376) face=(0, 0, 1) held=pink_concretex29 botPos=(105.20,141.00,378.51) ground=true
+[place-diag] OK placed 109,140,377
+[place-diag] target=(110,140,377) ref=light_blue_concrete@(110,140,376) face=(0, 0, 1) held=white_concretex38 botPos=(107.02,141.00,378.51) ground=true
+[place-diag] OK placed 110,140,377
+[place-diag] target=(110,140,378) ref=lime_concrete@(109,140,378) face=(1, 0, 0) held=gray_concretex26 botPos=(107.02,141.00,378.51) ground=true
+[place-diag] OK placed 110,140,378
+[place-diag] target=(111,140,377) ref=pink_concrete@(111,140,376) face=(0, 0, 1) held=light_blue_concretex25 botPos=(108.97,141.00,378.50) ground=true
+[place-diag] OK placed 111,140,377
+[place-diag] target=(111,140,378) ref=gray_concrete@(110,140,378) face=(1, 0, 0) held=magenta_concretex37 botPos=(108.97,141.00,378.50) ground=true
+[place-diag] OK placed 111,140,378
+[place-diag] target=(112,140,377) ref=gray_concrete@(112,140,376) face=(0, 0, 1) held=lime_concretex41 botPos=(108.97,141.00,378.50) ground=true
+[place-diag] OK placed 112,140,377
+[place-diag] target=(112,140,378) ref=stone@(112,139,378) face=(0, 1, 0) held=yellow_concretex29 botPos=(108.97,141.00,378.50) ground=true
+[place-diag] OK placed 112,140,378
+[place-diag] target=(113,140,377) ref=magenta_concrete@(113,140,376) face=(0, 0, 1) held=white_concretex37 botPos=(111.12,141.00,378.50) ground=true
+[place-diag] OK placed 113,140,377
+[place-diag] target=(113,140,378) ref=yellow_concrete@(112,140,378) face=(1, 0, 0) held=gray_concretex25 botPos=(111.12,141.00,378.50) ground=true
+[place-diag] OK placed 113,140,378
+[sbench] RESULT_OBJ {"ok":true,"label":"mb_3","mode":"strip","size":16,"colors":8,"R":3,"step":6,"bandAxis":"auto","standOffset":1,"advance":2,"total":256,"verified":256,"verifiedTotal":256,"successRate":1,"ratePerSec":12.047,"elapsedMs":21250,"moveCount":30,"moveDist":58.6,"engine":{"state":"completed","done":256,"skipped":0,"failed":0,"remaining":0,"strips_total":3,"strips_done":3,"bands_total":3,"bands_done":3},"stats":{"packetsSent":260,"batches":56,"maxBatch":16,"verifiedBatches":56},"mismatches":[]}
+RESULT {"ok":true,"label":"mb_3","mode":"strip","size":16,"colors":8,"R":3,"step":6,"bandAxis":"auto","standOffset":1,"advance":2,"total":256,"verified":256,"verifiedTotal":256,"successRate":1,"ratePerSec":12.047,"elapsedMs":21250,"moveCount":30,"moveDist":58.6,"engine":{"state":"completed","done":256,"skipped":0,"failed":0,"remaining":0,"strips_total":3,"strips_done":3,"bands_total":3,"bands_done":3},"stats":{"packetsSent":260,"batches":56,"maxBatch":16,"verifiedBatches":56},"mismatches":[]}

@@ -182,6 +182,141 @@ export interface MapArtSquadStatus {
   offline_bots?: string[]
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// 2D 实时进度同步（契约 §3.2 / §4.1，2026-12-11 新增）
+// ──────────────────────────────────────────────────────────────────────────
+
+/** GET /tasks/{id}/progress 的 bots[] 单条（含当前扫描带世界包围盒） */
+export interface MapArtProgressBot {
+  bot_id: string
+  x?: number | null
+  y?: number | null
+  z?: number | null
+  /** 当前扫描带世界坐标包围盒 [x0,z0,x1,z1]；无则 null */
+  band?: [number, number, number, number] | number[] | null
+  state?: string
+  action?: string
+  placed?: number
+  total?: number
+  rate?: number
+}
+
+/** 扫描带包围盒 */
+export interface MapArtBandBox {
+  x0: number
+  z0: number
+  x1: number
+  z1: number
+}
+
+/** GET /tasks/{id}/progress 返回体（契约 §3.2） */
+export interface MapArtLiveProgress {
+  task_id: string
+  status?: string
+  placed: number
+  total: number
+  percent?: number
+  rate?: number
+  /** 单调递增版本号，用于增量 diff */
+  version: number
+  bots?: MapArtProgressBot[]
+  bands?: MapArtBandBox[]
+}
+
+/** blocks/placed 里的一个已放置方块（世界坐标） */
+export interface MapArtPlacedBlock {
+  x: number
+  y?: number | null
+  z: number
+  block?: string
+}
+
+/** GET /tasks/{id}/blocks/placed?since=<version> 返回体（契约 §3.2） */
+export interface MapArtPlacedDelta {
+  task_id: string
+  placed: number
+  total: number
+  /** 单调递增版本号 */
+  version: number
+  /** true 表示需全量重绘（如重启），此时 blocks 为全量 */
+  reset: boolean
+  blocks: MapArtPlacedBlock[]
+}
+
+/** GET /tasks/{id}/blocks 全量方块状态（含 expected，用于首帧着色） */
+export interface MapArtBlockStateRow {
+  x: number
+  y?: number | null
+  z: number
+  expected?: string
+  actual?: string
+  placed?: boolean
+  verified?: boolean
+}
+
+/** 大图行内同色 run（z 行内 [x_start, x_end] 同 expected + 同 placed） */
+export interface MapArtBlockRun {
+  z: number
+  x_start: number
+  x_end: number
+  block: string
+  placed: boolean
+}
+
+/** GET /tasks/{id}/blocks 返回体（小图 blocks / 大图 runs） */
+export interface MapArtBlocksResponse {
+  task_id: string
+  blocks?: MapArtBlockStateRow[]
+  runs?: MapArtBlockRun[]
+  is_runs?: boolean
+  coords?: string
+  origin?: { x: number; y: number; z: number }
+  size?: { x: number; z: number }
+  total?: number
+  placed?: number
+}
+
+/** 补货指令：颜色 → 传送指令映射（契约 §3.3） */
+export interface SupplyColorMapping {
+  color: string
+  display_name?: string
+  material_item?: string
+  /** 后端默认指令（只读展示） */
+  command?: string
+  /** 后端默认 home（只读展示） */
+  home?: string
+}
+
+/** 补货指令校验错误 */
+export interface SupplyValidateError {
+  color: string
+  reason: string
+}
+
+/** POST /supply-config/validate 返回体 */
+export interface SupplyValidateResult {
+  ok: boolean
+  errors: SupplyValidateError[]
+  normalized: Record<string, string>
+}
+
+/** GET /tasks/{id}/supply-config 返回体（含契约 §3.3 新增字段） */
+export interface SupplyConfigResponse {
+  go?: string
+  save?: string
+  return?: string
+  return_fixed?: string
+  /** 旧字段兼容 */
+  item_homes?: Record<string, string>
+  use_item_homes?: boolean
+  /** 契约新增：颜色 → 传送指令 */
+  item_commands?: Record<string, string>
+  use_item_commands?: boolean
+  /** 契约新增：可选颜色清单（供映射表单渲染） */
+  colors?: SupplyColorMapping[]
+  warehouse_anchor?: string
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // 归一化 helper
 // ══════════════════════════════════════════════════════════════════════════
@@ -297,13 +432,31 @@ export const mapArtApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
   },
-  /** @deprecated B11 死协议：3D 画布（BuildMapCanvas）已删除，全仓无调用方，仅保留兼容 */
+  /**
+   * 全量方块状态（首帧 2D 预览着色用）。
+   * 小图返回 blocks[]（含 expected/placed），大图返回 runs[]（行内同色合并）。
+   */
   getBlocks(taskId: string) {
-    return client.get(`/build/map-art/tasks/${taskId}/blocks`)
+    return client.get<MapArtBlocksResponse>(`/build/map-art/tasks/${taskId}/blocks`)
   },
-  /** @deprecated B11 死协议：同上，无调用方 */
+  /** @deprecated 兼容旧调用；新代码请用 getPlacedBlocksSince() */
   getPlacedBlocks(taskId: string) {
     return client.get(`/build/map-art/tasks/${taskId}/blocks/placed`)
+  },
+  /**
+   * 2D 进度快照（契约 §3.2）。可能尚未由后端 B 落地 → 调用方需防御 404。
+   */
+  getProgress(taskId: string) {
+    return client.get<MapArtLiveProgress>(`/build/map-art/tasks/${taskId}/progress`)
+  },
+  /**
+   * 已放置方块增量（契约 §3.2）。
+   * @param since 上次拿到的 version；不传=全量（兼容旧前端）
+   */
+  getPlacedBlocksSince(taskId: string, since?: number) {
+    return client.get<MapArtPlacedDelta>(`/build/map-art/tasks/${taskId}/blocks/placed`, {
+      params: since == null ? {} : { since },
+    })
   },
   /** 2026-08-14 终端：活动日志（REST 轮询兜底，不依赖 socket） */
   getLogs(taskId: string) {
@@ -317,12 +470,27 @@ export const mapArtApi = {
   manageBot(taskId: string, action: 'add' | 'remove', botId: string) {
     return client.post(`/build/map-art/tasks/${taskId}/bots`, { action, bot_id: botId })
   },
-  /** 2026-08-14：补货传送指令（go/save/return 三个可自定义） */
+  /** 2026-08-14：补货传送指令（go/save/return 三个可自定义 + 契约 §3.3 颜色/指令映射） */
   getSupplyConfig(taskId: string) {
-    return client.get(`/build/map-art/tasks/${taskId}/supply-config`)
+    return client.get<SupplyConfigResponse>(`/build/map-art/tasks/${taskId}/supply-config`)
   },
-  saveSupplyConfig(taskId: string, cfg: { go: string; save: string; return: string; return_fixed?: string }) {
+  saveSupplyConfig(taskId: string, cfg: {
+    go?: string
+    save?: string
+    return?: string
+    return_fixed?: string
+    /** 契约 §3.3：颜色 → 传送指令映射 */
+    item_commands?: Record<string, string>
+    /** 契约 §3.3：是否启用自定义每色指令（false 时回退默认 go/save/return） */
+    use_item_commands?: boolean
+  }) {
     return client.put(`/build/map-art/tasks/${taskId}/supply-config`, cfg)
+  },
+  /** 契约 §3.3：一键校验「颜色—传送指令」映射格式（不实际执行） */
+  validateSupplyCommands(taskId: string, itemCommands: Record<string, string>) {
+    return client.post<SupplyValidateResult>(`/build/map-art/tasks/${taskId}/supply-config/validate`, {
+      item_commands: itemCommands,
+    })
   },
   /** 2026-08-14 模块A：食物补货配置（猪排仓库指令 + 进食阈值） */
   getFoodConfig(taskId: string) {
@@ -330,7 +498,9 @@ export const mapArtApi = {
   },
   saveFoodConfig(taskId: string, cfg: {
     item_id: string; go_command: string; wait_after_go_ms: number;
-    eat_threshold_food: number; eat_threshold_health: number
+    eat_threshold_food: number; eat_threshold_health: number;
+    /** 2026-12-10 新增：自动补猪排/自动进食总开关（false=不自动补猪排、不自动进食；默认 true） */
+    auto_food_enabled: boolean
   }) {
     return client.put(`/build/map-art/tasks/${taskId}/food-config`, cfg)
   },

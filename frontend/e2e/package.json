@@ -1,0 +1,6 @@
+{
+  "name": "vmtools-e2e",
+  "private": true,
+  "type": "commonjs",
+  "description": "调度中心模块5 E2E 脚本（CommonJS，独立于前端 ESM 包）"
+}

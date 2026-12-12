@@ -27,21 +27,72 @@ const { positionKey, normId, isFallingBlockName, isStairBlock, resolvePlacement 
 
 /** 默认配置（可被 loadJob/start 传入的 config 覆盖） */
 const DEFAULT_OPTIONS = {
-  // 放置半径（格，欧氏距离；服务器交互距离约 4.5，默认 4 留余量）
-  range: 4.0,
+  // 放置半径（格，欧氏距离；服务器交互距离约 4.5，默认 4.5 用满可达范围）
+  range: 4.5,
+  // ── S 型带状扫描（需求模块 1.1）：X/Z 水平面，奇带 +Z、偶带 -Z 往返 ──
+  //   bandScan=true 时按「带」组织候选顺序（带内仍保留材料分组，减少换手）；
+  //   bandRadius=R（默认 4）；bandStep=null → 2R+1，可传 2R 留 1 格重叠；bandMargin 为 Z 两侧外扩。
+  bandScan: true,
+  bandRadius: 4,
+  bandStep: null,
+  bandMargin: 0,
+  // ── 条带扫掠 S 型（strip_sweep，需求：沿中线边走边铺整条 9 格宽带）──
+  //   true 时走独立主循环（不依赖 autoAdvance 就近爬行）：分带 → bot 站到带中线 →
+  //   沿「行走轴」从头直走到尾 → 每到一个位置把「水平半径 R 内所有未放置目标」批量放掉 →
+  //   相邻带反向（S 型折返）。默认 false，完全不影响 greedy/band 既有行为与单测。
+  //   参数 R 复用 bandRadius（默认 4）、带间距复用 bandStep（默认 2R+1=9，可配 2R 留重叠）。
+  stripSweep: false,
+  // 分带轴：'auto'（默认，较长边作行走轴、较短边作分带轴 → 条带数最少）| 'x' | 'z'
+  stripBandAxis: 'auto',
+  // 站立面：bot 脚 y = buildY + stripStandOffset。1=站在画层顶（脚在画层上方 1 格，生产推荐）；
+  //   0=站在画层同层（画层正下方有实心平台的平坦场景）。
+  stripStandOffset: 1,
+  // 每次沿行走轴前进的格数；<=0 用默认 min(R,3)（≤R 保证下一落脚点已在上一窗口内铺好）
+  stripAdvance: 0,
+  // 带内/补放 move_to 的位置容差：默认 1（探针直走场景）。生产「站在画层顶行走」建议 0，
+  //   强制精确站到 buildY+1（配合 advance≤R 保证下一落脚点已在上一窗口铺好，可稳定爬到画层顶）。
+  stripMoveMaxOffset: 1,
+  // 带末/区间漏块复核时单次 move_to 的阶段超时（ms）
+  stripMoveTimeoutMs: 10000,
   // 每 tick 最多「有效放置」块数（失败/缺料不计入）
-  blocksPerTick: 8,
+  blocksPerTick: 32,
   // tick 间隔（ms）
-  tickIntervalMs: 50,
+  tickIntervalMs: 10,
   // 两次放置之间的额外等待（place_block 内部本身已有约 400ms 等待，默认再加 0）
   placeIntervalMs: 0,
+  // ── 批量流水线 / 安全限速（Phase3 高速打印）──
+  // 每批「先连续发多块 → 再批量校验」的放置块数上限（batchVerify=true 时生效）
+  batchSize: 16,
+  // 批量校验开关：true=流水线（连发多块→后置批量校验，吞吐高）；false=逐块校验（兼容/回滚/对照）
+  batchVerify: true,
+  // 安全限速档（真实服防吞包/反作弊）：2026-12-11 起默认 false（原生高速，真机默认 ≥20 块/s）；
+  //   真实服防吞包/反作弊时置 true 或调高下面三项 caps（maxPPS≥30 / maxPerTick、maxBatch≥16 仍可达 ≥20）。
+  safeMode: false,
+  // safeMode 下每 tick 最多有效放置数上限
+  safeModeMaxPerTick: 16,
+  // safeMode 下每批最多放置数上限
+  safeModeMaxBatch: 16,
+  // safeMode 下每秒最多发包数（推导最小发包间隔 = ceil(1000/该值) ms）；默认放宽到 40 以仍可达 ≥20 块/s
+  safeModeMaxPacketsPerSec: 40,
+  // 平坦场景（如地图画，目标正下方即平台）信任服务器下方有参考块：跳过「参考不可读→垫块」的
+  // 300~400ms/1.5s 兜底等待，直接以目标下方为参考发包（服务器判定成败，最终仍由 verify 读真实状态确认）。
+  // 默认 false（保持既有行为）；平坦地面批量打印可开启以进一步提速。仅当目标正下方确有实心平台时使用。
+  trustDown: false,
+  // 参考就绪感知（多分层/3D 结构）：流水线批内只发放「参考面已在客户端世界就绪」的块，
+  //   若某块的参考邻居是「尚未放置的其它目标」则本 tick 延后，避免误触发垫块兜底（可能垫错/拖慢）。
+  //   平坦单层（地图画）不受影响（下方为平台非目标）。2026-12-11 起默认 true。
+  referenceAware: true,
+  // 高速发 look 包优化：true 时，批量流水线对本批「非朝向类」方块跳过逐块 lookAt（forceLook:'ignore'），
+  //   改为每批先对区域中心 force look 一次。单块放置 ~80ms→~1ms（服务器按覆盖范围接受）。2026-12-11 起默认 true（原生高速）。
+  //   楼梯/朝向类方块（plan.lookYaw 非空或 stairs）始终走正常 lookAt，不受此开关影响。
+  fastLook: true,
   // 放置后等待再读世界校验（ms）——已废弃，保留仅为旧配置兼容；
   // 现改为「本地世界缓存轮询」：verifyPollMs 间隔读一次，直到匹配或 verifyTimeoutMs 超时。
   verifyDelayMs: 120,
   // 校验轮询间隔（ms）：读的是 mineflayer 本地世界缓存（不产生网络流量），可很小
   verifyPollMs: 8,
   // 校验总超时（ms）：放置请求发出后，等待服务器块同步落地的上限（loopback 下通常 20~60ms）
-  verifyTimeoutMs: 300,
+  verifyTimeoutMs: 400,
   // 校验时连续读取的额外尝试次数（保留兼容，poll 模式不再使用）
   verifyMaxAttempts: 2,
   // 是否启用世界校验（false = 放置返回成功即计入，速度快但可能误计）
@@ -100,6 +151,94 @@ const DEFAULT_OPTIONS = {
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, Math.max(0, ms | 0)));
 }
+
+// ────────────────────────────── S 型带状扫描（需求 1.1）──────────────────────────────
+// X/Z 水平面，严禁用 Y。带中心 = minX + R, minX + R + step, …（step 默认 2R+1，可配 2R 留重叠）；
+// 奇带沿 +Z、偶带沿 -Z 往返（boustrophedon），最大化复用打印半径、减少折返空跑。
+function effectiveBandStep(radius, step) {
+  const r = Math.max(1, radius | 0 || 4);
+  if (step == null || (step | 0) < 1) return 2 * r + 1;
+  return step | 0;
+}
+
+function computeBandCenters(minX, maxX, radius, step) {
+  const r = Math.max(1, radius | 0 || 4);
+  const st = effectiveBandStep(r, step);
+  const centers = [];
+  let c = (minX | 0) + r;
+  const span = Math.max(0, (maxX | 0) - (minX | 0));
+  let guard = Math.floor(span / Math.max(1, st)) + 3;
+  while (c - r <= (maxX | 0) && guard > 0) {
+    centers.push(c);
+    c += st;
+    guard--;
+  }
+  if (centers.length === 0) centers.push((minX | 0) + r);
+  return centers;
+}
+
+/** 由 targets 数组（含 x/z）规划 S 型带。返回 [{index,x_center,x0,x1,z0,z1,direction}] */
+function planBands(targets, radius, step, margin) {
+  const ts = (targets || []).filter((t) => t && t.x != null && t.z != null);
+  if (!ts.length) return [];
+  const xs = ts.map((t) => Math.floor(t.x));
+  const zs = ts.map((t) => Math.floor(t.z));
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minZ = Math.min(...zs) - (margin | 0), maxZ = Math.max(...zs) + (margin | 0);
+  const r = Math.max(1, radius | 0 || 4);
+  const centers = computeBandCenters(minX, maxX, r, step);
+  return centers.map((c, i) => ({
+    index: i, x_center: c, x0: c - r, x1: c + r,
+    z0: minZ, z1: maxZ, direction: i % 2 === 0 ? 1 : -1,
+  }));
+}
+
+function bandBoundsOf(band) {
+  return band ? [band.x0, band.z0, band.x1, band.z1] : null;
+}
+
+/**
+ * 条带扫掠 S 型的「分带」规划（与 dispatch_contract.plan_bands 同口径，但支持任意分带轴）。
+ * 水平面 X/Z；Y 仅用于确定 buildY（放置层），绝不参与分带/穿行。
+ *   分带轴 = 条带沿其排布的轴（间隔 step）；行走轴 = bot 沿其从头走到尾的轴。
+ *   默认「较长边作行走轴、较短边作分带轴」→ 条带数最少、折返最少。
+ * 返回 { bands:[{index,bandAxis,walkAxis,center,bandLo,bandHi,walkLo,walkHi,direction}],
+ *        buildY, bandAxis, walkAxis }
+ */
+function computeStripBands(targets, radius, step, bandAxisOpt) {
+  const ts = (targets || []).filter((t) => t && t.x != null && t.z != null);
+  if (!ts.length) return { bands: [], buildY: 0, bandAxis: 'z', walkAxis: 'x' };
+  const xs = ts.map((t) => Math.floor(t.x));
+  const zs = ts.map((t) => Math.floor(t.z));
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+  // buildY = 目标里出现最多的 Y（单层平面即该层）
+  const ycount = new Map();
+  for (const t of ts) { const y = Math.floor(t.y); ycount.set(y, (ycount.get(y) || 0) + 1); }
+  let buildY = 0, best = -1;
+  for (const [y, c] of ycount) { if (c > best) { best = c; buildY = y; } }
+  const r = Math.max(1, radius | 0 || 4);
+  let bandAxis = bandAxisOpt;
+  if (bandAxis !== 'x' && bandAxis !== 'z') {
+    const spanX = maxX - minX, spanZ = maxZ - minZ;
+    // 行走轴 = 较长边；分带轴 = 较短边。相等（正方形）默认分带沿 Z、行走沿 X。
+    bandAxis = (spanX > spanZ) ? 'z' : (spanZ > spanX ? 'x' : 'z');
+  }
+  const walkAxis = bandAxis === 'x' ? 'z' : 'x';
+  const lo = bandAxis === 'x' ? minX : minZ;
+  const hi = bandAxis === 'x' ? maxX : maxZ;
+  const wLo = walkAxis === 'x' ? minX : minZ;
+  const wHi = walkAxis === 'x' ? maxX : maxZ;
+  const centers = computeBandCenters(lo, hi, r, step);
+  const bands = centers.map((c, i) => ({
+    index: i, bandAxis, walkAxis, center: c,
+    bandLo: c - r, bandHi: c + r,
+    walkLo: wLo, walkHi: wHi,
+    direction: i % 2 === 0 ? 1 : -1,
+  }));
+  return { bands, buildY, bandAxis, walkAxis };
+}
+
 
 /** 单格放置引擎 */
 class PrinterEngine {
@@ -160,6 +299,17 @@ class PrinterEngine {
     // 主循环是否在运行。避免用「Promise 是否 settled」判断（Node 无法直接查），
     // 修复「第一次任务完成后 _loopPromise 未置空 → 第二次 start 不再启动循环 → done 永远 0」。
     this._loopRunning = false;
+    // 批量流水线 / 安全限速内部状态
+    this._nextPacketAt = 0; // safeMode 下下个可发包时间戳（ms）
+    this._stats = { packetsSent: 0, batches: 0, maxBatch: 0, verifiedBatches: 0 };
+    // S 型带状扫描：带规划 + 已完成带集合
+    this.bands = [];
+    this.bandDone = new Set();
+    // 条带扫掠 S 型（strip_sweep）：分带规划 + 已完成条带集合 + 放置层/轴信息
+    this.strips = [];
+    this.stripDone = new Set();
+    this._stripBuildY = 0;
+    this._stripAxis = null;
   }
 
   // ────────────────────────────── 生命周期 ──────────────────────────────
@@ -187,12 +337,18 @@ class PrinterEngine {
     this._stallSig = -1;
     this._stallRefAt = 0;
     this._standFallbackWarned = false;
+    this._nextPacketAt = 0;
+    this._stats = { packetsSent: 0, batches: 0, maxBatch: 0, verifiedBatches: 0 };
 
     for (const [key, t] of job.targets.entries()) {
       this.remaining.set(key, t);
       this._indexAdd(t);
     }
     this.total = this.remaining.size;
+    // S 型带状扫描：把任务目标按 X 分带（X/Z 水平面，奇带 +Z、偶带 -Z）
+    this._recomputeBands();
+    // 条带扫掠 S 型：按分带轴规划条带（stripSweep=true 时生效）
+    this._recomputeStrips();
     this.state = 'idle';
     this._emitProgress(true);
     return this.getStatus();
@@ -218,10 +374,12 @@ class PrinterEngine {
 
     this.state = 'running';
     this._emitProgress(true);
+    // 条带扫掠：由引擎自主推进移动，禁用「就近爬行」的 autoAdvance，避免两套推进打架
+    if (this.opts.stripSweep) this.opts.autoAdvance = false;
     // 用显式的 _loopRunning 判断是否需要启动新循环（旧的已结束则重新启动）。
     if (!this._loopRunning) {
       this._loopRunning = true;
-      this._loopPromise = this._runLoop();
+      this._loopPromise = this.opts.stripSweep ? this._runStripLoop() : this._runLoop();
     }
     return this.getStatus();
   }
@@ -266,6 +424,8 @@ class PrinterEngine {
     const now = Date.now();
     const elapsed = this._startedAt ? (now - this._startedAt) / 1000 : 0;
     const rate = elapsed > 0 ? this.doneCount / elapsed : 0;
+    const pos = (this.bot && this.bot.entity && this.bot.entity.position) || null;
+    const curBand = pos ? this._currentBand() : null;
     return {
       jobId: this.jobId,
       name: this.job ? this.job.name : null,
@@ -279,8 +439,289 @@ class PrinterEngine {
       bounds: this.job ? this.job.bounds : null,
       ratePerSec: Number(rate.toFixed(3)),
       elapsedSec: Number(elapsed.toFixed(1)),
+      // 需求 1.8：printer_status 增加 current_band / position / action（additive）
+      current_band: curBand,
+      position: pos ? {
+        x: Number(pos.x.toFixed ? pos.x.toFixed(2) : pos.x),
+        y: Number(pos.y.toFixed ? pos.y.toFixed(2) : pos.y),
+        z: Number(pos.z.toFixed ? pos.z.toFixed(2) : pos.z),
+      } : null,
+      action: this._actionLabel(),
+      bands_total: this.bands.length,
+      bands_done: this.bandDone.size,
+      // 条带扫掠 S 型诊断（additive）
+      strip_mode: !!this.opts.stripSweep,
+      strips_total: this.strips ? this.strips.length : 0,
+      strips_done: this.stripDone ? this.stripDone.size : 0,
+      // Phase3 诊断：发包/批量统计（additive，不影响既有字段契约）
+      stats: { ...this._stats },
       options: this.opts,
     };
+  }
+
+  /** 依据当前状态/缺料给出动作标签（building/restocking/waiting/offline）。 */
+  _actionLabel() {
+    if (this.state === 'running' || this.state === 'reconciling') {
+      return this.missing.size > 0 ? 'restocking' : 'building';
+    }
+    if (this.state === 'paused' || this.state === 'idle') return 'waiting';
+    if (this.state === 'stopped' || this.state === 'failed') return 'offline';
+    if (this.state === 'completed') return 'waiting';
+    return 'building';
+  }
+
+  /** 重新计算 S 型扫描带（任务装载时调用；X/Z 水平面）。 */
+  _recomputeBands() {
+    try {
+      if (!this.opts || this.opts.bandScan === false || !this.job) {
+        this.bands = []; this.bandDone = new Set();
+        this._keyBand = new Map(); this._bandRemaining = [];
+        return;
+      }
+      const arr = [];
+      for (const t of this.job.targets.values()) arr.push(t);
+      this.bands = planBands(arr, this.opts.bandRadius, this.opts.bandStep, this.opts.bandMargin);
+      this.bandDone = new Set();
+      // 每带剩余目标计数（用于「每条带结束做漏块校验」——带内全部完成即标记 bandDone）
+      this._keyBand = new Map();
+      this._bandRemaining = new Array(this.bands.length).fill(0);
+      if (this.bands.length) {
+        for (const [key, t] of this.job.targets.entries()) {
+          const b = this._bandForX(t.x);
+          if (!b) continue;
+          this._keyBand.set(key, b.index);
+          this._bandRemaining[b.index]++;
+        }
+      }
+    } catch (e) {
+      this.bands = [];
+      this._keyBand = new Map();
+      this._bandRemaining = [];
+    }
+  }
+
+  /** 记录某目标格完成/跳过，递减其所属带剩余量；带内清零 → 标记该带完成并广播。 */
+  _noteBandKey(key) {
+    try {
+      if (!this._keyBand || !this._keyBand.has(key)) return;
+      const idx = this._keyBand.get(key);
+      this._keyBand.delete(key);
+      if (this._bandRemaining && this._bandRemaining[idx] > 0) {
+        this._bandRemaining[idx]--;
+        if (this._bandRemaining[idx] === 0 && !this.bandDone.has(idx)) {
+          this.bandDone.add(idx);
+          this.io.emit && this.io.emit('printer_band_complete', {
+            jobId: this.jobId, band: idx, bands_done: this.bandDone.size, bands_total: this.bands.length,
+          });
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 给定世界 x，返回所属扫描带（无则 null）。 */
+  _bandForX(x) {
+    if (!this.bands || !this.bands.length) return null;
+    const xi = Math.floor(x);
+    for (const b of this.bands) if (b.x0 <= xi && xi <= b.x1) return b;
+    return null;
+  }
+
+  /** 当前 bot 所在扫描带包围盒 [x0,z0,x1,z1]（无 bot 位置/无带 → null）。 */
+  _currentBand() {
+    const p = this.bot && this.bot.entity && this.bot.entity.position;
+    if (!p) return null;
+    const b = this._bandForX(p.x);
+    return bandBoundsOf(b);
+  }
+
+  // ──────────────────── 条带扫掠 S 型（strip_sweep，需求：沿中线边走边铺） ────────────────────
+  _stripRadius() { return Math.max(1, (this.opts.bandRadius | 0) || 4); }
+  _stripStandOffset() { const v = Number(this.opts.stripStandOffset); return (v === 0 || v === 1) ? v : 1; }
+  _stripAdvanceStep() {
+    const R = this._stripRadius();
+    // 前进上限：不超过水平可达距离（range² - dy² 开方，约 4），保证下一落脚点已在上一窗口铺好
+    const reach = Math.sqrt(Math.max(1, (this.opts.range || 4.5) * (this.opts.range || 4.5) - 0.25));
+    const cap = Math.max(1, Math.min(R, Math.floor(reach)));
+    const v = this.opts.stripAdvance | 0;
+    if (v > 0) return Math.min(v, cap);
+    return cap;                                   // 默认 = min(R, floor(reach))（R=4→4）
+  }
+
+  /** 规划条带（stripSweep=true 时；否则清空）。 */
+  _recomputeStrips() {
+    this.strips = [];
+    this.stripDone = new Set();
+    this._stripBuildY = 0;
+    this._stripAxis = null;
+    if (!this.opts || !this.opts.stripSweep || !this.job) return;
+    try {
+      const arr = [];
+      for (const t of this.job.targets.values()) arr.push(t);
+      const res = computeStripBands(arr, this._stripRadius(), this.opts.bandStep, this.opts.stripBandAxis);
+      this.strips = res.bands;
+      this._stripBuildY = res.buildY;
+      this._stripAxis = { bandAxis: res.bandAxis, walkAxis: res.walkAxis };
+    } catch (e) {
+      this.strips = [];
+    }
+  }
+
+  _stripWorld(band, bandCoord, walkCoord, y) {
+    return band.bandAxis === 'x'
+      ? { x: bandCoord, y, z: walkCoord }
+      : { x: walkCoord, y, z: bandCoord };
+  }
+
+  /** 本带内尚未放置的目标（按分带/行走轴闭区间 + 同放置层过滤）。 */
+  _stripTargetsInBand(band) {
+    const out = [];
+    for (const t of this.remaining.values()) {
+      const bc = band.bandAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
+      const wc = band.walkAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
+      if (bc >= band.bandLo && bc <= band.bandHi && wc >= band.walkLo && wc <= band.walkHi) out.push(t);
+    }
+    return out;
+  }
+
+  /**
+   * 在当前位置把「水平半径 R 内所有未放置目标」批量放掉：
+   * 直接复用 _tick（内含候选收集/材料分组/批量流水线/校验），连跑到候选清空为止。
+   * 一站位即覆盖整条 9 格宽带（2R+1），不逐格走近、不每块停一下。
+   */
+  async _stripPlaceWindow() {
+    let total = 0, guard = 0;
+    while (!this._stopRequested && this.state === 'running' && guard++ < 400) {
+      let n = 0;
+      try { n = await this._tick(); } catch (e) { n = 0; }
+      if (n <= 0) break;
+      total += n;
+    }
+    return total;
+  }
+
+  async _stripMoveTo(p, timeout) {
+    if (!this.io || typeof this.io.moveTo !== 'function') return false;
+    const mo = (this.opts.stripMoveMaxOffset == null) ? 1 : Math.max(0, Math.min(3, this.opts.stripMoveMaxOffset | 0));
+    try {
+      const r = await this.io.moveTo({
+        x: p.x, y: p.y, z: p.z, max_offset: mo,
+        timeout_ms: timeout || this.opts.stripMoveTimeoutMs || 10000,
+      });
+      return !!(r && r.success);
+    } catch (e) { return false; }
+  }
+
+  /**
+   * 扫掠单条带：站在带中线上，沿行走轴从头走到尾；每到一个位置批量放掉半径 R 内目标；
+   * 到带末做漏块复核补放。direction=+1 沿行走轴正向、-1 反向（S 型折返）。
+   */
+  async _stripSweepBand(band) {
+    const standY = this._stripBuildY + this._stripStandOffset();
+    const dir = band.direction;
+    const step = this._stripAdvanceStep();
+    const startWalk = dir > 0 ? band.walkLo - 1 : band.walkHi + 1;
+    // 摆到带中线起点（带外一格，避免起始即站在待放格上）
+    await this._stripMoveTo(this._stripWorld(band, band.center, startWalk, standY), this.opts.stripMoveTimeoutMs);
+    let curWalk = startWalk;
+    let stagnant = 0;
+    let iter = 0;
+    while (!this._stopRequested) {
+      if (this.state === 'paused') { await sleep(100); continue; }
+      if (this.state !== 'running') break;
+      if (iter++ > 800) break;
+
+      const placed = await this._stripPlaceWindow();
+      const rem = this._stripTargetsInBand(band).length;
+      if (rem === 0) break;
+
+      const atEnd = dir > 0 ? (curWalk >= band.walkHi) : (curWalk <= band.walkLo);
+      if (atEnd) { if (placed === 0) break; else continue; }   // 已到带末：还能放就继续放，否则收尾
+
+      if (!this.io || typeof this.io.moveTo !== 'function') break; // 无移动原语：仅单窗口
+
+      let nextWalk = curWalk + dir * step;
+      if (dir > 0) nextWalk = Math.min(nextWalk, band.walkHi);
+      else nextWalk = Math.max(nextWalk, band.walkLo);
+      const wp = this._stripWorld(band, band.center, nextWalk, standY);
+      const before = { x: this.bot.entity.position.x, z: this.bot.entity.position.z };
+      const ok = await this._stripMoveTo(wp, this.opts.stripMoveTimeoutMs);
+      const after = this.bot.entity.position;
+      curWalk = band.walkAxis === 'x' ? Math.round(after.x) : Math.round(after.z);
+      const moved = Math.hypot(after.x - before.x, after.z - before.z);
+      if (!ok && moved < 0.5) { if (stagnant++ >= 1) break; } else stagnant = 0;
+    }
+    // 带末漏块复核补放
+    await this._stripBandLeakCheck(band, standY);
+    if (!this.stripDone.has(band.index)) {
+      this.stripDone.add(band.index);
+      this.io.emit && this.io.emit('printer_band_complete', {
+        jobId: this.jobId, band: band.index,
+        bands_done: this.stripDone.size, bands_total: this.strips.length,
+      });
+    }
+  }
+
+  /** 带末漏块复核：本带仍剩的目标，够得着直接放，否则移到带中线最近点再放（有限预算防抖动）。 */
+  async _stripBandLeakCheck(band, standY) {
+    let left = this._stripTargetsInBand(band);
+    if (!left.length) return;
+    await this._stripPlaceWindow();
+    left = this._stripTargetsInBand(band);
+    if (!left.length) return;
+    let moveBudget = 12;   // 漏块多为零星：限制补放移动次数，剩余交全局残差兜底
+    for (const t of left) {
+      if (this._stopRequested || this.state !== 'running') break;
+      if (!this.remaining.has(t.key)) continue;
+      const p = this.bot.entity.position;
+      const dx = t.x + 0.5 - p.x, dy = t.y + 0.5 - p.y, dz = t.z + 0.5 - p.z;
+      if (Math.sqrt(dx * dx + dy * dy + dz * dz) > (this.opts.range || 4.5)) {
+        if (moveBudget-- <= 0) break;
+        const wc = band.walkAxis === 'x' ? Math.floor(t.x) : Math.floor(t.z);
+        const ok = await this._stripMoveTo(this._stripWorld(band, band.center, wc, standY), this.opts.stripMoveTimeoutMs);
+        if (!ok) continue;
+        await sleep(this.opts.stripSettleMs == null ? 30 : this.opts.stripSettleMs);
+      }
+      try { await this._placeOne({ target: t, dist: 0, item: t.item }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  /** 条带扫掠主循环：逐带扫掠，全部带扫完对残差做最近邻兜底补放。 */
+  async _runStripLoop() {
+    try {
+      this._stallSig = this._progressSig();
+      this._stallRefAt = Date.now();
+      if (!this.strips || !this.strips.length) this._recomputeStrips();
+      for (const band of this.strips) {
+        if (this._stopRequested) break;
+        while (this.state === 'paused' && !this._stopRequested) await sleep(100);
+        if (this.state !== 'running') break;
+        await this._stripSweepBand(band);
+        this._emitProgress(true);
+      }
+      // 残差补放：所有带扫完后仍剩的目标，用最近邻爬行兜底（有移动原语时）
+      let guard = 0;
+      while (!this._stopRequested && this.state === 'running' && this.remaining.size > 0 && guard++ < 1200) {
+        const n = await this._tick();
+        if (n > 0) { this._stallRefAt = Date.now(); continue; }
+        if (!this.io || typeof this.io.moveTo !== 'function') break;
+        const before = this.remaining.size;
+        await this._advance();
+        await sleep(this.opts.tickIntervalMs || 20);
+        if (this.remaining.size === before) {
+          if (Date.now() - this._stallRefAt >= (this.opts.stallTimeoutMs || 20000)) break;
+        } else this._stallRefAt = Date.now();
+      }
+      if (this.remaining.size === 0) {
+        this.state = 'completed';
+        this._emitProgress(true);
+        this.io.emit && this.io.emit('printer_completed', this.getStatus());
+      } else if (!this._stopRequested && this.state === 'running') {
+        this._handleStall();
+      }
+    } finally {
+      this._loopRunning = false;
+      this._loopPromise = null;
+    }
   }
 
   // ────────────────────────────── 主循环 ──────────────────────────────
@@ -428,16 +869,162 @@ class PrinterEngine {
     }
     const ordered = this._orderCandidates(candidates);
 
+    // 批量流水线：batchVerify 且有效批量>1 时，连发多块→批量校验；否则逐块串行校验（兼容/回滚）。
+    const usePipeline = !!this.opts.batchVerify && this._effectiveBatchSize() > 1;
     let placed = 0;
-    for (const cand of ordered) {
-      if (this.state !== 'running' || this._stopRequested) break;
-      if (placed >= this.opts.blocksPerTick) break;
-      const ok = await this._placeOne(cand);
-      if (ok) placed++;
-      if (this.opts.placeIntervalMs > 0) await sleep(this.opts.placeIntervalMs);
+    if (usePipeline) {
+      placed = await this._tickPipelined(ordered);
+    } else {
+      const perTick = this._effectiveBlocksPerTick();
+      for (const cand of ordered) {
+        if (this.state !== 'running' || this._stopRequested) break;
+        if (placed >= perTick) break;
+        const ok = await this._placeOne(cand);
+        if (ok) placed++;
+        if (this.opts.placeIntervalMs > 0) await sleep(this.opts.placeIntervalMs);
+      }
     }
     if (placed > 0) this._emitProgress(false);
     return placed;
+  }
+
+  /** safeMode 生效后的每 tick 有效放置上限（safeMode 关闭时 = blocksPerTick） */
+  _effectiveBlocksPerTick() {
+    const base = Math.max(1, (this.opts.blocksPerTick | 0) || 8);
+    if (!this.opts.safeMode) return base;
+    const cap = Math.max(1, (this.opts.safeModeMaxPerTick | 0) || base);
+    return Math.min(base, cap);
+  }
+
+  /** safeMode 生效后的每批有效批量（safeMode 关闭时 = batchSize） */
+  _effectiveBatchSize() {
+    const base = Math.max(1, (this.opts.batchSize | 0) || 8);
+    if (!this.opts.safeMode) return base;
+    const cap = Math.max(1, (this.opts.safeModeMaxBatch | 0) || base);
+    return Math.min(base, cap);
+  }
+
+  /**
+   * safeMode 发包节流：保证相邻两次 placeBlock 至少间隔 ceil(1000/maxPerSec) ms。
+   * safeMode 关闭时立即返回（高速档）。真实服防吞包/反作弊用，避免瞬间刷包被踢。
+   */
+  async _awaitPacketSlot() {
+    if (!this.opts.safeMode) return;
+    const maxPerSec = Math.max(1, (this.opts.safeModeMaxPacketsPerSec | 0) || 20);
+    const interval = Math.ceil(1000 / maxPerSec);
+    const now = Date.now();
+    if (this._nextPacketAt && now < this._nextPacketAt) {
+      await sleep(this._nextPacketAt - now);
+    }
+    const base = Math.max(Date.now(), this._nextPacketAt || 0);
+    this._nextPacketAt = base + interval;
+  }
+
+  /**
+   * 批量流水线 tick：对有序候选取一批（min(有效批量, 有效每tick上限)），
+   * 逐块「准备+发送放置包」（不校验），随后对这批统一批量校验（读服务器真实状态）。
+   * 未确认的块不计入 done（进入冷却/失败计数的既有路径）。
+   */
+  async _tickPipelined(ordered) {
+    const perTick = this._effectiveBlocksPerTick();
+    const batchMax = this._effectiveBatchSize();
+    const cap = Math.min(batchMax, perTick);
+    // 参考就绪感知（referenceAware）：只把「参考邻居已在客户端世界就绪或非依赖目标」的块纳入本批，
+    // 其余（参考邻居是尚未放置的目标）留待后续 tick——保证「先下后上」分层推进、不误触垫块兜底。
+    const chunk = [];
+    for (const cand of ordered) {
+      if (chunk.length >= cap) break;
+      if (this.state !== 'running' || this._stopRequested) break;
+      if (this.opts.referenceAware && !this._placementReady(cand.target)) continue;
+      chunk.push(cand);
+    }
+    let placed = 0;
+    const recs = [];
+    // 高速档：本批先对区域中心 force look 一次（instant），使服务器收到合理朝向；随后本批非朝向类方块用
+    // forceLook:'ignore' 发包（见 _beginPlace）。仅当整批都是「可忽略 look」时才启用，含楼梯/朝向类则跳过。
+    if (this.opts.fastLook && chunk.length && this.bot && typeof this.bot.lookAt === 'function'
+        && chunk.every((c) => !isStairBlock(c.target.block))) {
+      try {
+        const Vec3 = require('vec3');
+        let cx = 0, cy = 0, cz = 0;
+        for (const c of chunk) { cx += c.target.x + 0.5; cy += c.target.y + 0.5; cz += c.target.z + 0.5; }
+        await this.bot.lookAt(new Vec3(cx / chunk.length, cy / chunk.length, cz / chunk.length), true);
+        // 让 force look 的旋转包先 flush 一帧，再发本批 block_place（否则首批可能用旧朝向被拒）
+        await sleep(40);
+      } catch (e) { /* ignore */ }
+    }
+    for (const cand of chunk) {
+      if (this.state !== 'running' || this._stopRequested) break;
+      const began = await this._beginPlace(cand);
+      if (began.status === 'done') {
+        placed++;
+      } else if (began.status === 'sent') {
+        if (!this.opts.verify) { this._markPlaced(cand.target.key); placed++; }
+        else recs.push({ cand, target: cand.target });
+      }
+      if (this.opts.placeIntervalMs > 0) await sleep(this.opts.placeIntervalMs);
+    }
+    if (recs.length) {
+      this._stats.batches++;
+      if (recs.length > this._stats.maxBatch) this._stats.maxBatch = recs.length;
+      placed += await this._batchVerify(recs);
+    }
+    return placed;
+  }
+
+  /**
+   * 参考就绪判定（仅 referenceAware=true 用于批内延迟依赖块）：
+   *   - trustDown 开启 → 信任服务器下方有参考，直接视为就绪（平坦地图画快路径）；
+   *   - 6 邻域里已有「非空气/非液体」真实方块（客户端世界）→ 就绪（place_block 可找到参考）；
+   *   - 否则若某邻居是「尚未放置的其它目标」→ 未就绪（依赖未落地，延后到后续 tick）；
+   *   - 否则（四面皆空、无依赖）→ 就绪（交给既有垫块兜底，不无限延迟）。
+   */
+  _placementReady(t) {
+    if (this.opts.trustDown) return true;
+    const dirs = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+    let hasPending = false;
+    for (const d of dirs) {
+      const nx = t.x + d[0], ny = t.y + d[1], nz = t.z + d[2];
+      const rb = this._readBlock(nx, ny, nz);
+      if (!this._isAirLike(rb.name) && !this._isLiquid(rb.name)) return true;
+      if (this.remaining.has(positionKey(nx, ny, nz))) hasPending = true;
+    }
+    if (hasPending) return false;
+    return true;
+  }
+
+  /**
+   * 批量校验：对一批刚发出的块统一轮询「mineflayer 本地缓存里的服务器真实方块」，
+   * 直到全部匹配或 verifyTimeoutMs 超时；然后逐块调用 _finalizeVerify 落地。
+   * @returns {number} 本批确认通过（计入 done）的块数
+   */
+  async _batchVerify(recs) {
+    if (!recs.length) return 0;
+    const pollMs = Math.max(1, (this.opts.verifyPollMs == null ? 8 : this.opts.verifyPollMs) | 0);
+    const timeoutMs = Math.max(pollMs, (this.opts.verifyTimeoutMs == null ? 300 : this.opts.verifyTimeoutMs) | 0);
+    const pend = recs.map((r) => ({ cand: r.cand, target: r.target, ok: false, last: null }));
+    let waited = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      let all = true;
+      for (const p of pend) {
+        if (p.ok) continue;
+        const rb = this._readBlock(p.target.x, p.target.y, p.target.z);
+        p.last = rb;
+        if (this._matches(p.target, rb)) p.ok = true;
+        else all = false;
+      }
+      if (all) break;
+      if (waited >= timeoutMs) break;
+      await sleep(pollMs);
+      waited += pollMs;
+    }
+    this._stats.verifiedBatches++;
+    let done = 0;
+    for (const p of pend) {
+      if (this._finalizeVerify(p.cand, { ok: p.ok, block: p.last })) done++;
+    }
+    return done;
   }
 
   // ────────────────────────────── 候选收集与排序 ──────────────────────────────
@@ -493,13 +1080,38 @@ class PrinterEngine {
   }
 
   /**
-   * 排序（材料分组 = 减少换手；组内自下而上 + 层内最近邻 = 减少走动/重复寻路）。
-   * 对应 SortedSchematicTargetQueue 的「稳定材料分组 + 移动窗口」思想：
-   *   1) 先按材料分组，组按待放数量降序（先集中放数量最多的材料，减少换手）；
-   *   2) 组内按 y 分层，先下后上（保证支撑、且不踩着未完成目标）；
-   *   3) 层内用贪心最近邻（从 bot / 上一格位置出发）串联，缩短移动路径、减少来回。
+   * 排序入口：bandScan=true 时先按 S 型扫描带分组（带间按 index，奇带 +Z、偶带 -Z），
+   * 带内再走「材料分组 + 层内最近邻」（减少换手/走动）。bandScan=false 则等价旧行为。
+   * 对应 SortedSchematicTargetQueue 的「稳定材料分组 + 移动窗口」思想。
    */
   _orderCandidates(candidates) {
+    if (!this.opts || this.opts.bandScan === false || !this.bands || this.bands.length <= 1) {
+      return this._orderWithinBatch(candidates, 1);
+    }
+    const buckets = new Map(); // bandIndex -> cand[]
+    const leftover = [];
+    for (const c of candidates) {
+      const b = this._bandForX(c.target.x);
+      if (!b) { leftover.push(c); continue; }
+      let arr = buckets.get(b.index);
+      if (!arr) { arr = []; buckets.set(b.index, arr); }
+      arr.push(c);
+    }
+    const idxs = Array.from(buckets.keys()).sort((a, b) => a - b);
+    const out = [];
+    for (const idx of idxs) {
+      const dir = (this.bands[idx] && this.bands[idx].direction) || 1;
+      out.push(...this._orderWithinBatch(buckets.get(idx), dir));
+    }
+    out.push(...this._orderWithinBatch(leftover, 1));
+    return out;
+  }
+
+  /**
+   * 单带内排序（材料分组 = 减少换手；组内自下而上 + 层内沿带方向往返 = 减少走动）。
+   * @param {number} direction +1 沿 Z 正向、-1 沿 Z 反向（S 型带往返方向）
+   */
+  _orderWithinBatch(candidates, direction = 1) {
     const groups = new Map(); // item -> cand[]
     for (const c of candidates) {
       let g = groups.get(c.item);
@@ -518,6 +1130,8 @@ class PrinterEngine {
         // 收集同一层
         const layer = [];
         while (i < list.length && list[i].target.y === y) { layer.push(list[i]); i++; }
+        // 沿带方向排布（奇带 +Z / 偶带 -Z），同向按 x；再由最近邻串联
+        layer.sort((a, b) => ((a.target.z - b.target.z) * direction) || (a.target.x - b.target.x));
         // 层内贪心最近邻
         let px = cx, py = cy, pz = cz;
         while (layer.length > 0) {
@@ -540,9 +1154,13 @@ class PrinterEngine {
   // ────────────────────────────── 单格放置 ──────────────────────────────
 
   /**
-   * 尝试放置一个目标格。返回 true 表示本 tick 计为一次有效放置（已完成）。
+   * 放置前准备 + 发送放置包（不含校验）。返回状态对象：
+   *   {status:'done'} —— 目标已是期望状态（已 _markPlaced）——本格即完成；
+   *   {status:'skip'} —— 本格本 tick 未放上（缺料/无支撑/被占用/发包失败），已按既有路径设冷却/失败计数；
+   *   {status:'sent'} —— 放置包已发出，等待真实服务器状态校验（由串行 _verifyDetail 或批量 _batchVerify 确认）。
+   * 串行路径（_placeOne）与流水线（_tickPipelined）共用，保证校验语义完全一致。
    */
-  async _placeOne(cand) {
+  async _beginPlace(cand) {
     const t = cand.target;
     const key = t.key;
 
@@ -563,7 +1181,7 @@ class PrinterEngine {
       const below = this._readBlock(t.x, t.y - 1, t.z);
       if (this._isAirLike(below.name) || this._isLiquid(below.name)) {
         this._setCooldown(key, this.opts.fallingCooldownMs);
-        return false;
+        return { status: 'skip' };
       }
     }
 
@@ -584,7 +1202,7 @@ class PrinterEngine {
           this.missing.set(t.item, (this.missing.get(t.item) || 0) + 1);
           this._itemCooldowns.set(t.item, Date.now() + this.opts.missingCooldownMs);
           this.io.emit && this.io.emit('printer_missing_material', { jobId: this.jobId, item: t.item, count: this.missing.get(t.item) });
-          return false;
+          return { status: 'skip' };
         }
       }
     }
@@ -593,7 +1211,7 @@ class PrinterEngine {
     const cur = this._readBlock(t.x, t.y, t.z);
     if (this._matches(t, cur)) {
       this._markPlaced(key);
-      return true;
+      return { status: 'done' };
     }
 
     // 3.2) 目标被「不可替换的其它实体方块」占用且不允许替换 → 直接判永久失败（不假成功）。
@@ -608,7 +1226,7 @@ class PrinterEngine {
       this.io.emit && this.io.emit('printer_target_blocked', {
         jobId: this.jobId, x: t.x, y: t.y, z: t.z, expected: t.block, found: cur.name,
       });
-      return false;
+      return { status: 'skip' };
     }
 
     // 3.5) 替换：当前是「错误实体方块」且允许替换 → 先挖掉再放（对应 mod PRINT_REPLACE）
@@ -642,7 +1260,7 @@ class PrinterEngine {
           const mv = this.io.moveTo
             ? await this.io.moveTo({ x: stand.x, y: stand.y, z: stand.z, max_offset: 1, timeout_ms: this.opts.stairMoveTimeoutMs || 4000 })
             : { success: false, error: 'no moveTo' };
-          if (!mv || !mv.success) { this._setCooldown(key, this.opts.failCooldownMs); return false; }
+          if (!mv || !mv.success) { this._setCooldown(key, this.opts.failCooldownMs); return { status: 'skip' }; }
           await sleep(this.opts.stairSettleMs == null ? 120 : this.opts.stairSettleMs);
         }
         plan.face = (t.state.half === 'top') ? 'DOWN' : 'UP';
@@ -660,10 +1278,15 @@ class PrinterEngine {
       passes = curIsSlab ? 1 : 2;
     }
 
+    // 高速档：非朝向类方块（无 lookYaw 且非楼梯）跳过逐块 lookAt，改由批前列队 look（见 _tickPipelined）
+    const ignoreLook = !!this.opts.fastLook && (plan.lookYaw === null || plan.lookYaw === undefined) && !isStairBlock(t.block);
     for (let pass = 0; pass < passes; pass++) {
+      // 安全限速：真实服按每秒包数节流（safeMode 关闭时不生效，跑高速档）
+      await this._awaitPacketSlot();
       const res = this.io.placeBlock
-        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch })
+        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook })
         : { success: false, error: 'no placeBlock' };
+      this._stats.packetsSent++;
 
       if (!res || !res.success) {
         const err = String((res && res.error) || '');
@@ -678,7 +1301,7 @@ class PrinterEngine {
           this.remaining.delete(key);
           this._indexRemove(t);
         }
-        return false;
+        return { status: 'skip' };
       }
 
       // 多次放置（double-slab）：第一遍后等目标格出现同名底砖，再放第二遍合并
@@ -688,31 +1311,52 @@ class PrinterEngine {
       }
     }
 
-    // 5) 校验：区分「根本没放上」与「放上了但状态不对」
-    if (this.opts.verify) {
-      const v = await this._verifyDetail(t);
-      if (!v.ok) {
-        const nameMatches = v.block && normId(v.block.name) === normId(t.block);
-        if (nameMatches) {
-          // 方块名对了但状态不符（如朝向/半砖上下错）——累计到上限判永久失败，防死循环
-          const mc = (this._stateMismatch.get(key) || 0) + 1;
-          this._stateMismatch.set(key, mc);
-          if (mc >= (this.opts.stateMismatchMax || 4)) {
-            this.failed.set(key, `state_mismatch(${JSON.stringify(t.state||{})})`);
-            this.remaining.delete(key);
-            this._indexRemove(t);
-            this.io.emit && this.io.emit('printer_state_mismatch_failed', { jobId: this.jobId, x: t.x, y: t.y, z: t.z, block: t.block, state: t.state || null });
-            return false;
-          }
+    return { status: 'sent' };
+  }
+
+  /**
+   * 校验结果落地（串行/批量共用）：匹配 → 计入完成；不匹配 → 区分「名称不符/状态不符」分别冷却/计数，
+   * 状态不符累计到 stateMismatchMax 判永久失败（防死循环）。绝不把未确认的块计入 done。
+   * @returns {boolean} 是否计入完成
+   */
+  _finalizeVerify(cand, v) {
+    const t = cand.target;
+    const key = t.key;
+    if (!v || !v.ok) {
+      const block = v && v.block;
+      const nameMatches = block && normId(block.name) === normId(t.block);
+      if (nameMatches) {
+        // 方块名对了但状态不符（如朝向/半砖上下错）——累计到上限判永久失败，防死循环
+        const mc = (this._stateMismatch.get(key) || 0) + 1;
+        this._stateMismatch.set(key, mc);
+        if (mc >= (this.opts.stateMismatchMax || 4)) {
+          this.failed.set(key, `state_mismatch(${JSON.stringify(t.state || {})})`);
+          this.remaining.delete(key);
+          this._indexRemove(t);
+          this.io.emit && this.io.emit('printer_state_mismatch_failed', { jobId: this.jobId, x: t.x, y: t.y, z: t.z, block: t.block, state: t.state || null });
+          return false;
         }
-        this._setCooldown(key, this.opts.failCooldownMs);
-        const fail = (this._failCount.get(key) || 0) + 1;
-        this._failCount.set(key, fail);
-        return false;
       }
+      this._setCooldown(key, this.opts.failCooldownMs);
+      const fail = (this._failCount.get(key) || 0) + 1;
+      this._failCount.set(key, fail);
+      return false;
     }
     this._markPlaced(key);
     return true;
+  }
+
+  /**
+   * 单格串行放置（batchVerify=false 或有效批量<=1 时使用）：发一块→立即校验（等价旧行为）。
+   * 返回 true 表示本 tick 计为一次有效放置（已完成）。
+   */
+  async _placeOne(cand) {
+    const began = await this._beginPlace(cand);
+    if (began.status === 'done') return true;
+    if (began.status === 'skip') return false;
+    if (!this.opts.verify) { this._markPlaced(cand.target.key); return true; }
+    const v = await this._verifyDetail(cand.target);
+    return this._finalizeVerify(cand, v);
   }
 
   /**
@@ -955,6 +1599,7 @@ class PrinterEngine {
     this._cooldowns.delete(key);
     this._stateMismatch.delete(key);
     this.doneCount++;
+    this._noteBandKey(key);
   }
 
   /** 该方块是否在 skipBlocks 里（归一化比较） */
@@ -977,6 +1622,7 @@ class PrinterEngine {
     this.skipped.set(key, reason ? `${t.block}(${reason})` : t.block);
     this._failCount.delete(key);
     this._cooldowns.delete(key);
+    this._noteBandKey(key);
     this.io.emit && this.io.emit('printer_target_skipped', { jobId: this.jobId, x: t.x, y: t.y, z: t.z, block: t.block, reason: reason || null });
   }
 
@@ -989,6 +1635,7 @@ class PrinterEngine {
     if (!force && now - this._lastProgressAt < this.opts.progressIntervalMs) return;
     this._lastProgressAt = now;
     if (this.io.emit) {
+      const pos = (this.bot && this.bot.entity && this.bot.entity.position) || null;
       this.io.emit('printer_progress', {
         jobId: this.jobId,
         state: this.state,
@@ -999,9 +1646,15 @@ class PrinterEngine {
         skipped: this.skipped.size,
         missing: Array.from(this.missing.keys()),
         bounds: this.job ? this.job.bounds : null,
+        // 需求 1.8：printer_progress 增加当前带/位置/动作（additive）
+        current_band: pos ? this._currentBand() : null,
+        position: pos ? { x: pos.x, y: pos.y, z: pos.z } : null,
+        action: this._actionLabel(),
+        bands_done: this.bandDone.size,
+        bands_total: this.bands.length,
       });
     }
   }
 }
 
-module.exports = { PrinterEngine, DEFAULT_OPTIONS, sleep };
+module.exports = { PrinterEngine, DEFAULT_OPTIONS, sleep, planBands, computeBandCenters, computeStripBands };

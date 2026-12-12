@@ -156,6 +156,11 @@ class MineflayerConfig(BaseModel):
     map_art_food_item: str = "minecraft:cooked_porkchop"
     map_art_food_go_command: str = "/res tp lixiangxiang.qwp"
     map_art_food_wait_after_go_ms: int = 5000
+    # 自动补猪排/自动进食独立开关（2026-12-10 Phase2）：
+    #   True = 保持现状：饱食/血量低时自动取猪排并进食；
+    #   False（默认，2026-12-11 契约五.9）= 不自动补猪排、不自动进食（其它材料补货不受影响）。
+    # 任务级 food_config 可用同名字段覆盖（前端 SupplyConfigPanel 绑定 foodCfg.auto_food_enabled）。
+    map_art_auto_food_enabled: bool = False
     # 进食阈值：饱食度/血量低于该值（满 20）时吃副手食物
     map_art_eat_threshold_food: int = 15
     map_art_eat_threshold_health: int = 15
@@ -237,6 +242,40 @@ class MineflayerConfig(BaseModel):
     map_art_auto_fix_max_rounds: int = 2
     # 单轮补放批量（默认 256 格）：一轮内最多补多少格，防一次性重扫/重放过大拖死任务。
     map_art_auto_fix_batch: int = 256
+    # ── 寻路/建造推进模式（2026-12-12 条带扫掠接入生产，Subagent-G）──
+    #   region（默认，现有行为）：Python 按小区前沿爬行驱动移动，引擎在范围内放置；
+    #   strip_sweep：按小区切分大图，每区作为独立 printer job 交给 Node 引擎 strip_sweep 扫掠
+    #                （区内 S 型条带扫掠 + 生产 pathfinder move_to，区间由协调器推进）。
+    #   ⚠️ 默认 region = 保持现有行为；strip_sweep 需显式开启（验证稳定后再考虑切换默认）。
+    map_art_path_mode: str = "region"
+    # 多 bot strip 协同并发数（2026-12-12）：1=单 bot（默认，保持现有行为，可回退）；
+    #   >=2 且连接了 >=2 个 bot 时，把图切成 16×16 小区分配给 N 个 bot 并行 strip 扫掠。
+    map_art_strip_workers: int = 1
+    # strip_sweep 模式下每个 strip 作业的小区边长（世界方块数，≤32；默认 16 让单带更短更稳）。
+    map_art_strip_region_size: int = 16
+    # strip 参数（2026-12-12 真机调优默认：R=3、step=6(2R 重叠1)、adv=2 → 32×32 真机 100% 12.7 块/s）：
+    #   R 水平半径（带宽 W=2R+1）、step 带间距（0=2R+1）、axis 分带轴 auto|x|z、
+    #   advance 每步前进格数（0=自动）、standOffset 站立面偏移（1=站在画层顶）、
+    #   move_timeout_ms 带内/补放单次 move_to 超时。
+    map_art_strip_band_radius: int = 3
+    map_art_strip_band_step: int = 6
+    map_art_strip_band_axis: str = "auto"
+    map_art_strip_advance: int = 2
+    map_art_strip_stand_offset: int = 1
+    map_art_strip_move_timeout_ms: int = 10000
+    # ── 调度中心 / 服务器维护状态机（2026-12-11 契约二/五）──
+    # 连续重连失败阈值（默认 3）→ 进入 SUSPECTED 并触发两层探测（Ping + 备用bot登录）
+    dispatch_failure_threshold: int = 3
+    # 维护期自动探活间隔（秒，默认 3600 = 1 小时；测试可配短）
+    dispatch_probe_interval_s: int = 3600
+    # 备用探测 Bot（用于登录验证，区分「端口维护」vs「单账号被踢/凭证失效」）
+    dispatch_probe_bot_id: str = ""
+    # Ping 超时（秒）
+    dispatch_probe_ping_timeout_s: float = 3.0
+    # 备用探测 Bot 登录等待上限（秒）；超出即判定登录失败
+    dispatch_probe_login_wait_s: float = 20.0
+    # 探测 Bot 未连接时是否尝试拉起其实例做真实登录验证（默认 True）
+    dispatch_probe_auto_spawn: bool = True
 
 
 class MonitorConfig(BaseModel):

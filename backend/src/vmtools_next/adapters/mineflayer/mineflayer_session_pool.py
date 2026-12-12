@@ -152,6 +152,15 @@ class MineflayerSessionPool:
             finally:
                 db.close()
             await sio.emit("bot_status_update", {"bot_id": bot_id, "status": status})
+            # 2026-12-11：离线/错误 → 同步 bot_status_snapshot（避免快照 online 长期陈旧）
+            if status != "online":
+                try:
+                    from vmtools_next.core import bot_status_store
+
+                    p = bot_status_store.record_status(bot_id, {"connected": False})
+                    await bot_status_store.emit_bot_status(p)
+                except Exception as _e:
+                    logger.debug("record offline snapshot failed for %s: %s", bot_id, _e)
         except Exception as e:
             logger.warning("Failed to sync bot status for %s: %s", bot_id, e)
 
@@ -283,17 +292,14 @@ class MineflayerSessionPool:
         finally:
             db.close()
 
-        payload: dict = {"bot_id": bot_id, "status": "online"}
-        if health is not None:
-            payload["current_health"] = health
-        if food is not None:
-            payload["current_food"] = food
-        if location is not None:
-            payload["current_location"] = location
+        # 2026-12-11 契约二.5 / 四.1：落 bot_status_snapshot 并 emit 统一 bot_status_update
+        # （载荷含 region_label/action/inventory，并追加旧字段保持状态页兼容）。
         try:
-            await sio.emit("bot_status_update", payload)
+            from vmtools_next.core import bot_status_store
+
+            await bot_status_store.record_and_emit(bot_id, status)
         except Exception as e:
-            logger.warning("Emit bot_status_update failed for %s: %s", bot_id, e)
+            logger.warning("Persist/emit bot_status snapshot failed for %s: %s", bot_id, e)
 
     def _on_bot_event(self, bot_id: str):
         """Return an event handler that syncs instance status on bot_ready/kicked/end."""
@@ -303,6 +309,12 @@ class MineflayerSessionPool:
             if event == "bot_ready":
                 logger.info("Bot %s reported bot_ready (logged in)", bot_id)
                 await self._sync_bot_status(bot_id, "online")
+                # 2026-12-11：连接成功 → 维护状态机失败计数清零
+                try:
+                    from vmtools_next.core.maintenance_state import get_maintenance_state
+                    get_maintenance_state().report_connection_success(bot_id)
+                except Exception:
+                    pass
                 # 同步关联 instance 状态
                 try:
                     from vmtools_next.data.db import get_session_factory
@@ -331,6 +343,14 @@ class MineflayerSessionPool:
             elif event in ("bot_kicked", "bot_disconnected", "bot_error"):
                 logger.info("Bot %s event %s: %s", bot_id, event, data)
                 await self._sync_bot_status(bot_id, "error" if event == "bot_error" else "offline")
+                # 2026-12-11：异常断开/被踢 → 上报维护状态机（连续失败达阈值触发探测）。
+                # 仅对「被踢 / error」计入失败（用户主动停机的 disconnected 不计数，防误判）。
+                if event in ("bot_kicked", "bot_error"):
+                    try:
+                        from vmtools_next.core.maintenance_state import get_maintenance_state
+                        get_maintenance_state().report_connection_failure(bot_id, event)
+                    except Exception:
+                        pass
             elif event in ("container_opened", "container_closed"):
                 # 容器窗口自动打开/关闭（快捷潜影盒等服务器 GUI，2026-08-12）→ 前端切换容器面板
                 logger.info("MF %s event %s payload=%s", bot_id, event, data)

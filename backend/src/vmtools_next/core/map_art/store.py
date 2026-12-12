@@ -85,6 +85,15 @@ class MapArtStore:
                             out["supply_config"] = {
                                 k: str(d.get(k) or "") for k in ("go", "save", "return", "return_fixed")
                             }
+                            # 需求 B：每色传送 home / 补货模式等可选扩展（原样透传给 runtime）
+                            if isinstance(d.get("item_homes"), dict):
+                                out["supply_config"]["item_homes"] = {
+                                    str(k): str(v) for k, v in d["item_homes"].items() if v
+                                }
+                            if "use_item_homes" in d:
+                                out["supply_config"]["use_item_homes"] = bool(d.get("use_item_homes"))
+                            if d.get("warehouse_anchor"):
+                                out["supply_config"]["warehouse_anchor"] = str(d.get("warehouse_anchor"))
                     except Exception:
                         pass
                 # 任务级潜影盒 + 全局仓库（任务级优先）

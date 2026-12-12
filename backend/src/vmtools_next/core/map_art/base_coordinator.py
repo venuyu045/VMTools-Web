@@ -74,6 +74,11 @@ class BaseCoordinator:
         # 「列建完等下一排分配」，只用 loop 状态判 paused 会让正常建造间歇报暂停。
         self._paused_by_user: bool = False
         self._pending_regions: list = []
+        # 需求 1.9：进度版本号（每次新放置 +1）+ 扫描带缓存（column/strip 也暴露统一接口）
+        self._progress_version: int = 0
+        self._version_placed: int = -1
+        self._bands_cache = None
+        self._band_radius: int = 4
 
         # 投影 → 矩阵 / 尺寸（0-based 相对坐标）
         self._block_matrix: dict[tuple[int, int], str] = _build_2d_matrix(
@@ -356,6 +361,104 @@ class BaseCoordinator:
             squad_index=self._squad_index(),
             build_mode=self.build_mode,
         )
+
+    # ──────────────────────────────────────────
+    # 需求 1.9：向 B/C 暴露的统一进度接口（live_progress/current_band/progress_version）
+    #   column/strip 也具备，B 可 getattr 防御式调用，无需区分 build_mode。
+    # ──────────────────────────────────────────
+    def _ensure_bands(self) -> list:
+        """按投影包围盒 + 有效半径 R 计算 S 型扫描带（缓存一次）。"""
+        if self._bands_cache is not None:
+            return self._bands_cache
+        try:
+            from vmtools_next.core.dispatch_contract import plan_bands, DEFAULT_PRINT_RADIUS
+            import os as _os
+            try:
+                r = int(_os.environ.get("VMT_MAPART_BAND_RADIUS", str(DEFAULT_PRINT_RADIUS)))
+            except Exception:
+                r = DEFAULT_PRINT_RADIUS
+            self._band_radius = max(1, r)
+            targets = [
+                {"x": self.origin[0] + x, "z": self.origin[2] + z}
+                for (x, z), bid in self._block_matrix.items()
+                if bid and bid != AIR
+            ]
+            self._bands_cache = plan_bands(targets, radius=self._band_radius)
+        except Exception:
+            self._bands_cache = []
+        return self._bands_cache
+
+    @property
+    def progress_version(self) -> int:
+        """进度版本号：每次新放置 +1（供 B/C 增量 diff）。"""
+        return int(self._progress_version)
+
+    def _bump_progress_version(self, placed: int) -> int:
+        p = int(placed or 0)
+        if self._version_placed < 0:
+            self._version_placed = p
+        elif p > self._version_placed:
+            self._progress_version += (p - self._version_placed)
+            self._version_placed = p
+        return self._progress_version
+
+    def _bot_pos(self, loop) -> Optional[tuple]:
+        try:
+            st = loop.bot_status() or {}
+            pos = st.get("position")
+            if isinstance(pos, dict) and pos.get("x") is not None:
+                return (float(pos["x"]), float(pos["y"]), float(pos["z"]))
+        except Exception:
+            pass
+        lp = getattr(loop, "_last_pos", None)
+        if lp:
+            return (float(lp[0]), float(lp[1]), float(lp[2]))
+        return None
+
+    def current_band(self, bot_id: Optional[str] = None) -> Optional[tuple[int, int, int, int]]:
+        """返回某 bot 当前所在扫描带包围盒 (x0,z0,x1,z1)；无则 None。"""
+        try:
+            from vmtools_next.core.dispatch_contract import band_for_x
+            loops = self._loops
+            loop = loops.get(bot_id) if bot_id else next(iter(loops.values()), None)
+            if loop is None:
+                return None
+            pos = self._bot_pos(loop)
+            if pos is None:
+                return None
+            b = band_for_x(int(round(pos[0])), self._ensure_bands())
+            return b.bounds() if b is not None else None
+        except Exception:
+            return None
+
+    def live_progress(self) -> dict:
+        """实时进度快照（扩展含 version/bands/bots[].x/y/z/band/action）。"""
+        state = self._aggregate()
+        payload = state.to_payload()
+        placed = int(payload.get("placed_blocks") or 0)
+        payload["version"] = self._bump_progress_version(placed)
+        try:
+            from vmtools_next.core.dispatch_contract import bands_status
+            payload["bands"] = bands_status(self._ensure_bands())
+        except Exception:
+            payload["bands"] = []
+        bots = payload.get("bots") or []
+        for b, loop in zip(bots, self._loops.values()):
+            pos = self._bot_pos(loop)
+            b["x"] = None if pos is None else round(pos[0], 2)
+            b["y"] = None if pos is None else round(pos[1], 2)
+            b["z"] = None if pos is None else round(pos[2], 2)
+            try:
+                b["band"] = list(self.current_band(loop.bot_id)) if self.current_band(loop.bot_id) else None
+            except Exception:
+                b["band"] = None
+            st = loop.progress.state
+            b["action"] = ("restocking" if st == "restocking"
+                           else "offline" if st == "offline"
+                           else "waiting" if st in ("waiting", "paused")
+                           else "building")
+        payload["bots"] = bots
+        return payload
 
     def _net_rate(self, placed: int, remaining: int, fallback: float) -> tuple[float, float]:
         """净速率（剔除补货/复位/等待）；strip 模式没有独立计时 → 回退整体速率。"""

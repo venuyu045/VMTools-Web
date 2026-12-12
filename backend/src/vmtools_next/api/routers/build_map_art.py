@@ -316,6 +316,17 @@ class SupplyConfigRequest(BaseModel):
     return_: str = Field(default="", alias="return")
     # 2026-08-14：固定返回指令（死亡/意外导致临时点不在地图画区域时的兜底传送）
     return_fixed: str = ""
+    # 需求 B（2026-12-11）：每材料/每色自带传送 home，如 {"white_concrete": "c_white"}。
+    # 缺某色 → /ehomes c_<color> 到该色箱取够 → /ehomes dth 返回续建。
+    item_homes: dict[str, str] = {}
+    # 批量补货是否逐色直传 home（默认 False=仓库锚点 + 相邻箱走位；单色/演示可 True）
+    use_item_homes: bool = False
+    # 仓库锚点 home 名（默认沿用 go 指令里的 home，如 mdssj/wh16）
+    warehouse_anchor: str = ""
+    # 2026-12-11 契约三.3：每「颜色 → 自定义传送指令」映射（如 {"white": "/ehomes c_white"}）
+    item_commands: dict[str, str] = {}
+    # 是否启用逐色自定义指令（True=引擎按 color 取 item_commands 传送）
+    use_item_commands: bool = False
 
 
 class SupplyBoxCoord(BaseModel):
@@ -339,6 +350,9 @@ class FoodConfigRequest(BaseModel):
     item_id: str = "minecraft:cooked_porkchop"
     go_command: str = "/res tp lixiangxiang.qwp"
     wait_after_go_ms: int = 5000
+    # 自动补猪排/自动进食独立开关（2026-12-10 Phase2，前端 SupplyConfigPanel 绑定
+    # foodCfg.auto_food_enabled）。None = 未显式传 → 保存时回退全局默认（保持现状）。
+    auto_food_enabled: Optional[bool] = None
     eat_threshold_food: int = 15
     eat_threshold_health: int = 15
 
@@ -402,6 +416,16 @@ def _parse_supply_config(raw: Optional[str]) -> dict:
             "save": str(data.get("save") or default["save"]),
             "return": str(data.get("return") or default["return"]),
             "return_fixed": str(data.get("return_fixed") or default["return_fixed"]),
+            "item_homes": {
+                str(k): str(v) for k, v in (data.get("item_homes") or {}).items() if v
+            } if isinstance(data.get("item_homes"), dict) else {},
+            "use_item_homes": bool(data.get("use_item_homes", False)),
+            "warehouse_anchor": str(data.get("warehouse_anchor") or ""),
+            # 2026-12-11 契约三.3：逐色自定义指令（原样透传，供 runtime 消费）
+            "item_commands": {
+                str(k): str(v) for k, v in (data.get("item_commands") or {}).items()
+            } if isinstance(data.get("item_commands"), dict) else {},
+            "use_item_commands": bool(data.get("use_item_commands", False)),
         }
     except Exception:
         return default
@@ -416,6 +440,7 @@ def _default_food_config() -> dict:
             "item_id": getattr(mf, "map_art_food_item", "minecraft:cooked_porkchop"),
             "go_command": getattr(mf, "map_art_food_go_command", "/res tp lixiangxiang.qwp"),
             "wait_after_go_ms": int(getattr(mf, "map_art_food_wait_after_go_ms", 5000)),
+            "auto_food_enabled": bool(getattr(mf, "map_art_auto_food_enabled", False)),
             "eat_threshold_food": int(getattr(mf, "map_art_eat_threshold_food", 15)),
             "eat_threshold_health": int(getattr(mf, "map_art_eat_threshold_health", 15)),
         }
@@ -424,6 +449,7 @@ def _default_food_config() -> dict:
             "item_id": "minecraft:cooked_porkchop",
             "go_command": "/res tp lixiangxiang.qwp",
             "wait_after_go_ms": 5000,
+            "auto_food_enabled": False,
             "eat_threshold_food": 15,
             "eat_threshold_health": 15,
         }
@@ -438,10 +464,14 @@ def _parse_food_config(raw: Optional[str]) -> dict:
         data = json.loads(raw)
         if not isinstance(data, dict):
             return default
+        # ⚠️ bool 陷阱：不能用 `data.get('auto_food_enabled') or default`——
+        # False 会被 `or` 吃成 True（关闭开关失效）。必须显式判键存在与否。
+        _af = data["auto_food_enabled"] if "auto_food_enabled" in data else default["auto_food_enabled"]
         return {
             "item_id": str(data.get("item_id") or default["item_id"]),
             "go_command": str(data.get("go_command") or default["go_command"]),
             "wait_after_go_ms": int(data.get("wait_after_go_ms") or default["wait_after_go_ms"]),
+            "auto_food_enabled": bool(_af),
             "eat_threshold_food": int(data.get("eat_threshold_food") or default["eat_threshold_food"]),
             "eat_threshold_health": int(data.get("eat_threshold_health") or default["eat_threshold_health"]),
         }
@@ -834,6 +864,8 @@ async def control_task(
         )
         if not startable:
             raise HTTPException(status_code=400, detail=f"任务当前状态（{task.status}）无法启动")
+        # 2026-12-11：手动启动清除暂停原因（不再属于任何维护/用户暂停）
+        task.pause_reason = None
         # 终态重试前：清理残留 coordinator（防旧 progress 推送与新任务并存）
         if coordinator is not None:
             try:
@@ -841,6 +873,13 @@ async def control_task(
             except Exception:
                 pass
             unregister_coordinator(task_id)
+        # 2026-12-11：启动前清理 DB 已放置缓存（任务切换，防陈旧快照干扰首帧）
+        try:
+            from vmtools_next.core.dispatch_service import invalidate_db_placed_cache
+
+            invalidate_db_placed_cache(task_id)
+        except Exception:
+            pass
         # 清终态标记（保留 placed 进度——断点续建由 _verify_block 对世界状态兜底）
         if task.status in ("failed", "completed"):
             task.error_message = ""
@@ -875,6 +914,9 @@ async def control_task(
         if coordinator:
             await coordinator.pause()
         task.status = "paused"
+        # 2026-12-11 契约二.1：用户手动暂停标 PAUSED_BY_USER（维护恢复时绝不自动重启）
+        from vmtools_next.core.dispatch_contract import PauseReason as _PR
+        task.pause_reason = _PR.PAUSED_BY_USER
         db.commit()
         await _broadcast_task_queue()
 
@@ -882,6 +924,7 @@ async def control_task(
         if coordinator:
             await coordinator.resume()
         task.status = "running"
+        task.pause_reason = None
         db.commit()
         await _broadcast_task_queue()
 
@@ -890,8 +933,16 @@ async def control_task(
             await coordinator.stop()
             unregister_coordinator(task_id)
         task.status = "cancelled"
+        task.pause_reason = None
         task.completed_at = datetime.now(timezone.utc)
         db.commit()
+        # 2026-12-11：停止后清理 DB 已放置缓存（下次轮询重新落全量入缓存）
+        try:
+            from vmtools_next.core.dispatch_service import invalidate_db_placed_cache
+
+            invalidate_db_placed_cache(task_id)
+        except Exception:
+            pass
         await _broadcast_task_queue()
         # 停止后立即尝试启动下一个排队任务（调度器联动）
         from vmtools_next.core.task_scheduler import get_task_scheduler
@@ -1179,11 +1230,46 @@ async def manage_task_bot(
 
 @router.get("/tasks/{task_id}/supply-config")
 def get_supply_config(task_id: str, db: Session = Depends(get_db), user=Depends(require_admin)):
-    """读取任务级补货传送指令（三个指令均可自定义，缺省回退 config 默认）。"""
+    """读取任务级补货传送指令（三指令 + 逐色 home/指令；契约三.3 扩展）。"""
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    return _parse_supply_config(task.supply_config)
+    cfg = _parse_supply_config(task.supply_config)
+    # colors[]：按任务实际材料生成可选颜色清单（前端映射表单渲染用）
+    try:
+        from vmtools_next.core.item_names_zh import get_item_zh
+
+        item_commands = cfg.get("item_commands") or {}
+        item_homes = cfg.get("item_homes") or {}
+        colors = []
+        seen = set()
+        for m in db.query(MapArtMaterial).filter(MapArtMaterial.task_id == task_id).all():
+            item_id = (m.item_id or "").split("[")[0]
+            short = item_id.split(":")[-1] if item_id else ""
+            # color key：短名去常见后缀（white_wool→white）；item_commands 也兼容短名/全名
+            color = short
+            for _suf in ("_wool", "_concrete", "_concrete_powder", "_terracotta",
+                         "_stained_glass", "_stained_glass_pane", "_carpet", "_bed",
+                         "_shulker_box", "_banner", "_candle", "_dye"):
+                if color.endswith(_suf):
+                    color = color[: -len(_suf)]
+                    break
+            if color in seen:
+                continue
+            seen.add(color)
+            colors.append({
+                "color": color,
+                "display_name": get_item_zh(item_id) or m.display_name or short,
+                "material_item": item_id,
+                "command": item_commands.get(color) or item_commands.get(short)
+                            or item_commands.get(item_id) or "",
+                "home": item_homes.get(item_id) or item_homes.get(color) or "",
+            })
+        cfg["colors"] = colors
+    except Exception as _e:
+        logger.debug("[%s] build supply colors failed: %s", task_id, _e)
+        cfg.setdefault("colors", [])
+    return cfg
 
 
 @router.put("/tasks/{task_id}/supply-config")
@@ -1202,10 +1288,58 @@ def put_supply_config(task_id: str, data: SupplyConfigRequest, db: Session = Dep
         "return": data.return_.strip() or _default["return"],
         # 2026-08-14：固定返回兜底指令（死亡/意外导致临时点不在地图画区域时用）
         "return_fixed": data.return_fixed.strip() or _default["return_fixed"],
+        # 需求 B（2026-12-11）：每色传送 home + 批量补货模式（原样保存，供 runtime 使用）
+        "item_homes": {str(k): str(v) for k, v in (data.item_homes or {}).items() if v},
+        "use_item_homes": bool(data.use_item_homes),
+        "warehouse_anchor": data.warehouse_anchor.strip(),
+        # 2026-12-11 契约三.3：逐色自定义传送指令（去空白、去空值）
+        "item_commands": {
+            str(k): str(v).strip() for k, v in (data.item_commands or {}).items()
+            if v is not None and str(v).strip()
+        },
+        "use_item_commands": bool(data.use_item_commands),
     }
     task.supply_config = json.dumps(cfg, ensure_ascii=False)
     db.commit()
     return {"status": "ok", "supply_config": cfg}
+
+
+class SupplyValidateRequest(BaseModel):
+    item_commands: dict[str, str] = {}
+
+
+def _validate_item_command(cmd: str) -> Optional[str]:
+    """校验单条补货传送指令格式，返回错误原因（None=合法）。"""
+    if cmd is None:
+        return "指令为空"
+    s = str(cmd).strip()
+    if not s:
+        return "指令为空"
+    if "\n" in str(cmd) or "\r" in str(cmd):
+        return "指令不能包含换行"
+    if not s.startswith("/"):
+        return "指令必须以 / 开头"
+    if len(s) > 256:
+        return "指令过长（上限 256 字符）"
+    return None
+
+
+@router.post("/tasks/{task_id}/supply-config/validate")
+def validate_supply_config(task_id: str, data: SupplyValidateRequest,
+                           db: Session = Depends(get_db), user=Depends(require_admin)):
+    """校验逐色补货指令格式（仅格式校验，不实际执行）。契约三.3。"""
+    task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    errors: list[dict] = []
+    normalized: dict[str, str] = {}
+    for color, cmd in (data.item_commands or {}).items():
+        reason = _validate_item_command(cmd)
+        if reason:
+            errors.append({"color": str(color), "reason": reason})
+        else:
+            normalized[str(color)] = str(cmd).strip()
+    return {"ok": len(errors) == 0, "errors": errors, "normalized": normalized}
 
 
 @router.get("/tasks/{task_id}/supply-boxes")
@@ -1417,10 +1551,12 @@ def _load_global_food_config(db: Session) -> dict:
         try:
             data = json.loads(row.config_json)
             if isinstance(data, dict):
+                _af = data["auto_food_enabled"] if "auto_food_enabled" in data else _default["auto_food_enabled"]
                 result = {
                     "item_id": str(data.get("item_id") or _default["item_id"]),
                     "go_command": str(data.get("go_command") or _default["go_command"]),
                     "wait_after_go_ms": int(data.get("wait_after_go_ms") or _default["wait_after_go_ms"]),
+                    "auto_food_enabled": bool(_af),
                     "eat_threshold_food": int(data.get("eat_threshold_food") or _default["eat_threshold_food"]),
                     "eat_threshold_health": int(data.get("eat_threshold_health") or _default["eat_threshold_health"]),
                     "food_boxes": [
@@ -1495,10 +1631,17 @@ def put_food_config(task_id: str, data: FoodConfigRequest, db: Session = Depends
         raise HTTPException(status_code=404, detail="任务不存在")
     _default = _default_food_config()
     _cur = _load_global_food_config(db)  # 保留现有 food_boxes
+    # 自动补猪排开关：显式传了才改（None → 沿用当前值，缺省回退全局默认）。
+    # ⚠️ 不能写 `data.auto_food_enabled or _cur[...]`——False 会被 or 吃成 True。
+    if data.auto_food_enabled is not None:
+        _auto_food = bool(data.auto_food_enabled)
+    else:
+        _auto_food = bool(_cur.get("auto_food_enabled", _default["auto_food_enabled"]))
     cfg = {
         "item_id": (data.item_id or "").strip() or _default["item_id"],
         "go_command": (data.go_command or "").strip() or _default["go_command"],
         "wait_after_go_ms": data.wait_after_go_ms or _default["wait_after_go_ms"],
+        "auto_food_enabled": _auto_food,
         "eat_threshold_food": data.eat_threshold_food or _default["eat_threshold_food"],
         "eat_threshold_health": data.eat_threshold_health or _default["eat_threshold_health"],
         "food_boxes": _cur.get("food_boxes") or [],
@@ -1597,54 +1740,236 @@ async def get_task_bots_inventory(task_id: str, db: Session = Depends(get_db),
     return {"bots": await _fn()}
 
 
-@router.get("/tasks/{task_id}/blocks/placed")
-def get_task_placed_blocks(task_id: str, db: Session = Depends(get_db),
-                           user=Depends(require_admin)):
-    """P1-5：轻量增量接口——只返回已放置方块，供前端 2D 画布轮询刷新。
+def _coord_block_map(coord) -> dict:
+    """协调器视角 (x,y,z)→期望方块（相对 block_matrix + origin 换算），缺失 'placed'。"""
+    out: dict = {}
+    try:
+        matrix = getattr(coord, "block_matrix", None)
+        origin = getattr(coord, "origin", None)
+        if isinstance(matrix, dict) and origin is not None:
+            ox, oy, oz = origin
+            for (rx, rz), bid in matrix.items():
+                out[(int(ox) + int(rx), int(oy), int(oz) + int(rz))] = bid or "placed"
+    except Exception:
+        pass
+    return out
 
-    相比全量 blocks（16384+ 条），placed 子集通常远小；前端每 5s 拉一次
-    增量涂色，避免画布停留在页面加载快照。
 
-    ⚠️ 2026-08-16：运行中【优先读 coordinator 内存 _placed_coords】（放置成功即
-    记录，不依赖 DB 行尾 flush）→ 前端预览像素实时变深；任务结束（无 coordinator）
-    回退读 DB。
+def _norm_band(band) -> Optional[list]:
+    """扫描带包围盒归一化为 [x0,z0,x1,z1]；无效返回 None。
+
+    兼容：``Band`` dataclass（含 x0/z0/x1/z1 属性）、dict、4 元 tuple/list。
     """
-    # 2026-10-28：单注册表取协调器；新引擎把 _placed_coords 挂在各 bot loop 上，
-    # 由 _coord_placed_coords() 聚合（拿不到则回退 DB，绝不返回空集合短路）。
+    if band is None:
+        return None
+    try:
+        if isinstance(band, dict):
+            if all(k in band for k in ("x0", "z0", "x1", "z1")):
+                return [int(band["x0"]), int(band["z0"]), int(band["x1"]), int(band["z1"])]
+            return None
+        if isinstance(band, (tuple, list)) and len(band) == 4:
+            return [int(v) for v in band]
+        # dataclass / 对象：读属性
+        if all(hasattr(band, k) for k in ("x0", "z0", "x1", "z1")):
+            return [int(getattr(band, "x0")), int(getattr(band, "z0")),
+                    int(getattr(band, "x1")), int(getattr(band, "z1"))]
+    except Exception:
+        return None
+    return None
+
+
+_STATE_TO_ACTION = {
+    "placing": "building", "building": "building",
+    "restocking": "restocking", "returning": "returning",
+    "moving": "returning", "waiting": "waiting", "idle": "waiting",
+    "offline": "offline", "recovering": "recovering", "afk": "afk",
+}
+
+
+def _state_to_action(state: Optional[str]) -> str:
+    return _STATE_TO_ACTION.get(str(state or "").lower(), str(state or ""))
+
+
+@router.get("/tasks/{task_id}/blocks/placed")
+def get_task_placed_blocks(task_id: str, since: Optional[int] = None,
+                           db: Session = Depends(get_db),
+                           user=Depends(require_admin)):
+    """轻量增量接口——只返回已放置方块（契约三.2，2026-12-11 增量改造）。
+
+    - ``version`` 单调递增；传 ``since=<上次version>`` 只回增量；
+    - ``reset=true`` 表示需全量重绘（如重启/版本超前）；
+    - **不传 ``since`` → 全量（兼容旧前端）**。
+
+    运行中优先读协调器内存已放置坐标（实时），无协调器回退读 DB。
+    """
+    from vmtools_next.core.dispatch_service import (
+        get_db_placed_cache, query_progress, update_progress,
+    )
+
     coord = resolve_coordinator(task_id)
+    coords: Optional[set] = None
+    total = 0
+    block_map: dict = {}
     if coord is not None:
         coords = _coord_placed_coords(coord)
+        total = _coord_total_blocks(coord)
         if coords is not None:
-            blocks = [
-                {"x": c[0], "y": c[1], "z": c[2],
-                 "block": "placed"}
-                for c in coords
-            ]
-            return {
-                "task_id": task_id,
-                "blocks": blocks,
-                "placed": len(blocks),
-                "total": _coord_total_blocks(coord),
-            }
+            block_map = _coord_block_map(coord)
+
+    if coords is None:
+        # ── 无协调器：DB 回退路径（run#2 性能优化）──
+        # 首次/缓存过期才全表扫已放置行；短 TTL 内重复轮询直接命中缓存，不再 O(n) 全扫。
+        task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        total = task.total_blocks or 0
+
+        def _refresh_db_placed():
+            rows = db.query(
+                MapArtBlockState.x, MapArtBlockState.y, MapArtBlockState.z,
+                MapArtBlockState.expected_block, MapArtBlockState.actual_block,
+            ).filter(
+                MapArtBlockState.task_id == task_id,
+                MapArtBlockState.placed.is_(True),
+            ).all()
+            _bm = {(r[0], r[1], r[2]): (r[4] or r[3]) for r in rows}
+            return set(_bm.keys()), _bm
+
+        coords, block_map = get_db_placed_cache(task_id, _refresh_db_placed)
+
+    # 刷新版本并取增量
+    update_progress(task_id, coords)
+    version, need_reset, delta_coords = query_progress(task_id, since)
+    blocks = [
+        {"x": int(c[0]), "y": int(c[1]), "z": int(c[2]),
+         "block": block_map.get((int(c[0]), int(c[1]), int(c[2])), "placed")}
+        for c in delta_coords
+    ]
+    return {
+        "task_id": task_id,
+        "placed": len(coords),
+        "total": total,
+        "version": version,
+        "reset": bool(need_reset),
+        "blocks": blocks,
+    }
+
+
+@router.get("/tasks/{task_id}/progress")
+def get_task_progress(task_id: str, db: Session = Depends(get_db),
+                      user=Depends(require_admin)):
+    """2D 实时进度快照（契约三.2，2026-12-11）。
+
+    数据源取 A 的 runtime/coordinator 内存（``live_progress()`` /
+    ``current_band(bot_id)`` / ``progress_version``）——防御式 getattr，A 未就绪时
+    回退 DB 聚合，绝不 500。
+    """
+    from vmtools_next.core.dispatch_service import update_progress
 
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    blocks = db.query(MapArtBlockState).filter(
-        MapArtBlockState.task_id == task_id,
-        MapArtBlockState.placed.is_(True),
-    ).all()
+    coord = resolve_coordinator(task_id)
+    lp: dict = {}
+    if coord is not None:
+        fn = getattr(coord, "live_progress", None)
+        if callable(fn):
+            try:
+                lp = fn() or {}
+            except Exception:
+                lp = {}
+
+    placed = int(lp.get("placed") if lp.get("placed") is not None else (task.placed_blocks or 0))
+    total = int(lp.get("total") if lp.get("total") is not None else (task.total_blocks or 0))
+    status = lp.get("status") or task.status
+    rate = float(lp.get("rate") or lp.get("net_rate") or 0.0)
+    percent = round((placed / total) * 100.0, 1) if total else 0.0
+
+    # ── bots ──
+    bots: list[dict] = []
+    if coord is not None:
+        lp_bots = lp.get("bots") if isinstance(lp.get("bots"), list) else None
+        if lp_bots:
+            for b in lp_bots:
+                if not isinstance(b, dict):
+                    continue
+                st = b.get("state")
+                bots.append({
+                    "bot_id": b.get("bot_id"),
+                    "x": b.get("x"), "y": b.get("y"), "z": b.get("z"),
+                    "band": _norm_band(b.get("band")),
+                    "state": st,
+                    "action": b.get("action") or _state_to_action(st),
+                    "placed": b.get("placed"), "total": b.get("total"),
+                    "rate": b.get("rate"),
+                })
+        else:
+            loops = getattr(coord, "loops", None) or getattr(coord, "_loops", None) or {}
+            band_fn = getattr(coord, "current_band", None)
+            for bid, loop in loops.items():
+                try:
+                    st = loop.bot_status() if hasattr(loop, "bot_status") else {}
+                except Exception:
+                    st = {}
+                pos = st.get("position") or {}
+                band = None
+                if callable(band_fn):
+                    try:
+                        band = band_fn(bid)
+                    except Exception:
+                        band = None
+                bots.append({
+                    "bot_id": bid,
+                    "x": pos.get("x"), "y": pos.get("y"), "z": pos.get("z"),
+                    "band": _norm_band(band),
+                    "state": st.get("state"),
+                    "action": _state_to_action(st.get("state")),
+                    "placed": st.get("blocks_placed", st.get("placed")),
+                    "total": st.get("blocks_total", st.get("total")),
+                    "rate": st.get("place_rate", st.get("rate")),
+                })
+
+    # ── bands ──
+    bands: list[dict] = []
+    try:
+        raw_bands = None
+        bands_attr = getattr(coord, "bands", None) if coord is not None else None
+        if callable(bands_attr):
+            raw_bands = bands_attr()
+        elif isinstance(bands_attr, (list, tuple)):
+            raw_bands = bands_attr
+        elif isinstance(lp.get("bands"), (list, tuple)):
+            raw_bands = lp.get("bands")
+        for b in (raw_bands or []):
+            nb = _norm_band(b if not isinstance(b, dict) or "x0" in b else b.get("bounds"))
+            if isinstance(b, dict) and "x0" in b:
+                nb = [int(b["x0"]), int(b["z0"]), int(b["x1"]), int(b["z1"])]
+            if nb:
+                bands.append({"x0": nb[0], "z0": nb[1], "x1": nb[2], "z1": nb[3]})
+    except Exception:
+        bands = []
+
+    # ── version（与 blocks/placed 共用一个追踪器，保证单调一致）──
+    coords = _coord_placed_coords(coord) if coord is not None else None
+    if coords is None:
+        rows = db.query(MapArtBlockState.x, MapArtBlockState.y, MapArtBlockState.z).filter(
+            MapArtBlockState.task_id == task_id,
+            MapArtBlockState.placed.is_(True),
+        ).all()
+        coords = {(r[0], r[1], r[2]) for r in rows}
+    version, _reset = update_progress(task_id, coords)
 
     return {
         "task_id": task_id,
-        "blocks": [
-            {"x": b.x, "y": b.y, "z": b.z,
-             "block": b.actual_block or b.expected_block}
-            for b in blocks
-        ],
-        "placed": len(blocks),
-        "total": task.total_blocks or 0,
+        "status": status,
+        "placed": placed,
+        "total": total,
+        "percent": percent,
+        "rate": rate,
+        "version": version,
+        "bots": bots,
+        "bands": bands,
     }
 
 
@@ -1658,6 +1983,13 @@ def delete_task(task_id: str, db: Session = Depends(get_db), user=Depends(requir
         raise HTTPException(status_code=400, detail=f"任务当前状态（{task.status}）不允许删除")
     # 2026-10-28：双注册表都摘（列式任务此前删完仍留幽灵协调器）
     unregister_coordinator(task_id)
+    # 2026-12-11：清理该任务的已放置缓存（防删除后仍被轮询命中陈旧数据）
+    try:
+        from vmtools_next.core.dispatch_service import invalidate_db_placed_cache
+
+        invalidate_db_placed_cache(task_id)
+    except Exception:
+        pass
     # 2026-08-14 审查修复：MapArtSupplyBox 未挂在 MapArtTask 的 relationship 上
     # （无级联），且 SQLite 默认未启用 foreign_keys（ondelete=CASCADE 不生效）→
     # 手动删除任务级补货潜影盒配置，防孤儿数据残留。

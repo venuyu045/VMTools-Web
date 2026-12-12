@@ -121,7 +121,39 @@ class BotRuntime:
         self._restocker: Optional[ShulkerRestocker] = None
         self._supply_box = supply_box
         self._supply_boxes: dict[str, list[tuple[int, int, int]]] = supply_boxes or {}
-        self._supply_cfg: dict = supply_config or self.settings.default_supply_config()
+        self._supply_cfg: dict = dict(supply_config or self.settings.default_supply_config())
+        # 需求 B：每材料/每色自带传送 home（如 item_homes={"white_concrete":"c_white"}）。
+        # 批量补货默认 anchor+相邻箱走位（快）；单色中途缺料可走 per-color home 直传。
+        _ih = self._supply_cfg.get("item_homes") or {}
+        self._supply_homes: dict[str, str] = {}
+        if isinstance(_ih, dict):
+            for _k, _v in _ih.items():
+                _nk = self._normalize_item_id(str(_k))
+                if _nk and _v:
+                    self._supply_homes[_nk] = str(_v)
+        # 批量补货是否走「每色直传 home」（默认 False=anchor + 相邻箱走位；测试/演示可开）
+        self._use_item_homes: bool = bool(self._supply_cfg.get("use_item_homes", False))
+        # ── 需求 1.3：每色自定义补货传送指令（{颜色: 命令}，如 {"red_concrete": "/ehomes c_red"}）──
+        # 缺某色时优先动态调用对应命令；无配置回退既有 item_homes（/ehomes x）/ go 逻辑。
+        _ic = self._supply_cfg.get("item_commands") or {}
+        self._item_commands: dict[str, str] = {}
+        if isinstance(_ic, dict):
+            for _k, _v in _ic.items():
+                _nk = self._normalize_item_id(str(_k))
+                _cmd = str(_v or "").strip()
+                if _nk and _cmd:
+                    self._item_commands[_nk] = _cmd
+        self._use_item_commands: bool = bool(self._supply_cfg.get("use_item_commands", False))
+        # 背包空闲槽低于该阈值时，才丢弃「非本任务材料且不在白名单」的杂物（需求 1.2）。
+        try:
+            self._junk_drop_free_threshold: int = int(
+                self._supply_cfg.get("junk_drop_free_threshold", 8))
+        except (TypeError, ValueError):
+            self._junk_drop_free_threshold = 8
+        # 仓库锚点 home（默认用 supply go 指令里的 home 名，如 mdssj/wh16）
+        self._warehouse_anchor: str = str(
+            self._supply_cfg.get("warehouse_anchor") or self._supply_cfg.get("anchor_home") or ""
+        ).strip()
         self._food_cfg: dict = food_config or self.settings.default_food_config()
         self._food_boxes: list[tuple[int, int, int]] = food_boxes or []
         self._y_whitelist: set[tuple[int, int]] = {(b[0], b[2]) for b in self._food_boxes}
@@ -835,6 +867,27 @@ class BotRuntime:
             pass
         lp = self._last_pos
         pos = real_pos or ({"x": lp[0], "y": lp[1], "z": lp[2]} if lp else None)
+        # ── 需求 1.8/1.9：Bot 全维度状态（区域标签/动作/背包），供调度中心面板与 2D 高亮 ──
+        region_label = None
+        action = None
+        inventory = None
+        try:
+            st2 = getattr(self.mcp, "last_status", None) or {}
+            if isinstance(st2, dict):
+                region_label = st2.get("region_label")
+                action = st2.get("action")
+                inventory = st2.get("inventory")
+        except Exception:
+            pass
+        if region_label is None:
+            try:
+                region_label = self._compute_region_label(pos)
+            except Exception:
+                region_label = "unknown"
+        if action is None:
+            action = self._action_for_state(self.progress.state)
+        if inventory is None:
+            inventory = []
         data = {
             "bot_id": self.bot_id,
             "bot_name": self.bot_name,
@@ -847,6 +900,9 @@ class BotRuntime:
             "current_row": self.progress.current_row,
             "place_rate": self.progress.place_rate,
             "rate": self.progress.place_rate,
+            "region_label": region_label,
+            "action": action,
+            "inventory": inventory,
             # 前端兼容别名（A1：旧模板读 placed/total）
             "placed": self.progress.blocks_placed,
             "total": self.progress.blocks_total,
@@ -859,6 +915,47 @@ class BotRuntime:
 
     def reconcile_snapshot(self) -> dict:
         return dict(self._reconcile_stats)
+
+    @staticmethod
+    def _action_for_state(state: Optional[str]) -> str:
+        """把内部进度状态映射为 RegionLabel/BotAction 契约里的动作标签。"""
+        s = str(state or "").lower()
+        mapping = {
+            "placing": "building",
+            "moving": "building",
+            "restocking": "restocking",
+            "waiting": "waiting",
+            "offline": "offline",
+        }
+        return mapping.get(s, "building" if s else "waiting")
+
+    def _compute_region_label(self, pos: Optional[dict]) -> str:
+        """按坐标粗判 Bot 所处区域标签（建造/补货/出生/未知），供状态推送。"""
+        if not pos:
+            return "unknown"
+        try:
+            from vmtools_next.core.dispatch_contract import (
+                BuildBounds, region_label_for, DEFAULT_BUILD_MARGIN,
+            )
+            bounds = None
+            try:
+                x0, x1, z0, z1 = self.work_bounds()
+                size_x = max(1, int(x1) - int(x0) + 1)
+                size_z = max(1, int(z1) - int(z0) + 1)
+                bounds = BuildBounds.from_projection(
+                    self.origin_x + int(x0), self.origin_z + int(z0),
+                    size_x, size_z, margin=DEFAULT_BUILD_MARGIN)
+            except Exception:
+                bounds = None
+            supply_points = []
+            for boxes in (self._supply_boxes or {}).values():
+                for b in (boxes or []):
+                    supply_points.append((float(b[0]), float(b[2])))
+            return region_label_for(
+                float(pos.get("x", 0)), float(pos.get("z", 0)),
+                bounds, supply_points=supply_points or None)
+        except Exception:
+            return "unknown"
 
     # ──────────────────────────────────────────
     # 子类清理钩子
@@ -1974,6 +2071,11 @@ class BotRuntime:
                 return boxes
         return []
 
+    def _supply_home_for(self, item_id: str) -> str:
+        """按归一化 ID 查找该材料的「每色传送 home」（如 white_concrete → c_white）。"""
+        norm = self._normalize_item_id(item_id)
+        return self._supply_homes.get(norm, "")
+
     def _pick_restock_material(self) -> Optional[str]:
         """选一种要补货的材料：优先已配置潜影盒的、其次当前区域需要的方块。"""
         # 1) 已配置补货潜影盒的材料（用户明确指定了坐标，最可靠）
@@ -2048,6 +2150,104 @@ class BotRuntime:
                 if self._normalize_item_id(s.get("type", "")) == norm
             )
             return total
+        except Exception:
+            return 0
+
+    async def scan_inventory(self) -> dict[str, int]:
+        """盘点背包各归一化物品数量（需求 1.2：补货前 scan_inventory 盘点各色存量）。
+
+        返回 ``{归一化 item: 总数量}``（跨槽求和）。查询失败返回空 dict（不抛）。
+        """
+        out: dict[str, int] = {}
+        try:
+            snap = await self.mcp.get_inventory_snapshot(inventory_id=0)
+            items = (snap.get("data", snap)).get("items", [])
+            for s in items:
+                n = self._normalize_item_id((s.get("type", "") or "").split("[")[0])
+                try:
+                    c = int(s.get("count", 0) or 0)
+                except (TypeError, ValueError):
+                    c = 0
+                if n and c > 0:
+                    out[n] = out.get(n, 0) + c
+        except Exception:
+            pass
+        return out
+
+    async def count_free_slots(self, total_slots: int = 36) -> int:
+        """统计主背包+快捷栏的空闲槽数（0..total_slots）。查询失败返回 total_slots（不拦截）。"""
+        try:
+            snap = await self.mcp.get_inventory_snapshot(inventory_id=0)
+            items = (snap.get("data", snap)).get("items", [])
+            used = {s.get("slot") for s in items
+                    if s.get("count", 0) > 0 and isinstance(s.get("slot"), int)}
+            used_main = {s for s in used if 0 <= s < total_slots}
+            return max(0, total_slots - len(used_main))
+        except Exception:
+            return total_slots
+
+    def _junk_keep_set(self) -> set:
+        """本任务必须保留的物品集合（区域材料 + 食物 + 当前手持）。"""
+        from vmtools_next.core.map_art_restock import _norm_item
+        keep: set = set()
+        for mat in (self._region_materials or {}):
+            n = _norm_item(mat)
+            if n:
+                keep.add(n)
+        food_item = (self._food_cfg or {}).get("item_id")
+        if food_item:
+            keep.add(_norm_item(food_item))
+        if self._current_item:
+            keep.add(_norm_item(self._current_item))
+        return keep
+
+    async def drop_junk_items(self, free_threshold: Optional[int] = None) -> int:
+        """背包空闲槽不足阈值时，逐件丢弃「非本任务材料且不在白名单」的杂物。
+
+        需求 1.2：绝不丢工具/食物/有效建造材料（白名单见 map_art_restock.is_keep_item）。
+        返回丢弃的物品种类数。仅在 free_slots < threshold 时才动作。
+        """
+        threshold = (self._junk_drop_free_threshold
+                     if free_threshold is None else int(free_threshold))
+        try:
+            free = await self.count_free_slots()
+            if free >= threshold:
+                return 0
+            from vmtools_next.core.map_art_restock import select_junk_to_drop
+            snap = await self.mcp.get_inventory_snapshot(inventory_id=0)
+            items = (snap.get("data", snap)).get("items", [])
+            inv = []
+            for s in items:
+                raw = (s.get("type", "") or "").split("[")[0]
+                inv.append({"item": raw, "count": s.get("count", 0), "slot": s.get("slot")})
+            keep = self._junk_keep_set()
+            junk = select_junk_to_drop(inv, keep=keep, free_slots=free, threshold=threshold)
+            if not junk:
+                return 0
+            dropped = 0
+            for rec in junk:
+                if self._stopped:
+                    break
+                try:
+                    res = await self.mcp.drop_inventory_item(
+                        rec["item"], int(rec.get("count", 64)), slot_id=rec.get("slot"))
+                    if not (isinstance(res, dict) and res.get("success") is False):
+                        dropped += 1
+                except Exception as e:
+                    logger.debug("[%s] 丢弃杂物 %s 失败：%s", self.bot_id, rec.get("item"), e)
+            if dropped:
+                self._activity("info",
+                               f"背包空闲槽不足（{free}<{threshold}），已丢弃 {dropped} 种非建造/非工具杂物")
+            return dropped
+        except Exception as e:
+            logger.warning("[%s] drop_junk_items 异常：%s", self.bot_id, e)
+            return 0
+
+    async def _free_slots_if_needed(self, free_threshold: Optional[int] = None) -> int:
+        """补货前腾挪空间（替代旧 `/clear @s`）：差额补货 + 必要时丢杂物，绝不清空背包。"""
+        try:
+            n = await self.drop_junk_items(free_threshold=free_threshold)
+            return n
         except Exception:
             return 0
 
@@ -2161,6 +2361,11 @@ class BotRuntime:
 
         # 3) 暂存当前位置 → 传送仓库 → 等 chunk 加载
         self.progress.state = "restocking"
+        # 需求 1.2：补货前腾挪空间（差额补货；仅当空闲槽不足阈值才丢杂物，绝不 /clear 清空）。
+        try:
+            await self._free_slots_if_needed()
+        except Exception as exc:
+            logger.debug("[%s] free_slots before full restock failed: %s", self.bot_id, exc)
         try:
             r1 = await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
             if isinstance(r1, dict) and r1.get("success") is False:
@@ -2264,6 +2469,201 @@ class BotRuntime:
             self._activity("warn", f"全量补货异常：{e}")
             return False
 
+    # ──────────────────────────────────────────────────────────────
+    # 需求 A：小区（region）批量补货 —— 一次取够一个建造小区的全部颜色
+    # ──────────────────────────────────────────────────────────────
+    @_restock_serialized
+    async def ensure_region_supply(
+        self,
+        region_need: dict,
+        *,
+        slot_budget: int = 30,
+        stack: int = 64,
+        per_color_homes: Optional[bool] = None,
+        warehouse_anchor: str = "",
+    ) -> dict:
+        """按一个小区的材料需求（颜色→块数）一次性批量补货。
+
+        - need/have 模型：``to_fetch[color] = max(0, region_need[color] - 背包已有)``；
+        - 容量自适应：用 ``partition_batches`` 按背包槽位预算拆成若干批，逐批取；
+        - 每色多组取货（ShulkerRestocker 已支持 target>64 连续 withdraw）；
+        - 传送策略（需求 B）：
+            * per_color_homes=True 且配置了 item_homes → **逐色 `/ehomes c_<color>` 直传该色箱**
+              （用户明确要的逐色传送；单色/演示用）；
+            * 否则（默认批量）→ 一次 `/ehomes <anchor>` 到仓库锚点，再逐色走到相邻箱取货（快）。
+        - 取完统一 `/ehomes dth` 返回建造点。
+
+        返回台账：``{ok, trips, fetched:{color:实际取到块数}, have_after:{color:背包量},
+        used_homes:[...], batches:int, started_ts, elapsed_s}``，供报告「补货次数」统计。
+        """
+        from vmtools_next.core.map_art.region_planner import (
+            partition_batches, normalize_item,
+        )
+
+        norm_need: dict[str, int] = {}
+        for k, v in (region_need or {}).items():
+            nk = normalize_item(k)
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                iv = 0
+            if nk and iv > 0:
+                norm_need[nk] = norm_need.get(nk, 0) + iv
+
+        t_start = time.monotonic()
+        stat = {
+            "ok": True, "trips": 0, "fetched": {}, "have_after": {},
+            "used_homes": [], "batches": 0, "started_ts": t_start, "elapsed_s": 0.0,
+        }
+        if not norm_need:
+            stat["elapsed_s"] = 0.0
+            return stat
+
+        have: dict[str, int] = {}
+        to_fetch: dict[str, int] = {}
+        for color, need in norm_need.items():
+            h = await self._check_inventory_level(color)
+            have[color] = h
+            if need > h:
+                to_fetch[color] = need - h
+        if not to_fetch:
+            stat["have_after"] = dict(have)
+            stat["ok"] = True
+            self._activity("info", f"小区材料已足够，无需补货（{len(norm_need)} 色）")
+            return stat
+
+        # 过滤未配置潜影盒坐标的颜色
+        no_box = [c for c in to_fetch if not self._supply_boxes_for(c)]
+        for c in no_box:
+            to_fetch.pop(c, None)
+            self._activity("warn", f"{c} 小区需要但未配置潜影盒坐标，跳过")
+        if not to_fetch:
+            stat["ok"] = False
+            stat["have_after"] = dict(have)
+            self._activity("warn", "小区需补材料均未配置潜影盒坐标，无法补货")
+            return stat
+
+        per_color = self._use_item_homes if per_color_homes is None else bool(per_color_homes)
+        # 需求 1.3：配置了每色自定义传送指令时，强制走「逐色」路径（每种颜色单独传送取货）。
+        if self._use_item_commands and self._item_commands:
+            per_color = True
+        # +1 组/色缓冲（Lead 建议，防收尾差 2 块缺料）：在槽位预算余量内，给每个待补颜色多备 1 组(64)，
+        # 吸收「放置重试/边界取整」耗材，减少建造中 top-up。余量不足则少加。
+        try:
+            from vmtools_next.core.map_art.region_planner import slots_for_need, slots_for_count
+            headroom = int(slot_budget) - slots_for_need(to_fetch, stack)
+            for c in sorted(to_fetch.keys(), key=lambda k: -to_fetch[k]):
+                if headroom <= 0:
+                    break
+                to_fetch[c] = int(to_fetch[c]) + int(stack)
+                headroom -= slots_for_count(int(stack), stack)
+        except Exception:
+            pass
+        batches = partition_batches(to_fetch, slot_budget=slot_budget, stack=stack)
+        stat["batches"] = len(batches)
+        self._activity(
+            "info",
+            f"小区批量补货：需补 {len(to_fetch)} 色 / {sum(to_fetch.values())} 块 / "
+            f"{len(batches)} 批（色: {'，'.join(f'{c}={n}' for c, n in sorted(to_fetch.items()))}）"
+            f"；传送模式={'逐色home' if per_color else '锚点+走位'}")
+
+        self.progress.state = "restocking"
+        # 需求 1.2：补货前盘点存量（差额已在上方按 need-have 计算），仅当空闲槽不足阈值时
+        # 才丢弃非本任务/非白名单杂物——不再使用 /clear @s（生存服常被权限拒绝且触发反作弊）。
+        try:
+            await self._free_slots_if_needed()
+        except Exception as exc:
+            logger.debug("[%s] free_slots before region restock failed: %s", self.bot_id, exc)
+        anchor = (warehouse_anchor or self._warehouse_anchor
+                  or str(self._supply_cfg.get("go", "/ehomes mdssj")).split()[-1])
+        try:
+            # 暂存当前位置（dth），取完统一返回
+            try:
+                await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
+            except Exception:
+                pass
+            await asyncio.sleep(1.2)
+
+            restocker = self._get_restocker()
+            restocker.reset_drained()
+
+            for bi, batch in enumerate(batches):
+                if per_color and (self._supply_homes or self._item_commands):
+                    # 逐色直传：优先用该色「自定义补货指令」（需求 1.3），无则回退 /ehomes <home>。
+                    for color, extra in batch.items():
+                        home = self._supply_home_for(color)
+                        cmd = None
+                        if self._use_item_commands:
+                            cmd = self._item_commands.get(self._normalize_item_id(color))
+                        if not cmd and home:
+                            cmd = f"/ehomes {home}"
+                        if cmd:
+                            try:
+                                r_go = await self.mcp.send_chat(cmd)
+                                if isinstance(r_go, dict) and r_go.get("success") is False:
+                                    self._activity("warn", f"逐色传送 {cmd} 失败：{r_go.get('error','?')}")
+                                else:
+                                    stat["used_homes"].append(f"{color}->{cmd}")
+                                    self._activity("info", f"缺 {color} → 传送补货指令 {cmd}")
+                                await asyncio.sleep(2.0)
+                            except Exception as e:
+                                self._activity("warn", f"逐色传送 {cmd} 异常：{e}")
+                        boxes = self._supply_boxes_for(color)
+                        cur = await self._check_inventory_level(color)
+                        tgt = cur + int(extra)
+                        got = await restocker.restock_material(color, tgt, boxes)
+                        stat["fetched"][color] = stat["fetched"].get(color, 0) + max(0, got - cur)
+                        stat["have_after"][color] = got
+                        stat["trips"] += 1
+                else:
+                    # 批量锚点：本批第一次到仓库锚点，之后同批相邻箱走位
+                    if bi == 0:
+                        try:
+                            r_go = await self.mcp.send_chat(self._supply_cfg.get("go", "/ehomes mdssj"))
+                            if isinstance(r_go, dict) and r_go.get("success") is False:
+                                self._activity("warn", f"传送仓库 {anchor} 失败：{r_go.get('error','?')}")
+                        except Exception as e:
+                            self._activity("warn", f"传送仓库异常：{e}")
+                        await asyncio.sleep(3.5)
+                        stat["used_homes"].append(f"anchor->{anchor}")
+                    for color, extra in batch.items():
+                        boxes = self._supply_boxes_for(color)
+                        cur = await self._check_inventory_level(color)
+                        tgt = cur + int(extra)
+                        got = await restocker.restock_material(color, tgt, boxes)
+                        stat["fetched"][color] = stat["fetched"].get(color, 0) + max(0, got - cur)
+                        stat["have_after"][color] = got
+                    stat["trips"] += 1
+
+            # 返回建造点
+            try:
+                await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                await asyncio.sleep(1.5)
+            except Exception:
+                pass
+            self._last_pos = None
+
+            short = [c for c in to_fetch if stat["have_after"].get(c, 0) < norm_need[c]]
+            stat["ok"] = not short
+            if short:
+                self._activity("warn", f"小区补货后仍缺：{'，'.join(short)}")
+            else:
+                self._activity("info", f"小区批量补货完成（{len(norm_need)} 色已备齐）")
+        except Exception as e:
+            logger.warning("[%s] ensure_region_supply failed: %s", self.bot_id, e)
+            self._activity("warn", f"小区批量补货异常：{e}")
+            stat["ok"] = False
+            # 尽力返回建造点
+            try:
+                await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                await asyncio.sleep(1.2)
+            except Exception:
+                pass
+        finally:
+            self.progress.state = "placing"
+            stat["elapsed_s"] = round(time.monotonic() - t_start, 2)
+        return stat
+
     async def _verify_warehouse_arrived(self, boxes: list, timeout_s: float = 10.0) -> bool:
         """传送后验证 bot 是否真的到了仓库（2026-08-16 用户反馈修复）。
 
@@ -2315,6 +2715,10 @@ class BotRuntime:
         """
         food_item = self._food_cfg.get("item_id", "minecraft:cooked_porkchop")
         food_norm = self._normalize_item_id(food_item)
+
+        # 自动补猪排独立开关（默认 True=现状）：关闭 → 不检查/不装备/不补货，直接视为就绪。
+        if not bool(self._food_cfg.get("auto_food_enabled", False)):
+            return True
 
         # 检查副手是否已有食物（slot 40 = 归一化后副手；type 已归一化为 name 无前缀）
         try:
@@ -2396,6 +2800,10 @@ class BotRuntime:
         且指令发后需等 5s（指令自带 3s 延迟 + 2s 安全余量）才能开始寻路。
         """
         self.progress.state = "restocking"
+        # 自动补猪排独立开关：关闭 → 不执行食物补货（不前往猪排仓库）。
+        if not bool(self._food_cfg.get("auto_food_enabled", False)):
+            self.progress.state = "placing"
+            return False
         food_item = self._food_cfg.get("item_id", "minecraft:cooked_porkchop")
         go_cmd = self._food_cfg.get("go_command", "/res tp lixiangxiang.qwp")
         wait_ms = int(self._food_cfg.get("wait_after_go_ms", 5000))
@@ -2531,6 +2939,9 @@ class BotRuntime:
                     food = state.get("food") or 20
                     threshold_food = int(self._food_cfg.get("eat_threshold_food", 15))
                     threshold_health = int(self._food_cfg.get("eat_threshold_health", 15))
+                    # 自动补猪排/自动进食独立开关（默认 True=现状）。关闭 → 不补猪排、不进食；
+                    # 其它材料补货与低血量安全传送不受影响。
+                    auto_food = bool(self._food_cfg.get("auto_food_enabled", False))
 
                     # 2026-08-16：睡觉中 → 本轮跳过（睡觉与补货都涉及传送/开箱，
                     # 且 bot 在床上，触发补货会把 bot 拉走）。睡醒后下轮再检查。
@@ -2556,7 +2967,7 @@ class BotRuntime:
                         continue
                     self._last_health = health
 
-                    if food < threshold_food or health < threshold_health:
+                    if auto_food and (food < threshold_food or health < threshold_health):
                         # 2026-08-16：补货失败冷却——上次补货失败后冷却期内不再重复触发
                         #（防「food低→补货→失败→food更低→再补货」死循环；盒子权限
                         # 未配置/寻路失败时尤其明显）

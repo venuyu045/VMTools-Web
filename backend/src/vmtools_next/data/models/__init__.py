@@ -41,6 +41,11 @@ from vmtools_next.data.models.fashion import (  # noqa: F401
     FashionWalletModel, FashionOwnershipModel,
     FashionMangoTransactionModel,
 )
+# 调度中心（2026-12-11 契约二）：服务器维护状态 / 探活历史 / AFK / 任务队列 / Bot 状态快照
+from vmtools_next.data.models.dispatch import (  # noqa: F401
+    DispatchServerStatus, DispatchProbeHistory, DispatchBotAfk,
+    DispatchTaskQueue, BotStatusSnapshot,
+)
 
 __all__ = [
     # warehouse
@@ -76,4 +81,7 @@ __all__ = [
     "FashionWardrobeModel",
     "FashionWalletModel", "FashionOwnershipModel",
     "FashionMangoTransactionModel",
+    # dispatch（调度中心）
+    "DispatchServerStatus", "DispatchProbeHistory", "DispatchBotAfk",
+    "DispatchTaskQueue", "BotStatusSnapshot",
 ]

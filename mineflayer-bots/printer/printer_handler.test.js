@@ -29,6 +29,8 @@ function makeFakeDeps(initialWorld = {}, inventoryItems = [], containers = []) {
   const bot = {
     entity: { position: { x: 0, y: 64, z: 0 } },
     heldItem: null,
+    look: async () => {},
+    lookAt: async () => {},
     blockAt: (v) => {
       const e = world.get(positionKey(v.x, v.y, v.z));
       return e ? { name: e.name, getProperties: () => e.props || {} } : { name: 'air', getProperties: () => ({}) };
@@ -109,7 +111,7 @@ async function waitStatus(handlers, pred, timeoutMs = 5000) {
 
   // 场景一：分块下发 + 启动 + 完成 + 事件
   await scenario('分块下发 + 启动 + 完成 + 事件', async () => {
-    const deps = makeFakeDeps({}, ['stone', 'dirt']);
+    const deps = makeFakeDeps({ '0,63,0': 'stone', '1,63,0': 'stone', '2,63,0': 'stone' }, ['stone', 'dirt']);
     const handlers = createPrinterHandlers(deps.bot, deps);
 
     // 分块下发：第一块 begin，第二块 append+commit
@@ -119,7 +121,7 @@ async function waitStatus(handlers, pred, timeoutMs = 5000) {
       append: false,
       commit: false,
       targets: [[0, 64, 0, 'stone'], [1, 64, 0, 'stone']],
-      config: { range: 6, blocksPerTick: 8, verify: true, verifyDelayMs: 0 },
+      config: { range: 6, blocksPerTick: 8, batchSize: 8, batchVerify: true, tickIntervalMs: 50, verifyPollMs: 8, verifyTimeoutMs: 300, safeMode: false, verify: true, verifyDelayMs: 0, referenceAware: false, fastLook: false },
     });
     assert.ok(r.success && r.staged, '首块应暂存: ' + JSON.stringify(r));
     assert.strictEqual(r.staged_count, 2);
@@ -173,6 +175,39 @@ async function waitStatus(handlers, pred, timeoutMs = 5000) {
     const get = (k) => (deps.world.get(k) || { name: 'air' }).name;
     assert.strictEqual(get('0,64,0'), 'diamond_block', '应从容器补货后放上 diamond_block');
     assert.strictEqual(st.done, 1, 'done 应为 1');
+    await handlers.cleanup();
+  });
+
+  // 场景三：Phase3 新参数白名单 + 范围校验（sanitizeConfig，经 public API 校验）
+  await scenario('Phase3 新参数白名单与范围校验', async () => {
+    const deps = makeFakeDeps({}, ['stone']);
+    const handlers = createPrinterHandlers(deps.bot, deps);
+    const lr = await handlers.methods.printer_load_job({
+      begin: true, append: false, commit: true,
+      targets: [[0, 64, 0, 'stone']],
+      config: {
+        range: 99, blocksPerTick: 999, batchSize: 999,
+        batchVerify: 0, safeMode: 1,
+        safeModeMaxPerTick: 300, safeModeMaxBatch: -5, safeModeMaxPacketsPerSec: 9999,
+        trustDown: 'yes',
+        referenceAware: 1,
+        fastLook: 1,
+      },
+    });
+    assert.ok(lr.success && lr.loaded, '应成功载入: ' + JSON.stringify(lr));
+    const st = await handlers.methods.printer_status({});
+    const o = st.status.options;
+    assert.strictEqual(o.range, 6, 'range 应夹到上界 6，实际 ' + o.range);
+    assert.strictEqual(o.blocksPerTick, 64, 'blocksPerTick 应夹到上界 64，实际 ' + o.blocksPerTick);
+    assert.strictEqual(o.batchSize, 64, 'batchSize 应夹到上界 64，实际 ' + o.batchSize);
+    assert.strictEqual(o.batchVerify, false, 'batchVerify 应被规整为布尔 false，实际 ' + o.batchVerify);
+    assert.strictEqual(o.safeMode, true, 'safeMode 应被规整为布尔 true，实际 ' + o.safeMode);
+    assert.strictEqual(o.safeModeMaxPerTick, 64, 'safeModeMaxPerTick 上界 64，实际 ' + o.safeModeMaxPerTick);
+    assert.strictEqual(o.safeModeMaxBatch, 1, 'safeModeMaxBatch 下界 1，实际 ' + o.safeModeMaxBatch);
+    assert.strictEqual(o.safeModeMaxPacketsPerSec, 200, 'safeModeMaxPacketsPerSec 上界 200，实际 ' + o.safeModeMaxPacketsPerSec);
+    assert.strictEqual(o.trustDown, true, 'trustDown 应被规整为布尔 true，实际 ' + o.trustDown);
+    assert.strictEqual(o.referenceAware, true, 'referenceAware 应被规整为布尔 true，实际 ' + o.referenceAware);
+    assert.strictEqual(o.fastLook, true, 'fastLook 应被规整为布尔 true，实际 ' + o.fastLook);
     await handlers.cleanup();
   });
 

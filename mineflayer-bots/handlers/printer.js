@@ -53,8 +53,34 @@ function createPrinterHandlers(bot, deps = {}) {
   function sanitizeConfig(config) {
     const c = config && typeof config === 'object' ? { ...config } : {};
     if ('range' in c) c.range = clampInt(c.range, 1, 6, 4);
+    // S 型带状扫描参数（需求 1.1）
+    if ('bandScan' in c) c.bandScan = !!c.bandScan;
+    if ('bandRadius' in c) c.bandRadius = clampInt(c.bandRadius, 1, 6, 4);
+    if ('bandStep' in c) {
+      if (c.bandStep === null || c.bandStep === undefined || c.bandStep === '') c.bandStep = null;
+      else c.bandStep = clampInt(c.bandStep, 1, 16, 2 * (clampInt(c.bandRadius, 1, 6, 4)) );
+    }
+    if ('bandMargin' in c) c.bandMargin = clampInt(c.bandMargin, 0, 64, 0);
+    // 条带扫掠 S 型（strip_sweep）
+    if ('stripSweep' in c) c.stripSweep = !!c.stripSweep;
+    if ('stripBandAxis' in c) c.stripBandAxis = (c.stripBandAxis === 'x' || c.stripBandAxis === 'z') ? c.stripBandAxis : 'auto';
+    if ('stripStandOffset' in c) c.stripStandOffset = clampInt(c.stripStandOffset, 0, 2, 1);
+    if ('stripAdvance' in c) c.stripAdvance = clampInt(c.stripAdvance, 0, 64, 0);
+    if ('stripMoveMaxOffset' in c) c.stripMoveMaxOffset = clampInt(c.stripMoveMaxOffset, 0, 3, 1);
+    if ('stripMoveTimeoutMs' in c) c.stripMoveTimeoutMs = clampInt(c.stripMoveTimeoutMs, 100, 120000, 10000);
+    if ('stripSettleMs' in c) c.stripSettleMs = clampInt(c.stripSettleMs, 0, 5000, 30);
     if ('blocksPerTick' in c) c.blocksPerTick = clampInt(c.blocksPerTick, 1, 64, 8);
     if ('placeIntervalMs' in c) c.placeIntervalMs = clampInt(c.placeIntervalMs, 0, 2000, 0);
+    // Phase3 批量流水线 / 安全限速参数
+    if ('batchSize' in c) c.batchSize = clampInt(c.batchSize, 1, 64, 8);
+    if ('batchVerify' in c) c.batchVerify = !!c.batchVerify;
+    if ('safeMode' in c) c.safeMode = !!c.safeMode;
+    if ('safeModeMaxPerTick' in c) c.safeModeMaxPerTick = clampInt(c.safeModeMaxPerTick, 1, 64, 8);
+    if ('safeModeMaxBatch' in c) c.safeModeMaxBatch = clampInt(c.safeModeMaxBatch, 1, 64, 8);
+    if ('safeModeMaxPacketsPerSec' in c) c.safeModeMaxPacketsPerSec = clampInt(c.safeModeMaxPacketsPerSec, 1, 200, 20);
+    if ('trustDown' in c) c.trustDown = !!c.trustDown;
+    if ('referenceAware' in c) c.referenceAware = !!c.referenceAware;
+    if ('fastLook' in c) c.fastLook = !!c.fastLook;
     if ('verifyDelayMs' in c) c.verifyDelayMs = clampInt(c.verifyDelayMs, 0, 5000, 120);
     if ('tickIntervalMs' in c) c.tickIntervalMs = clampInt(c.tickIntervalMs, 5, 5000, 50);
     if ('verify' in c) c.verify = !!c.verify;
@@ -152,6 +178,8 @@ function createPrinterHandlers(bot, deps = {}) {
   function ensureEngine(config) {
     if (!engine) {
       engine = new PrinterEngine(bot, buildIO(config), sanitizeConfig(config || {}));
+      // 供 ws_protocol.createStatusUpdate 推导 region_label/action（需求 1.8）
+      try { bot.__printerEngine = engine; } catch (e) { /* ignore */ }
     }
     return engine;
   }
@@ -251,6 +279,7 @@ function createPrinterHandlers(bot, deps = {}) {
       engine = null;
     }
     loadingJob = null;
+    try { bot.__printerEngine = null; } catch (e) { /* ignore */ }
     return { success: true };
   }
 
@@ -259,6 +288,7 @@ function createPrinterHandlers(bot, deps = {}) {
     try { if (engine) await engine.stop(); } catch (e) { /* ignore */ }
     engine = null;
     loadingJob = null;
+    try { bot.__printerEngine = null; } catch (e) { /* ignore */ }
   }
 
   return {

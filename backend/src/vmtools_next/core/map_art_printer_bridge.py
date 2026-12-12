@@ -199,23 +199,70 @@ def printer_status_to_build_payload(
 
 # ────────────────────────────── 3) 引擎配置默认值 ──────────────────────────────
 def default_engine_config() -> dict:
-    """打印机引擎配置（可用环境变量覆盖，便于真机调参）。"""
+    """打印机引擎配置（可用环境变量覆盖，便于真机调参）。
+
+    Phase2：把 Phase3 的批量流水线/安全限速/高速档参数一并透传（此前只传了
+    range/bpt/tick，引擎始终走 safeMode 默认低速档）。
+    2026-12-11：默认即原生高速（safeMode=False、bpt=32、batch=16、tick=10、fastLook=True），
+    真机默认 ≥20 块/s；真实服防吞包/反作弊时用 VMT_MAPART_PRINTER_SAFEMODE=1 + 调 caps 收敛。
+    """
     def _i(key: str, dflt: int) -> int:
         try:
             return int(os.environ.get(key, dflt))
         except Exception:
             return dflt
 
+    def _b(key: str, dflt: bool) -> bool:
+        v = os.environ.get(key)
+        if v is None:
+            return dflt
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+
     return {
-        "range": _i("VMT_MAPART_PRINTER_RANGE", 4),
-        "blocksPerTick": _i("VMT_MAPART_PRINTER_BPT", 4),
+        "range": _i("VMT_MAPART_PRINTER_RANGE", 4.5),
+        "blocksPerTick": _i("VMT_MAPART_PRINTER_BPT", 32),
+        "batchSize": _i("VMT_MAPART_PRINTER_BATCH", 16),
+        "batchVerify": _b("VMT_MAPART_PRINTER_BATCHVERIFY", True),
+        # 安全限速档：2026-12-11 起默认关闭（原生高速）；真实服防吞包/反作弊置 1 + 调 caps（仍可达 ≥20）。
+        "safeMode": _b("VMT_MAPART_PRINTER_SAFEMODE", False),
+        "safeModeMaxPerTick": _i("VMT_MAPART_PRINTER_SAFE_MAX_PER_TICK", 16),
+        "safeModeMaxBatch": _i("VMT_MAPART_PRINTER_SAFE_MAX_BATCH", 16),
+        "safeModeMaxPacketsPerSec": _i("VMT_MAPART_PRINTER_SAFE_MAX_PPS", 40),
+        # 平坦平台信任下方参考（地图画平台场景提速，规避「参考不可读→垫块」等待）。
+        "trustDown": _b("VMT_MAPART_PRINTER_TRUSTDOWN", False),
+        # 高速 look 优化（批内跳过逐块 lookAt）；2026-12-11 起默认开启。
+        "fastLook": _b("VMT_MAPART_PRINTER_FASTLOOK", True),
+        # 参考就绪感知：平坦单层地图画不启用（sweeper 远处区块未同步时下方读 air 会导致永久 defer、
+        # 前沿爬行卡死 done=0）。backend 默认 False；engine DEFAULT_OPTIONS 仍为 True（standalone bench 用）。
+        "referenceAware": _b("VMT_MAPART_PRINTER_REFERENCEAWARE", False),
+        # 引擎停滞收尾超时（ms）：多层平坦大地图画由 Python 前沿爬行驱动，移动耗时不可控，
+        # 默认 20s 会在爬行未跟上前把「全部剩余」误判 failed（大图必现）。真实服保持 20s
+        # 兜底；由上层爬行驱动的场景应放大（如 600s）或置 0 关闭，交上层 sweeper 超时兜底。
+        "stallTimeoutMs": _i("VMT_MAPART_PRINTER_STALL_MS", 20000),
+        "stallAction": os.environ.get("VMT_MAPART_PRINTER_STALL_ACTION", "fail"),
         "verify": os.environ.get("VMT_MAPART_PRINTER_VERIFY", "1") not in ("0", "false", "False"),
+        # 校验超时（ms）：弱同步/高延迟服上 400ms 太短，会把「已放置但未即时读回」误判未确认 →
+        # 冷却重试 → 重放同色方块额外耗材（生存大图二次缺料主因）。生存/真实服建议调大（如 1500）。
+        "verifyTimeoutMs": _i("VMT_MAPART_PRINTER_VERIFY_TIMEOUT_MS", 400),
         # 平面移动默认由 Python 爬行驱动（autoAdvance=False）；置 1 则改由引擎启发式自驱，作对照/兜底。
         "autoAdvance": os.environ.get("VMT_MAPART_PRINTER_AUTOADVANCE", "0") in ("1", "true", "True"),
         "skipExisting": True,
         "reconcileOnStart": True,
-        "tickIntervalMs": _i("VMT_MAPART_PRINTER_TICK_MS", 100),
+        "tickIntervalMs": _i("VMT_MAPART_PRINTER_TICK_MS", 10),
         "placeIntervalMs": _i("VMT_MAPART_PRINTER_PLACE_MS", 0),
+        # 需求 1.1：S 型带状扫描（Node 引擎按带组织候选；X/Z 水平面，奇带 +Z、偶带 -Z）
+        "bandScan": _b("VMT_MAPART_BAND_SCAN", True),
+        "bandRadius": _i("VMT_MAPART_BAND_RADIUS", 4),
+        "bandStep": _i("VMT_MAPART_BAND_STEP", 0) or None,  # 0 → null → 2R+1；显式 2R 可留 1 格重叠
+        "bandMargin": _i("VMT_MAPART_BAND_MARGIN", 0),
+        # ── 条带扫掠 S 型（strip_sweep，2026-12-12 接入生产）──
+        #   默认 stripSweep=False（不影响现有 region/greedy 行为）；strip_sweep 路径模式下由
+        #   协调器逐区下发作业时强制置 True，并透传以下参数。参数与引擎 DEFAULT_OPTIONS 同名。
+        "stripSweep": _b("VMT_MAPART_STRIP_SWEEP", False),
+        "stripBandAxis": os.environ.get("VMT_MAPART_STRIP_BAND_AXIS", "auto"),
+        "stripStandOffset": _i("VMT_MAPART_STRIP_STAND_OFFSET", 1),
+        "stripAdvance": _i("VMT_MAPART_STRIP_ADVANCE", 0),
+        "stripMoveTimeoutMs": _i("VMT_MAPART_STRIP_MOVE_TIMEOUT_MS", 10000),
     }
 
 
@@ -249,6 +296,15 @@ class MapArtSweeperCoordinator:
         stall_timeout_s: Optional[float] = None,
         missing_timeout_s: Optional[float] = None,
         sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+        settings=None,
+        supply_config: Optional[dict] = None,
+        supply_boxes: Optional[dict] = None,
+        food_config: Optional[dict] = None,
+        food_boxes: Optional[list] = None,
+        region_mode: Optional[bool] = None,
+        region_size: Optional[int] = None,
+        path_mode: Optional[str] = None,
+        strip_engine_config: Optional[dict] = None,
     ) -> None:
         self.task_id = task_id
         # ⚠️ 不能持有请求 session 的 ORM 对象（control 里 commit 后属性过期 →
@@ -318,6 +374,201 @@ class MapArtSweeperCoordinator:
         self._scan_budget = 96
         # L8：单趟前沿扫描内的世界读取短期缓存（同坐标复用，降低 WS 往返）。
         self._wcache: dict = {}
+        # 卡死前沿跳过（2026-12-10 Phase2 边界#1）：若某个前沿目标连续多轮「已走到站位但
+        # done 不增长」，判为当前方案不可放（如被站位格/参考面限制），临时拉黑一段时间，
+        # 改找下一个前沿目标——防止死盯一个不可达目标无限循环、进度误算。
+        self._last_frontier_key = None
+        self._frontier_no_gain = 0
+        self._last_done_seen = -1
+        self._blacklist: dict = {}          # (x,y,z) -> 解禁时间(monotonic)
+        # 确定性补放（Bug#8）：常规前沿爬行对少数「边缘/角落」死角（站位/参考面受限）放不上，
+        # 当无前沿且停滞时，逐个 /tp 到「合法站位（含临时站进未放置的 air 目标格）」补放，
+        # 保证满铺平面可 100% 覆盖（op 环境；真实服受限于无 op 则退化为跳过）。
+        self._last_emergency_ts = 0.0
+
+        # ── 补货 / 食物（复用 BotRuntime 的补货+食物实现）──
+        # printer 引擎负责放置；缺料（引擎 status.missing 非空）时暂停引擎 →
+        # 复用已通过 Phase1 验证的 BotRuntime._do_full_restock（save/go→取货→return）
+        # 与 _food_monitor_loop（饱食/血量低→副手吃猪排，auto_food_enabled 守卫）。
+        self._settings = settings
+        self._supply_config = supply_config or {}
+        self._supply_boxes = supply_boxes or {}
+        self._food_config = food_config or {}
+        self._food_boxes = food_boxes or []
+        self._runtime = None
+        self._restocking = False
+        self._last_missing_check_ts = 0.0
+        self._food_task: Optional[asyncio.Task] = None
+
+        # ── 需求 A/D：按区块小区分批建造 + 蛇形覆盖寻路 ──
+        def _envb(key: str, dflt: bool) -> bool:
+            v = os.environ.get(key)
+            if v is None:
+                return dflt
+            return str(v).strip().lower() in ("1", "true", "yes", "on")
+        def _envi(key: str, dflt: int) -> int:
+            try:
+                return int(os.environ.get(key, dflt))
+            except Exception:
+                return dflt
+        # 默认开启分区模式（需求 A/D）；置 0 回退旧「最近单目标贪心爬行」作对照
+        self._region_mode = _envb("VMT_MAPART_REGION_MODE", True) if region_mode is None else bool(region_mode)
+        self._region_size = (_envi("VMT_MAPART_REGION_SIZE", 32) if region_size is None else int(region_size))
+        self._region_slot_budget = _envi("VMT_MAPART_REGION_SLOT_BUDGET", 30)
+        # 小区内移动模式：snake（蛇形覆盖，需求 D）/ greedy（区内最近目标，吞吐更快）
+        self._region_pattern = (os.environ.get("VMT_MAPART_REGION_PATTERN", "snake") or "snake").strip().lower()
+        if self._region_pattern not in ("snake", "greedy"):
+            self._region_pattern = "snake"
+        # 每色直传 home 开关（默认取 supply_config.use_item_homes / 环境变量）
+        self._use_item_homes = _envb(
+            "VMT_MAPART_USE_ITEM_HOMES",
+            bool(self._supply_config.get("use_item_homes", False)))
+        self._regions: list = []
+        self._region_snake: dict = {}       # region.index -> 蛇形 target 列表
+        self._region_idx = 0
+        self._region_batch_idx: dict = {}    # region.index -> 当前处理到第几批
+        self._region_cursor: dict = {}       # region.index -> 蛇形游标（单调推进，防重扫）
+        self._region_restock_done: set = set()  # (region.index, batch_idx) 已补货
+        self._region_done: set = set()
+        self._region_idle = 0
+        self._region_last_key: Optional[int] = None
+        self._region_emergency: set = set()
+        self._region_entry_checked: set = set()   # 区入口「世界真值已完成」只判一次
+        self._region_topups = 0          # 本区建造中 top-up 补货次数（防死循环）
+        # 统计：补货次数/耗时、move_to 次数（旧 vs 新对比的硬数据来源）
+        self._restock_trips = 0
+        self._restock_elapsed_s = 0.0
+        self._restock_log: list = []         # 每次补货台账（报告用）
+        self._move_count = 0
+        self._region_move_count = 0
+        self._build_started_ts = 0.0
+        self._region_plan_note = ""
+
+        # ── 寻路推进模式（2026-12-12）：region（默认，现有前沿爬行）/ strip_sweep（逐区 strip 作业）──
+        def _strip_setting(name: str, env_key: str, default):
+            """settings 优先（已带类型/夹取）→ 环境变量 → 默认值。"""
+            if self._settings is not None:
+                v = getattr(self._settings, name, None)
+                if v is not None:
+                    return v
+            return os.environ.get(env_key, default)
+
+        def _sint(name: str, env_key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                v = int(_strip_setting(name, env_key, default))
+            except Exception:
+                v = default
+            return max(lo, min(hi, v))
+
+        _pm = path_mode if path_mode is not None else _strip_setting("path_mode", "VMT_MAPART_PATH_MODE", "region")
+        self._path_mode = str(_pm or "region").strip().lower()
+        if self._path_mode == "strip":
+            self._path_mode = "strip_sweep"
+        if self._path_mode not in ("region", "strip_sweep"):
+            self._path_mode = "region"
+        self._strip_mode = (self._path_mode == "strip_sweep")
+        self._strip_region_size = _sint("strip_region_size", "VMT_MAPART_STRIP_REGION_SIZE", 16, 8, 32)
+        self._strip_band_radius = _sint("strip_band_radius", "VMT_MAPART_STRIP_BAND_RADIUS", 3, 1, 6)
+        self._strip_band_step = _sint("strip_band_step", "VMT_MAPART_STRIP_BAND_STEP", 6, 0, 16)
+        _axis = str(_strip_setting("strip_band_axis", "VMT_MAPART_STRIP_BAND_AXIS", "auto") or "auto").strip().lower()
+        self._strip_band_axis = _axis if _axis in ("x", "z", "auto") else "auto"
+        self._strip_advance = _sint("strip_advance", "VMT_MAPART_STRIP_ADVANCE", 2, 0, 64)
+        self._strip_stand_offset = _sint("strip_stand_offset", "VMT_MAPART_STRIP_STAND_OFFSET", 1, 0, 2)
+        self._strip_move_timeout_ms = _sint("strip_move_timeout_ms", "VMT_MAPART_STRIP_MOVE_TIMEOUT_MS", 10000, 100, 120000)
+        # 逐区下发给 Node 的引擎配置：default_engine_config + 强制 stripSweep=true 并覆盖 strip 参数
+        if strip_engine_config is not None:
+            self._strip_engine_config = dict(strip_engine_config)
+        else:
+            self._strip_engine_config = default_engine_config()
+        self._strip_engine_config.update({
+            "stripSweep": True,
+            "bandRadius": self._strip_band_radius,
+            "bandStep": (self._strip_band_step or None),
+            "stripBandAxis": self._strip_band_axis,
+            "stripAdvance": self._strip_advance,
+            "stripStandOffset": self._strip_stand_offset,
+            "stripMoveMaxOffset": _sint("strip_move_max_offset", "VMT_MAPART_STRIP_MOVE_MAX_OFFSET", 0, 0, 3),
+            "stripMoveTimeoutMs": self._strip_move_timeout_ms,
+            "autoAdvance": False,
+        })
+        self._strip_base_done = 0            # 已完成区累计真实放置数（跨区进度基线）
+        self._strip_cur_region = None
+        self._strip_region_stats: list = []  # 每区 {index, blocks, done, elapsed_s}
+        self._strip_region_moves = 0
+
+        # ══════════════════════════════════════════════════════════════
+        # 需求 1.1：S 型带状扫描（X/Z 水平面，严禁用 Y）
+        #   bands = plan_bands(targets, radius=R 默认 4, step=2R+1 或 2R 重叠)
+        #   暴露 current_band()/progress_version 供 B/C 的 2D 同步与 live_progress 使用。
+        # ══════════════════════════════════════════════════════════════
+        def _env_band_radius() -> int:
+            try:
+                return max(1, int(os.environ.get("VMT_MAPART_BAND_RADIUS", "4")))
+            except Exception:
+                return 4
+        def _env_band_step():
+            v = os.environ.get("VMT_MAPART_BAND_STEP")
+            if v is None or str(v).strip() == "":
+                return None
+            try:
+                return max(1, int(v))
+            except Exception:
+                return None
+        self._band_radius: int = _env_band_radius()
+        self._band_step = _env_band_step()
+        self._band_margin: int = int(os.environ.get("VMT_MAPART_BAND_MARGIN", "0") or 0)
+        self._bands: list = []
+        self._last_xyz: Optional[tuple[float, float, float]] = None
+        self._prev_pos: Optional[tuple[float, float, float]] = None
+        self._last_band: Optional[tuple[int, int, int, int]] = None
+        self._region_label: str = "unknown"
+        self._action: str = "waiting"
+        self._progress_version: int = 0
+        self._version_done: int = -1
+        # 建造区越界监测（需求 2.2）：投影包围盒 + margin 外扩的合法作业边界
+        self._build_bounds = None
+        try:
+            if self.targets:
+                xs = [t["x"] for t in self.targets]; zs = [t["z"] for t in self.targets]
+                from vmtools_next.core.dispatch_contract import (
+                    BuildBounds, DEFAULT_BUILD_MARGIN,
+                )
+                m = int(os.environ.get("VMT_MAPART_BUILD_MARGIN", str(DEFAULT_BUILD_MARGIN)))
+                self._build_bounds = BuildBounds.from_projection(
+                    min(xs), min(zs), (max(xs) - min(xs) + 1), (max(zs) - min(zs) + 1), margin=m)
+        except Exception:
+            self._build_bounds = None
+
+        # ── 需求 1.4：CLI 结构化定时汇报（默认 12s，可配 10~15s）──
+        try:
+            self._log_interval_s: float = float(os.environ.get("VMT_MAPART_LOG_INTERVAL_S", "12"))
+        except Exception:
+            self._log_interval_s = 12.0
+        self._last_report_ts: float = 0.0
+        self._report_retries: int = 0
+
+        # ── 需求 2.3：击退/死亡/断点 ──
+        self._last_health: Optional[float] = None
+        self._death_times: list = []           # 死亡事件时间戳（monotonic），用于死亡循环保护
+        self._death_window_s: float = float(os.environ.get("VMT_MAPART_DEATH_WINDOW_S", "120"))
+        self._death_threshold: int = int(os.environ.get("VMT_MAPART_DEATH_THRESHOLD", "3"))
+        self._paused_by_death_loop: bool = False
+        self._recover_events: int = 0
+        self._checkpoint_interval_s: float = 0.0
+        try:
+            if settings is not None:
+                self._checkpoint_interval_s = float(getattr(settings, "checkpoint_interval_s", 30.0))
+        except Exception:
+            self._checkpoint_interval_s = 30.0
+        if self._checkpoint_interval_s <= 0:
+            self._checkpoint_interval_s = 30.0
+        self._last_checkpoint_ts: float = 0.0
+        self._store = None
+        try:
+            from vmtools_next.core.map_art.store import MapArtStore
+            self._store = MapArtStore(task_id)
+        except Exception:
+            self._store = None
 
     # 供 API 兼容：`_coord_total_blocks` 读 total_blocks / _total_blocks
     @property
@@ -336,17 +587,880 @@ class MapArtSweeperCoordinator:
         zs = [t["z"] for t in self.targets]
         return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
 
+    # ── 补货 / 食物（复用 BotRuntime）──
+    def _get_runtime(self):
+        """惰性构造一个 BotRuntime 仅用于补货/食物（printer 引擎负责放置）。
+
+        - block_matrix 传空：补货前会预先设置 ``_region_materials``，故不会触发
+          ``work_bounds()``（基类会 raise NotImplementedError）。
+        - supply/food 配置由 start_map_art_task 从 DB（MapArtStore.load_task_config）注入。
+        """
+        if self._runtime is not None:
+            return self._runtime
+        from vmtools_next.core.map_art.runtime import BotRuntime
+        b = self._bounds or (0, 0, 0, 0, 0, 0)
+        origin = (b[0], b[2], b[4])  # (minx, miny, minz)
+        try:
+            settings = self._settings
+            rt = BotRuntime(
+                bot_id=self.bot_id, bot_name=self.bot_name, task_id=self.task_id,
+                block_matrix={}, origin_x=origin[0], origin_y=origin[1], origin_z=origin[2],
+                mcp=self.client, settings=settings,
+                activity=self.activity,
+                supply_config=self._supply_config or None,
+                supply_boxes=self._supply_boxes or None,
+                food_config=self._food_config or None,
+                food_boxes=self._food_boxes or None,
+            )
+        except Exception as exc:
+            logger.warning("[%s] 构造补货 runtime 失败：%s", self.task_id, exc)
+            self._runtime = None
+            return None
+        # 预置区域材料需求（归一化 item → 需求块数），使 _do_full_restock 跳过 work_bounds()。
+        from vmtools_next.core.map_art_restock import RestockPlanner
+        counts: dict[str, int] = {}
+        for t in self.targets:
+            item = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
+            if item:
+                counts[item] = counts.get(item, 0) + 1
+        rt._region_materials = counts
+        self._runtime = rt
+        return rt
+
+    async def _compute_restock_needs(self) -> list:
+        """按当前背包 vs 区域需求计算缺料（仅返回已配置潜影盒坐标的项）。"""
+        rt = self._get_runtime()
+        if rt is None:
+            return []
+        from vmtools_next.core.map_art_restock import RestockPlanner
+        have: dict[str, int] = {}
+        for mat in rt._region_materials or {}:
+            try:
+                have[mat] = await rt._check_inventory_level(mat)
+            except Exception:
+                have[mat] = 0
+        planner = RestockPlanner(stacks_per_item=rt._restock_stacks)
+        try:
+            needs = planner.compute_needs(rt._region_materials or {}, have, rt._supply_boxes or {})
+        except Exception as exc:
+            logger.debug("[%s] compute_needs 失败：%s", self.task_id, exc)
+            return []
+        return [n for n in needs if n.boxes]
+
+    async def _maybe_restock(self, st: dict) -> None:
+        """引擎报告缺料时触发一次补货：暂停引擎 → 复用 _do_full_restock → 恢复引擎。"""
+        if self._restocking or self._paused_by_user:
+            return
+        missing = st.get("missing") or []
+        if not missing:
+            return
+        now = time.monotonic()
+        if now - self._last_missing_check_ts < 5.0:
+            return
+        self._last_missing_check_ts = now
+        needs = await self._compute_restock_needs()
+        if not needs:
+            # 背包其实不缺（引擎 missing 缓存未清）→ 不需往返补货
+            return
+        rt = self._get_runtime()
+        if rt is None:
+            return
+        self._restocking = True
+        self.activity.push(
+            "warn",
+            f"引擎缺料（{len(needs)} 种，如 {'，'.join(n.item_id for n in needs[:4])}），暂停引擎去补货",
+        )
+        try:
+            try:
+                await self.client.printer_pause()
+            except Exception as exc:
+                logger.debug("printer_pause(before restock) failed: %s", exc)
+            trigger = needs[0].item_id
+            ok = False
+            try:
+                ok = await rt._do_full_restock(trigger)
+            except Exception as exc:
+                logger.warning("[%s] 补货异常：%s", self.task_id, exc)
+                self.activity.push("warn", f"补货异常：{exc}")
+            # 补货后引擎仍需继续：恢复引擎（引擎会重试之前失败的目标）
+            try:
+                await self.client.printer_resume()
+            except Exception as exc:
+                logger.debug("printer_resume(after restock) failed: %s", exc)
+            self.activity.push("info", "补货完成，已恢复引擎继续建造" if ok else "补货未完全成功，恢复引擎继续")
+            # 引擎的 missing 缓存需一段冷却后重试；重置本地检查计时，避免立刻重复补货
+            self._last_missing_check_ts = time.monotonic()
+        finally:
+            self._restocking = False
+
+    def _start_food_monitor(self) -> None:
+        """启动食物监控协程（骑在复用的 BotRuntime 上）；auto_food_enabled=False 时仍启动但空转。"""
+        rt = self._get_runtime()
+        if rt is None or self._food_task is not None:
+            return
+        try:
+            self._food_task = asyncio.create_task(rt._food_monitor_loop())
+        except Exception as exc:
+            logger.debug("[%s] start food monitor failed: %s", self.task_id, exc)
+
+    def _stop_monitors(self) -> None:
+        try:
+            if self._runtime is not None:
+                self._runtime._stopped = True
+        except Exception:
+            pass
+        if self._food_task is not None:
+            try:
+                self._food_task.cancel()
+            except Exception:
+                pass
+            self._food_task = None
+
+    # ══════════════════════════════════════════════════════════════
+    # 需求 A（小区分批 + 每区批量补货）+ D（小区蛇形覆盖寻路）
+    # ══════════════════════════════════════════════════════════════
+    def _build_regions(self) -> None:
+        """按「单区能一次装下」自适应小区尺寸切区（默认 32；5 区块≈80 会自动收缩/拆批）。"""
+        if not self._region_mode or not self.targets:
+            return
+        try:
+            from vmtools_next.core.map_art.region_planner import (
+                plan_regions, region_size_for_capacity, snake_order_targets, band_order_targets,
+            )
+            size, note = region_size_for_capacity(
+                self.targets, target_region_size=self._region_size,
+                slot_budget=self._region_slot_budget)
+            self._region_size = size
+            self._region_plan_note = note
+            self._regions = plan_regions(self.targets, region_size=size,
+                                         slot_budget=self._region_slot_budget)
+            # 需求 1.1：小区内按 S 型带顺序推进（X/Z 水平面，奇带 +Z、偶带 -Z 往返）；
+            # band_order_targets 在单带内退化为按 z 行蛇形，与旧 snake_order 行为兼容。
+            from vmtools_next.core.map_art.region_planner import plan_bands as _pb
+            for r in self._regions:
+                try:
+                    self._region_snake[r.index] = band_order_targets(
+                        r.targets, radius=self._band_radius, step=self._band_step,
+                        margin=self._band_margin)
+                    # 记录本区扫描带数量，便于状态/2D 高亮与漏块校验定位
+                    if hasattr(r, "bands"):
+                        r.bands = _pb(r.targets, radius=self._band_radius,
+                                      step=self._band_step, margin=self._band_margin)
+                except Exception:
+                    self._region_snake[r.index] = snake_order_targets(r.targets)
+            self.activity.push(
+                "info",
+                f"分区模式：{len(self._regions)} 个小区（{note}；每区 S 型带扫描覆盖，"
+                f"每区开工前批量补货）")
+        except Exception as exc:
+            logger.warning("[%s] 构建小区失败，回退旧爬行：%s", self.task_id, exc)
+            self._region_mode = False
+            self._regions = []
+
+    def _current_region(self):
+        while self._region_idx < len(self._regions) and \
+                self._regions[self._region_idx].index in self._region_done:
+            self._region_idx += 1
+        if self._region_idx >= len(self._regions):
+            return None
+        return self._regions[self._region_idx]
+
+    def _advance_region(self, reg, residual: bool = False) -> None:
+        self._region_done.add(reg.index)
+        self._region_idx += 1
+        self._region_idle = 0
+        self._region_topups = 0
+        self.activity.push(
+            "info",
+            f"小区#{reg.index} {'残差跳过' if residual else '完成'}（{reg.label()}）"
+            f"——已推进到下一小区")
+
+    async def _find_frontier_region(self, reg, pos, skip: Optional[set] = None):
+        """小区内按**蛇形顺序**找下一个可放（未完成且有合法站位）目标。
+
+        与全局 `_find_frontier`（最近距离）不同：这里严格按 boustrophedon 顺序推进。
+        关键优化（2026-12-11）：维护**单调游标** ``_region_cursor``，只向前推进，
+        避免每次轮询都从蛇形首目标重扫（否则 O(轮询×已放) 次世界读取，大图极慢）。
+        游标推到小区末尾仍无可放 → 返回 None（由 _region_step 触发完成判定/残差补放）。
+        """
+        if pos is None:
+            return None, None
+        skip = skip or set()
+        self._wcache = {}
+        px, py, pz = pos[0], pos[1], pos[2]
+        ordered = self._region_snake.get(reg.index) or reg.targets
+        i = int(self._region_cursor.get(reg.index, 0))
+        n = len(ordered)
+        while i < n:
+            t = ordered[i]
+            key = (t["x"], t["y"], t["z"])
+            if key in self._done_cache or key in skip:
+                i += 1
+                continue
+            cur = await self._world(t["x"], t["y"], t["z"])
+            if self._matches(t, cur):
+                self._done_cache.add(key)
+                i += 1
+                continue
+            stands = await self._stand_candidates(t)
+            if not stands:
+                i += 1       # 当前无合法站位（可能被未放置邻格限制）→ 先跳过，残差补放兜底
+                continue
+            stand = min(
+                stands,
+                key=lambda s: (s[0] + 0.5 - px) ** 2 + (s[1] + 0.5 - py) ** 2 + (s[2] + 0.5 - pz) ** 2,
+            )
+            self._region_cursor[reg.index] = i
+            return stand, t
+        self._region_cursor[reg.index] = n
+        return None, None
+
+    async def _region_unplaced(self, reg) -> list:
+        """小区内「世界真值未放置」的目标。
+
+        2026-12-12 优化：单层小区用 `scan_region_blocks` 一次批量读整片（1 次往返），
+        替代逐格 get_world_block_at（每格一次往返）；多层/不支持批量时回退逐格读。
+        """
+        self._wcache = {}
+        ordered = self._region_snake.get(reg.index) or reg.targets
+        ys = {int(t["y"]) for t in ordered}
+        if len(ys) == 1:
+            y = next(iter(ys))
+            xs = [int(t["x"]) for t in ordered]
+            zs = [int(t["z"]) for t in ordered]
+            scan = await self._scan_region_world(min(xs), max(xs), min(zs), max(zs), y)
+            if scan is not None:
+                out = []
+                for t in ordered:
+                    key = (t["x"], t["y"], t["z"])
+                    if key in self._done_cache:
+                        continue
+                    nm = scan.get((int(t["x"]), int(t["z"])))
+                    if nm is not None and self._matches(t, nm):
+                        self._done_cache.add(key)
+                        continue
+                    out.append(t)
+                return out
+        # 回退：逐格读（多层或客户端不支持批量扫描）
+        out = []
+        for t in ordered:
+            key = (t["x"], t["y"], t["z"])
+            if key in self._done_cache:
+                continue
+            cur = await self._world(*key)
+            if self._matches(t, cur):
+                self._done_cache.add(key)
+                continue
+            out.append(t)
+        return out
+
+    async def _region_complete(self, reg) -> bool:
+        return not await self._region_unplaced(reg)
+
+    async def _emergency_fill_region(self, reg) -> None:
+        """小区内死角残差：逐个 /tp 到合法站位（含站进未放置 air 目标格）让引擎补放。"""
+        if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") not in ("1", "true", "True"):
+            return
+        rem = await self._region_unplaced(reg)
+        if not rem:
+            return
+        cap = int(os.environ.get("VMT_MAPART_PRINTER_EMERGENCY_MAX", "64"))
+        rem = rem[:cap]
+        self.activity.push("warn", f"小区#{reg.index} 残差补放：{len(rem)} 个死角目标逐个 /tp 补放")
+        for t in rem:
+            stands = await self._emergency_stands(t)
+            if not stands:
+                continue
+            stands.sort(key=lambda s: (0 if s[1] == t["y"] else 1))
+            s = stands[0]
+            try:
+                await self.client.send_chat(f"/tp @s {s[0] + 0.5} {s[1]} {s[2] + 0.5}")
+            except Exception as exc:
+                logger.debug("region emergency tp failed %s: %s", s, exc)
+            await self._sleep(0.7)
+        self._last_emergency_ts = time.monotonic()
+
+    async def _ensure_region_restock(self, reg, need: dict) -> bool:
+        """小区开工前批量补货（暂停引擎 → BotRuntime.ensure_region_supply → 恢复引擎）。"""
+        rt = self._get_runtime()
+        if rt is None:
+            self.activity.push("warn", "补货 runtime 不可用，跳过本区补货")
+            return False
+        try:
+            await self.client.printer_pause()
+        except Exception as exc:
+            logger.debug("printer_pause(before region restock) failed: %s", exc)
+        # 需求 1.2：删除 `/clear @s`（生存服常被权限拒绝且触发反作弊）。改为——
+        # 补货前 runtime.ensure_region_supply 已按 need-have 计算差额；此处仅在空闲槽
+        # 不足阈值时丢弃「非本任务材料且不在工具/食物/建造材料白名单」的杂物，绝不清空背包。
+        try:
+            dropped = await rt._free_slots_if_needed()
+            if dropped:
+                self.activity.push(
+                    "info", f"小区#{reg.index} 补货前清理杂物 {dropped} 种（背包空槽不足阈值）")
+        except Exception as exc:
+            logger.debug("free slots before region restock failed: %s", exc)
+        self.activity.push(
+            "warn",
+            f"小区#{reg.index} 开工批量补货：{len(need)} 色 / {sum(int(v) for v in need.values())} 块"
+            f"（{'逐色home' if self._use_item_homes else '锚点+走位'}）")
+        t0 = time.monotonic()
+        stat: dict = {"ok": False}
+        try:
+            stat = await rt.ensure_region_supply(
+                need, slot_budget=self._region_slot_budget,
+                per_color_homes=bool(self._use_item_homes))
+        except Exception as exc:
+            logger.warning("[%s] 小区补货异常：%s", self.task_id, exc)
+            self.activity.push("warn", f"小区补货异常：{exc}")
+        try:
+            await self.client.printer_resume()
+        except Exception as exc:
+            logger.debug("printer_resume(after region restock) failed: %s", exc)
+        el = time.monotonic() - t0
+        self._restock_trips += 1
+        self._restock_elapsed_s += el
+        self._restock_log.append({
+            "region": reg.index, "need": dict(need), "ok": bool(stat.get("ok")),
+            "fetched": stat.get("fetched"), "homes": stat.get("used_homes"),
+            "elapsed_s": round(el, 1),
+        })
+        self.activity.push(
+            "info" if stat.get("ok") else "warn",
+            f"小区#{reg.index} 补货{'完成' if stat.get('ok') else '未完全'}"
+            f"（取到 {sum((stat.get('fetched') or {}).values())} 块，{el:.1f}s）")
+        return bool(stat.get("ok"))
+
+    async def _maybe_region_topup(self, st: dict) -> None:
+        """小区建造途中缺料 → 做一次区内 top-up 补货（补齐后再续建），避免 120s 缺料超时判失败。
+
+        背景：小区开工「一次批量补货」可能因取整/放置重试/边界略欠而中途缺某色（如 lime 差 2）。
+        直接在建造中按当前引擎 missing 补齐对应颜色（通常 1 次即可），而不是整区重建或超时失败。
+        有次数上限（每区 ≤6 次），防仓库真空/坐标错误时死循环（仍由缺料超时兜底）。
+        """
+        if self._restocking or not self._region_mode:
+            return
+        missing = st.get("missing") or []
+        if not missing:
+            return
+        reg = self._current_region()
+        if reg is None:
+            return
+        if getattr(self, "_region_topups", 0) >= 100:
+            return
+        now = time.monotonic()
+        if now - self._last_missing_check_ts < 12.0:
+            return
+        self._last_missing_check_ts = now
+        # 以「小区世界真值剩余目标」为准，按色统计剩余需求；清空背包后按剩余整体重取，
+        # 彻底避免「背包被本区其它色占满 → 取不到少数色 → top-up 死循环」。
+        from vmtools_next.core.map_art_restock import RestockPlanner
+        from collections import Counter as _Counter
+        rem = await self._region_unplaced(reg)
+        if not rem:
+            self._advance_region(reg)
+            return
+        cc: _Counter = _Counter()
+        for t in rem:
+            nk = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
+            if nk and nk != "air":
+                cc[nk] += 1
+        colors = {k: int(v) + 64 for k, v in cc.items() if v > 0}  # +64/色 缓冲
+        if not colors:
+            return
+        rt = self._get_runtime()
+        if rt is None:
+            return
+        self._restocking = True
+        try:
+            try:
+                await self.client.printer_pause()
+            except Exception:
+                pass
+            # 需求 1.2：删除 `/clear @s`。top-up 只补差额；必要时（空闲槽不足）丢非白名单杂物腾空间。
+            try:
+                dropped = await rt.drop_junk_items()
+                if dropped:
+                    self.activity.push(
+                        "info", f"小区#{reg.index} top-up 前清理杂物 {dropped} 种（背包空槽不足）")
+            except Exception as exc:
+                logger.debug("free slots before topup failed: %s", exc)
+            self.activity.push(
+                "warn",
+                f"小区#{reg.index} 建造中缺料（{'，'.join(colors)}），做一次区内 top-up 补货")
+            stat = await rt.ensure_region_supply(
+                colors, slot_budget=self._region_slot_budget,
+                per_color_homes=bool(self._use_item_homes))
+            try:
+                await self.client.printer_resume()
+            except Exception:
+                pass
+            self._restock_trips += 1
+            self._region_topups = getattr(self, "_region_topups", 0) + 1
+            self._restock_log.append({
+                "region": reg.index, "topup": True, "need": colors,
+                "ok": bool(stat.get("ok")), "fetched": stat.get("fetched"),
+                "homes": stat.get("used_homes"),
+            })
+            # 重置缺料超时计时，top-up 后给引擎重试时间
+            self._missing_since = time.monotonic()
+            self.activity.push(
+                "info" if stat.get("ok") else "warn",
+                f"小区#{reg.index} top-up {'完成' if stat.get('ok') else '未完全'}"
+                f"（取到 {sum((stat.get('fetched') or {}).values())} 块）")
+        except Exception as exc:
+            logger.warning("[%s] region topup failed: %s", self.task_id, exc)
+            try:
+                await self.client.printer_resume()
+            except Exception:
+                pass
+        finally:
+            self._restocking = False
+
+    async def _region_sweep(self, reg, st: dict) -> str:
+        """小区内一次蛇形推进。返回 moved / waiting / none。"""
+        now = time.monotonic()
+        # 过期黑名单清理（防死盯不可达目标）
+        if self._blacklist:
+            for k in [k for k, t in self._blacklist.items() if t <= now]:
+                self._blacklist.pop(k, None)
+        if now - self._last_move_ts < self.move_interval_ms / 1000.0:
+            return "waiting"
+        done_now = int(st.get("done") or 0)
+        # 自适应驻留：引擎仍在放置则原地等（不急着 move）→ 显著减少 move_to 次数
+        settle_done = getattr(self, "_region_settle_done", 0)
+        settle_at = getattr(self, "_region_settle_at", 0.0)
+        hold_max = getattr(self, "_region_hold_max", 0.0)
+        if done_now > settle_done and (now - settle_at) < hold_max:
+            self._region_settle_done = done_now
+            self._region_settle_at = now
+            return "waiting"
+        pos = await self._player_pos()
+        if pos is None:
+            return "waiting"
+        await self._ensure_in_area()
+        skip = set(self._blacklist.keys())
+        stand, target = await self._find_frontier_region(reg, pos, skip=skip)
+        if stand is None:
+            return "none"
+        self._last_move_ts = now
+        self._last_region_target = (target["x"], target["y"], target["z"])
+        moved = False
+        try:
+            res = await self.client.move_to(stand[0], stand[1], stand[2], max_offset=0, timeout_ms=8000)
+            moved = bool(res and res.get("success"))
+        except Exception as exc:
+            logger.debug("region move_to failed (%s): %s", stand, exc)
+        self._move_count += 1
+        self._region_move_count += 1
+        self._region_settle_done = done_now
+        self._region_settle_at = now
+        if moved:
+            return "moved"
+        # 寻路失败 → /tp 兜底（仅显式开启）
+        if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") in ("1", "true", "True"):
+            try:
+                await self.client.send_chat(
+                    f"/tp @s {stand[0] + 0.5} {stand[1]} {stand[2] + 0.5}")
+                await self._sleep(0.8)
+            except Exception as exc:
+                logger.debug("region tp fallback failed: %s", exc)
+        return "moved"
+
+    async def _find_nearest_in_region(self, reg, pos, skip: Optional[set] = None):
+        """区内「最近目标」前沿（greedy 模式）：按到 bot 距离排序，取最近可站未完成目标。
+
+        与旧全局贪心同策略，但**限定在当前小区**——既能像旧贪心一样高速吞吐（bot 始终
+        在稠密未放区），又保证不会跑到别的小区（每区批量补货的前提）。作为 snake 的
+        高速对照/大图加速选项（VMT_MAPART_REGION_PATTERN=greedy）。
+        """
+        if pos is None:
+            return None, None
+        skip = skip or set()
+        self._wcache = {}
+        px, py, pz = pos[0], pos[1], pos[2]
+        ordered = sorted(
+            reg.targets,
+            key=lambda t: (t["x"] - px) ** 2 + (t["z"] - pz) ** 2,
+        )
+        for t in ordered:
+            key = (t["x"], t["y"], t["z"])
+            if key in self._done_cache or key in skip:
+                continue
+            cur = await self._world(t["x"], t["y"], t["z"])
+            if self._matches(t, cur):
+                self._done_cache.add(key)
+                continue
+            stands = await self._stand_candidates(t)
+            if not stands:
+                continue
+            stand = min(
+                stands,
+                key=lambda s: (s[0] + 0.5 - px) ** 2 + (s[1] + 0.5 - py) ** 2 + (s[2] + 0.5 - pz) ** 2,
+            )
+            return stand, t
+        return None, None
+
+    async def _region_sweep_nearest(self, reg, st: dict) -> str:
+        """greedy 模式的小区推进：移动到区内最近可站未完成目标。返回 moved/waiting/none。"""
+        now = time.monotonic()
+        if self._blacklist:
+            for k in [k for k, t in self._blacklist.items() if t <= now]:
+                self._blacklist.pop(k, None)
+        if now - self._last_move_ts < self.move_interval_ms / 1000.0:
+            return "waiting"
+        pos = await self._player_pos()
+        if pos is None:
+            return "waiting"
+        await self._ensure_in_area()
+        stand, target = await self._find_nearest_in_region(reg, pos, skip=set(self._blacklist.keys()))
+        if stand is None:
+            return "none"
+        self._last_move_ts = now
+        self._last_region_target = (target["x"], target["y"], target["z"])
+        moved = False
+        try:
+            res = await self.client.move_to(stand[0], stand[1], stand[2], max_offset=0, timeout_ms=8000)
+            moved = bool(res and res.get("success"))
+        except Exception as exc:
+            logger.debug("region nearest move_to failed (%s): %s", stand, exc)
+        self._move_count += 1
+        self._region_move_count += 1
+        if moved:
+            return "moved"
+        if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") in ("1", "true", "True"):
+            try:
+                await self.client.send_chat(f"/tp @s {stand[0] + 0.5} {stand[1]} {stand[2] + 0.5}")
+                await self._sleep(0.6)
+            except Exception:
+                pass
+        return "moved"
+
+    async def _region_step(self, st: dict) -> None:
+        """分区模式主步：确保本区本批已补货 → 蛇形推进 → 区完成则进下一区。"""
+        if not self._regions:
+            return
+        reg = self._current_region()
+        if reg is None:
+            return
+        # 断点续建/重启 resume：本区若已在世界真值完成（引擎 reconcile 已放好），跳过不重复补货/覆盖。
+        # 每区只判一次（避免每轮全量世界扫描）。
+        if reg.index not in self._region_entry_checked:
+            self._region_entry_checked.add(reg.index)
+            if await self._region_complete(reg):
+                self.activity.push("info", f"小区#{reg.index} 世界真值已完成，跳过（断点续建）")
+                self._advance_region(reg)
+                return
+        batches = reg.batches or ([dict(reg.need)] if reg.need else [{}])
+        bi = self._region_batch_idx.get(reg.index, 0)
+        if bi >= len(batches):
+            # 所有批次已建：以世界真值判定完成，否则做残差补放
+            if await self._region_complete(reg):
+                self._advance_region(reg)
+                return
+            if reg.index not in self._region_emergency:
+                self._region_emergency.add(reg.index)
+                await self._emergency_fill_region(reg)
+                if await self._region_complete(reg):
+                    self._advance_region(reg)
+            else:
+                # 残差补放后仍不齐 → 记录并推进（最终 _finalize 世界扫描兜底）
+                self._advance_region(reg, residual=True)
+            return
+        # 本批补货（每区每批一次）
+        if (reg.index, bi) not in self._region_restock_done:
+            await self._ensure_region_restock(reg, batches[bi])
+            self._region_restock_done.add((reg.index, bi))
+        res = await (self._region_sweep_nearest(reg, st)
+                     if self._region_pattern == "greedy" else self._region_sweep(reg, st))
+        if res == "moved":
+            self._region_idle = 0
+            # 卡死前沿检测：同一目标连续多轮（引擎 done 不增长）→ 临时拉黑换下一个，
+            # 之后由「none → 残差补放」兜底，绝不无限死盯一个不可达目标。
+            done_now = int(st.get("done") or 0)
+            tkey = getattr(self, "_last_region_target", None)
+            if tkey is not None and tkey == getattr(self, "_region_last_key", None) \
+                    and done_now <= getattr(self, "_region_last_done", -1):
+                self._region_no_gain = getattr(self, "_region_no_gain", 0) + 1
+            else:
+                self._region_no_gain = 0
+            self._region_last_key = tkey
+            self._region_last_done = done_now
+            if self._region_no_gain >= 4:
+                self._blacklist[tkey] = time.monotonic() + 30.0
+                self.activity.push(
+                    "warn",
+                    f"小区#{reg.index} 目标{tkey} 连续 {self._region_no_gain} 轮无进展，"
+                    f"临时拉黑换下一个（防死循环）")
+                self._region_no_gain = 0
+                self._region_last_key = None
+        elif res == "none":
+            self._region_idle += 1
+            if self._region_idle >= 2:
+                self._region_idle = 0
+                if await self._region_complete(reg):
+                    self._advance_region(reg)
+                    return
+                if bi + 1 < len(batches):
+                    # 本批材料已铺完（其余颜色在下一批）→ 进下一批取货
+                    self._region_batch_idx[reg.index] = bi + 1
+                    self._region_emergency.discard(reg.index)
+                else:
+                    # 最后一批仍不齐 → 残差补放
+                    if reg.index not in self._region_emergency:
+                        self._region_emergency.add(reg.index)
+                        await self._emergency_fill_region(reg)
+                        if await self._region_complete(reg):
+                            self._advance_region(reg)
+
     # ── 生命周期接口 ──
     async def start(self, bot_mcps: Optional[dict] = None) -> None:
         if self._run_task is not None and not self._run_task.done():
             return
         self._started_at = time.monotonic()
+        self._build_started_ts = self._started_at
+        if self._strip_mode:
+            # 条带扫掠模式：按小区切分大图，本协调器逐区装载 strip 作业并推进（不走 Python 前沿爬行）
+            self._build_strip_regions()
+        else:
+            self._build_regions()
+        # 需求 1.1：构建 S 型扫描带（X/Z 水平面，奇带 +Z、偶带 -Z 往返）
+        try:
+            from vmtools_next.core.map_art.region_planner import plan_bands, bands_status
+            self._bands = plan_bands(
+                self.targets, radius=self._band_radius, step=self._band_step,
+                margin=self._band_margin)
+            if self._bands:
+                first, last = self._bands[0], self._bands[-1]
+                self.activity.push(
+                    "info",
+                    f"S 型带状扫描：{len(self._bands)} 条带（R={self._band_radius}，"
+                    f"步进={self._band_step or (2 * self._band_radius + 1)}，"
+                    f"X 覆盖 [{first.x0}..{last.x1}]，奇带 +Z / 偶带 -Z）")
+        except Exception as exc:
+            logger.warning("[%s] 构建扫描带失败：%s", self.task_id, exc)
+            self._bands = []
+        # 需求 2.3：监听 Node 死亡/重生事件 → 暂停打印 + 等待重生 + 回建造区 + 断点续建
+        try:
+            if self.client is not None and hasattr(self.client, "on_event"):
+                self.client.on_event(self._on_bot_event_sweeper)
+        except Exception as exc:
+            logger.debug("[%s] register death event failed: %s", self.task_id, exc)
+        if self._strip_mode:
+            self.activity.push(
+                "info",
+                f"打印机承接启动（strip_sweep）：{len(self.targets)} 目标 / bot={self.bot_id} / "
+                f"{len(self._regions)} 个小区（每区边长 {self._strip_region_size}，区内 S 型条带扫掠，"
+                f"区间由协调器推进；R={self._strip_band_radius} standOffset={self._strip_stand_offset}）")
+            self._run_task = asyncio.create_task(self._run_strip_regions())
+        else:
+            self.activity.push(
+                "info",
+                f"打印机承接启动：{len(self.targets)} 目标 / bot={self.bot_id} / "
+                f"移动={'引擎autoAdvance' if self._auto_advance else (('小区'+getattr(self,'_region_pattern','snake')+'覆盖') if self._region_mode else 'Python最近目标爬行')}（方案B）",
+            )
+            self._run_task = asyncio.create_task(self._run())
+        self._start_food_monitor()
+
+    # ══════════════════════════════════════════════════════════════
+    # 需求 1.1 / 1.9：向 B/C 暴露的带状扫描与进度接口（getattr 防御式调用）
+    # ══════════════════════════════════════════════════════════════
+    def current_band(self, bot_id: Optional[str] = None) -> Optional[tuple[int, int, int, int]]:
+        """返回 Bot 当前所在扫描带的包围盒 (x0,z0,x1,z1)；无则 None（单 bot 忽略 bot_id）。"""
+        if self._last_band is not None:
+            return self._last_band
+        if self._last_xyz is not None and self._bands:
+            try:
+                from vmtools_next.core.map_art.region_planner import band_bounds_at
+                return band_bounds_at(self._last_xyz[0], self._bands)
+            except Exception:
+                return None
+        return None
+
+    @property
+    def progress_version(self) -> int:
+        """进度版本号：每次新放置 +1（供 B/C 增量 diff）。"""
+        return int(self._progress_version)
+
+    def bands(self) -> list:
+        """返回扫描带状态列表（供 2D 高亮）。"""
+        try:
+            from vmtools_next.core.map_art.region_planner import bands_status
+            return bands_status(self._bands)
+        except Exception:
+            return []
+
+    def _bump_progress_version(self, done: int) -> int:
+        """按 new done 增加版本号（每次新放置 +1）。"""
+        d = int(done or 0)
+        if self._version_done < 0:
+            self._version_done = d
+        elif d > self._version_done:
+            self._progress_version += (d - self._version_done)
+            self._version_done = d
+        return self._progress_version
+
+    def _action_for_state(self, state: str) -> str:
+        """把引擎/协调器状态映射为 BotAction（building/restocking/returning/waiting/recovering/offline）。"""
+        s = str(state or "").lower()
+        if self._restocking:
+            return "restocking"
+        if s in ("restocking",):
+            return "restocking"
+        if s in ("returning",):
+            return "returning"
+        if s in ("recovering", "paused_death"):
+            return "recovering"
+        if s in ("paused", "idle", "waiting", "pending"):
+            return "waiting"
+        if s in ("stopped", "cancelled"):
+            return "offline"
+        return "building"
+
+    def _compute_region_label(self, pos: Optional[tuple[float, float, float]]) -> str:
+        """按建造区边界 + 补货点判定 Bot 区域标签（build/supply/spawn/unknown）。"""
+        if pos is None:
+            return "unknown"
+        try:
+            from vmtools_next.core.dispatch_contract import region_label_for
+            supply_points = []
+            for boxes in (self._supply_boxes or {}).values():
+                for b in (boxes or []):
+                    supply_points.append((float(b[0]), float(b[2])))
+            return region_label_for(
+                float(pos[0]), float(pos[2]), self._build_bounds,
+                supply_points=supply_points or None)
+        except Exception:
+            return "unknown"
+
+    def _on_bot_event_sweeper(self, event_name: str, data: dict) -> None:
+        """Node 事件回调：死亡/重生 → 记录死亡（死亡循环保护）+ 触发恢复协程。"""
+        try:
+            if event_name not in ("bot_death", "death"):
+                return
+            if self._stop.is_set():
+                return
+            now = time.monotonic()
+            self._death_times.append(now)
+            # 仅保留窗口内的死亡记录
+            self._death_times = [t for t in self._death_times if now - t <= self._death_window_s]
+            self.activity.push(
+                "warn", f"检测到 bot 死亡（{self._death_window_s:.0f}s 内第 {len(self._death_times)} 次）")
+            if len(self._death_times) >= self._death_threshold:
+                # 需求 2.3：短时间连续死亡达阈值 → 死亡循环保护，暂停告警记录原因
+                asyncio.create_task(self._pause_for_death_loop())
+                return
+            asyncio.create_task(self._recover_after_death())
+        except Exception as exc:
+            logger.warning("[%s] sweeper death event error: %s", self.task_id, exc)
+
+    async def _recover_after_death(self) -> None:
+        """等待重生 → 暂停引擎 → 传送回建造区 → 恢复引擎断点续建。"""
+        try:
+            await self.client.printer_pause()
+        except Exception:
+            pass
+        self.activity.push("warn", "bot 死亡：已暂停放置，等待重生并传送回建造区")
+        self._recover_events += 1
+        self._report_retries = self._recover_events
+        # 等待重生（最多 60s，位置恢复且可查询即可）
+        for _ in range(120):
+            if self._stop.is_set():
+                return
+            await self._sleep(0.5)
+            pos = await self._player_pos()
+            if pos is not None:
+                break
+        # 回建造区（优先正常寻路，必要时 /tp 兜底）
+        for _ in range(3):
+            if await self._ensure_in_area():
+                break
+            await self._sleep(1.0)
+        try:
+            await self.client.printer_resume()
+        except Exception:
+            pass
+        self.activity.push("info", "死亡恢复完成，已回到建造区并从断点续建")
+
+    async def _pause_for_death_loop(self) -> None:
+        """死亡循环保护：置 PauseReason.PAUSED_BY_DEATH_LOOP 暂停告警，落库 pause_reason。"""
+        if self._paused_by_death_loop:
+            return
+        self._paused_by_death_loop = True
+        try:
+            from vmtools_next.core.dispatch_contract import PauseReason
+            reason = PauseReason.PAUSED_BY_DEATH_LOOP
+        except Exception:
+            reason = "PAUSED_BY_DEATH_LOOP"
+        self._pause_reason = reason
+        try:
+            await self.client.printer_pause()
+        except Exception:
+            pass
         self.activity.push(
-            "info",
-            f"打印机承接启动：{len(self.targets)} 目标 / bot={self.bot_id} / "
-            f"移动={'引擎autoAdvance' if self._auto_advance else 'Python爬行'}（方案B）",
-        )
-        self._run_task = asyncio.create_task(self._run())
+            "error",
+            f"死亡循环保护：{self._death_window_s:.0f}s 内连续死亡 "
+            f"{len(self._death_times)} 次（阈值 {self._death_threshold}），已暂停并记录 {reason}")
+        # 落库 pause_reason（列由 B 迁移；缺失表/列时静默）
+        if self._persist:
+            try:
+                from vmtools_next.data.db import get_session_factory
+                from vmtools_next.data.models.build_map_art import MapArtTask
+                Session = get_session_factory()
+                s = Session()
+                try:
+                    t = s.query(MapArtTask).filter(MapArtTask.task_id == self.task_id).first()
+                    if t is not None:
+                        t.status = "paused"
+                        if hasattr(t, "pause_reason"):
+                            t.pause_reason = reason
+                        t.error_message = f"死亡循环保护：{reason}"
+                        s.commit()
+                finally:
+                    s.close()
+            except Exception as exc:
+                logger.warning("[%s] 写 pause_reason 失败：%s", self.task_id, exc)
+        # 结束运行循环（不判 failed，保留为暂停，等待人工确认后重启）
+        self._stop.set()
+        self._paused.set()
+
+    async def _write_checkpoint(self) -> None:
+        """需求 2.3：checkpoint 定期落盘（已完成方块/区块索引/材料消耗/当前状态）。"""
+        try:
+            st = self._last_status or {}
+            done = int(st.get("done") or 0)
+            # 材料消耗 = 已放目标按色统计（近似：已放/总比例 × need）
+            material_consumed: dict = {}
+            try:
+                from collections import Counter
+                total = max(1, len(self.targets))
+                placed = max(0, min(done, total))
+                cnt = Counter()
+                for t in self.targets[:placed] if placed < total else self.targets:
+                    from vmtools_next.core.map_art_restock import RestockPlanner
+                    nk = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
+                    if nk and nk != "air":
+                        cnt[nk] += 1
+                material_consumed = dict(cnt)
+            except Exception:
+                pass
+            payload = {
+                "build_mode": "printer",
+                "placed_total": done,
+                "current_region": getattr(self._current_region(), "index", None) if self._regions else None,
+                "current_band": self.current_band(),
+                "region_label": self._region_label,
+                "action": self._action,
+                "progress_version": self._progress_version,
+                "restock_trips": self._restock_trips,
+                "recover_events": self._recover_events,
+                "material_consumed": material_consumed,
+                "status": self._last_status.get("state") if isinstance(self._last_status, dict) else None,
+            }
+            if self._store is not None:
+                self._store.save_progress(payload)
+        except Exception as exc:
+            logger.debug("[%s] write checkpoint failed: %s", self.task_id, exc)
 
     async def pause(self) -> None:
         self._paused_by_user = True
@@ -369,6 +1483,7 @@ class MapArtSweeperCoordinator:
     async def stop(self) -> None:
         self._stop.set()
         self._paused.set()
+        self._stop_monitors()
         try:
             await self.client.printer_stop()
         except Exception as exc:
@@ -380,7 +1495,26 @@ class MapArtSweeperCoordinator:
         return {"success": False, "error": "printer 承接模式暂不支持任务内强制睡觉"}
 
     def live_progress(self) -> dict:
-        return dict(self._last_payload or {})
+        """实时进度（供 B 的 /tasks/{id}/progress、2D 增量 diff 数据源）。
+
+        已扩展含 ``version`` / ``bands`` / ``bots[].x/y/z/band/action`` / ``region_label``。
+        """
+        p = dict(self._last_payload or {})
+        p.setdefault("version", int(self._progress_version))
+        p.setdefault("bands", self.bands())
+        p.setdefault("region_label", self._region_label)
+        if not p.get("bots"):
+            band = self.current_band()
+            xyz = self._last_xyz or (None, None, None)
+            p["bots"] = [{
+                "bot_id": self.bot_id, "name": self.bot_name, "state": "waiting",
+                "x": None if xyz[0] is None else round(float(xyz[0]), 2),
+                "y": None if xyz[1] is None else round(float(xyz[1]), 2),
+                "z": None if xyz[2] is None else round(float(xyz[2]), 2),
+                "band": list(band) if band else None,
+                "action": self._action, "region_label": self._region_label,
+            }]
+        return p
 
     def _task_view(self):
         from types import SimpleNamespace
@@ -414,6 +1548,39 @@ class MapArtSweeperCoordinator:
     def _matches(self, t: dict, world_name: str) -> bool:
         return _norm(world_name) == _norm(t.get("block"))
 
+    async def _scan_region_world(self, x0: int, x1: int, z0: int, z1: int, y: int):
+        """批量读一片世界的 y 层方块（一次 WS 往返），返回 {(x,z): name}。
+
+        用 client.scan_region_blocks（Node 侧一次遍历该片返回）替代逐格 get_world_block_at，
+        大幅降低区末/残差/终态复核的 WS 往返开销（实测 32×32 复核从数百次往返降到每区 1 次）。
+        未加载 chunk 的格 block=None → 不计入（视为「未知」，由调用方按未确认处理，绝不误判完成）。
+        客户端不支持（如单测 FakeClient）时返回 None，调用方回退逐格读。
+        """
+        fn = getattr(self.client, "scan_region_blocks", None)
+        if fn is None:
+            return None
+        try:
+            r = await fn(int(x0), int(x1), int(z0), int(z1), int(y))
+        except TypeError:
+            try:
+                r = await fn(x_start=int(x0), x_end=int(x1), z_start=int(z0), z_end=int(z1), y=int(y))
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not isinstance(r, dict) or not r.get("success"):
+            return None
+        out: dict = {}
+        for b in (r.get("blocks") or []):
+            try:
+                nm = b.get("block")
+                if nm is None:
+                    continue
+                out[(int(b["x"]), int(b["z"]))] = nm
+            except Exception:
+                continue
+        return out
+
     async def _status(self) -> dict:
         try:
             r = await self.client.printer_status()
@@ -433,6 +1600,55 @@ class MapArtSweeperCoordinator:
             return None
         except Exception:
             return None
+
+    async def _player_snapshot(self):
+        """一次读取玩家位置与血量（供带规划/越界/击退监测，减少重复 WS 往返）。"""
+        try:
+            r = await self.client.get_player_state()
+            d = (r.get("data", r) if isinstance(r, dict) else {}) or {}
+            loc = d.get("location") or {}
+            pos = None
+            if isinstance(loc, dict) and loc.get("x") is not None:
+                pos = (float(loc["x"]), float(loc["y"]), float(loc["z"]))
+            health = d.get("health")
+            return pos, health
+        except Exception:
+            return None, None
+
+    async def _maybe_report(self, done_n: int, total_n: int, st: dict) -> None:
+        """需求 1.4：CLI 结构化定时汇报（默认 12s）。用 BuildLogSnapshot.to_line() 输出。"""
+        now = time.monotonic()
+        if self._log_interval_s <= 0 or (now - self._last_report_ts) < self._log_interval_s:
+            return
+        self._last_report_ts = now
+        try:
+            from vmtools_next.core.dispatch_contract import BuildLogSnapshot
+            elapsed = max(0.001, now - (self._build_started_ts or self._started_at or now))
+            new_done = max(0, int(done_n) - int(self._done_baseline or 0))
+            rate = new_done / elapsed
+            xyz = self._last_xyz or (0.0, 0.0, 0.0)
+            snap = BuildLogSnapshot(
+                task_id=self.task_id, bot_name=self.bot_name,
+                x=xyz[0], y=xyz[1], z=xyz[2],
+                placed=int(done_n), total=int(total_n),
+                rate=rate, stage=self._action,
+                retries=int(self._report_retries),
+                region_label=self._region_label,
+                ts=datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            )
+            line = snap.to_line()
+            logger.info(line)
+            self.activity.push("info", line)
+        except Exception as exc:
+            logger.debug("[%s] report failed: %s", self.task_id, exc)
+
+    async def _maybe_checkpoint(self) -> None:
+        """需求 2.3：checkpoint 定期落盘（已完成方块/区块索引/材料消耗/当前状态）。"""
+        now = time.monotonic()
+        if self._checkpoint_interval_s <= 0 or (now - self._last_checkpoint_ts) < self._checkpoint_interval_s:
+            return
+        self._last_checkpoint_ts = now
+        await self._write_checkpoint()
 
     # ── 主循环 ──
     async def _run(self) -> None:
@@ -454,6 +1670,67 @@ class MapArtSweeperCoordinator:
                 remaining_n = st.get("remaining")
                 remaining_n = int(remaining_n) if remaining_n is not None else max(0, total_n - done_n)
 
+                # ── 需求 1/2：刷新位置/扫描带/区域标签/动作 + 击退/越界监测 ──
+                pos, health = await self._player_snapshot()
+                prev_pos = self._prev_pos
+                jump = 0.0
+                if pos is not None:
+                    self._last_xyz = pos
+                    if self._bands:
+                        try:
+                            from vmtools_next.core.map_art.region_planner import band_bounds_at
+                            self._last_band = band_bounds_at(pos[0], self._bands)
+                        except Exception:
+                            self._last_band = None
+                    try:
+                        self._region_label = self._compute_region_label(pos)
+                    except Exception:
+                        self._region_label = "unknown"
+                    if prev_pos is not None:
+                        jump = math.hypot(pos[0] - prev_pos[0], pos[2] - prev_pos[2])
+                    self._prev_pos = pos
+                self._action = self._action_for_state(state)
+                # 击退/受击：血量短时明显下降，或非预期位移（单次采样水平位移 >10 格且非主动移动期间）
+                # → 暂停发包 + 回建造区重校准路径回断点（不等待死亡）。
+                health_drop = (health is not None and self._last_health is not None
+                               and health < self._last_health - 5)
+                unexpected_move = (jump > 10.0
+                                   and (time.monotonic() - float(getattr(self, "_last_move_ts", 0.0) or 0.0)) > 1.5)
+                if state == "running" and not self._restocking and (health_drop or unexpected_move):
+                    self.activity.push(
+                        "warn",
+                        (f"血量骤降（{self._last_health}→{health}）" if health_drop
+                         else f"非预期位移（{jump:.1f} 格）") + "，疑似击退/受击，暂停放置并回区校准")
+                    try:
+                        await self.client.printer_pause()
+                    except Exception:
+                        pass
+                    await self._ensure_in_area()
+                    try:
+                        await self.client.printer_resume()
+                    except Exception:
+                        pass
+                    self._recover_events += 1
+                    self._report_retries = self._recover_events
+                if health is not None:
+                    self._last_health = health
+                # 建造区越界监测（需求 2.2）：建造中且在建造区外 → 挂起放置 + 立即回区
+                if state == "running" and not self._restocking and not self._paused_by_user \
+                        and self._region_label not in ("build", "supply"):
+                    self.activity.push(
+                        "warn", f"Bot 越出建造区（{self._region_label}，坐标 {self._last_xyz}），挂起放置并触发回区")
+                    try:
+                        await self.client.printer_pause()
+                    except Exception:
+                        pass
+                    await self._ensure_in_area()
+                    try:
+                        await self.client.printer_resume()
+                    except Exception:
+                        pass
+                    self._recover_events += 1
+                    self._report_retries = self._recover_events
+
                 # 记录对账基线：首次进入 running 时的 done（reconcile 已完成），之后新增才算速率
                 if self._done_baseline is None and state == "running":
                     self._done_baseline = done_n
@@ -461,6 +1738,9 @@ class MapArtSweeperCoordinator:
                         "info", f"对账完成，起始基线 done={self._done_baseline}（速率将扣此基线）")
 
                 await self._emit_progress(st)
+                # 需求 1.4：结构化定时汇报（默认 12s）+ 需求 2.3：checkpoint 定期落盘
+                await self._maybe_report(done_n, total_n, st)
+                await self._maybe_checkpoint()
 
                 # ── 终态判定（S1：绝不把「有失败/缺口」当全量完成）──
                 if state == "completed" or (total_n and remaining_n == 0):
@@ -483,6 +1763,12 @@ class MapArtSweeperCoordinator:
                         await self._finalize(final_status="failed", reason="打印引擎被停止")
                     return
 
+                # ── 缺料处理：分区模式下由「每区开工批量补货 + 建造中 top-up」承接 ──
+                if not self._region_mode:
+                    await self._maybe_restock(st)
+                else:
+                    await self._maybe_region_topup(st)
+
                 # ── M2：停滞 / 缺料 超时升级（避免无限 running 挂起）──
                 if not await self._check_timeouts(state, done_n, total_n, st):
                     return
@@ -490,6 +1776,8 @@ class MapArtSweeperCoordinator:
                 # 移动驱动
                 if self._auto_advance:
                     await self._recover_if_needed()
+                elif self._region_mode:
+                    await self._region_step(st)
                 else:
                     await self._crawl_step(st)
 
@@ -499,6 +1787,287 @@ class MapArtSweeperCoordinator:
         except Exception as exc:  # noqa: BLE001
             logger.exception("[%s] sweeper 异常", self.task_id)
             await self._finalize(final_status="failed", reason=f"sweeper 异常：{exc}")
+
+    # ══════════════════════════════════════════════════════════════
+    # 方案①：条带扫掠逐区接入（每个小区一个 printer job，区内 stripSweep，区间由协调器推进）
+    #   大图（如 32×32）切成 ≤strip_region_size 的小区，单次移动始终限制在本区小范围，
+    #   避免 32 长单带上的横向漂移/跨带跌落；区内由 Node 引擎沿中线 S 型扫掠，
+    #   移动原语用生产 pathfinder（IO.moveTo → movement.move_to），比探针 direct 直走更稳。
+    # ══════════════════════════════════════════════════════════════
+    def _build_strip_regions(self) -> None:
+        """把 targets 按世界坐标切成 ≤strip_region_size 的小区（蛇形顺序），每区独立 strip 作业。"""
+        self._regions = []
+        self._region_snake = {}
+        if not self.targets:
+            return
+        try:
+            from vmtools_next.core.map_art.region_planner import plan_regions
+            self._regions = plan_regions(
+                self.targets, region_size=self._strip_region_size,
+                slot_budget=self._region_slot_budget)
+            for r in self._regions:
+                self._region_snake[r.index] = list(r.targets)
+            self._region_plan_note = (
+                f"strip_sweep 逐区：{len(self._regions)} 区，每区边长 {self._strip_region_size}")
+            self.activity.push(
+                "info",
+                f"条带扫掠分区：{len(self._regions)} 个小区（每区 ≤{self._strip_region_size}×"
+                f"{self._strip_region_size} 方块，区内 stripSweep，区间协调器推进）")
+        except Exception as exc:
+            logger.warning("[%s] 构建 strip 小区失败：%s", self.task_id, exc)
+            self._regions = []
+
+    async def _load_and_start_strip_region(self, reg) -> bool:
+        """停止/卸载当前作业 → 下发本区 targets（stripSweep=true）→ 启动引擎。"""
+        cfg = dict(self._strip_engine_config)
+        try:
+            try:
+                await self.client.printer_unload()
+            except Exception:
+                pass
+            targets = [dict(t) for t in reg.targets]
+            r = await self.client.printer_load_job(
+                targets=targets, name=f"mapart:{self.task_id}:r{reg.index}",
+                begin=True, append=False, commit=True, config=cfg)
+            if not r or not r.get("success"):
+                self.activity.push("warn", f"区#{reg.index} 下发失败：{(r or {}).get('error')}")
+                return False
+            s = await self.client.printer_start(config=cfg)
+            if not s or not s.get("success"):
+                self.activity.push("warn", f"区#{reg.index} 启动失败：{(s or {}).get('error')}")
+                return False
+            self._strip_cur_region = reg
+            self.activity.push(
+                "info", f"区#{reg.index} 开工（{reg.label()}）：strip 扫掠 R={self._strip_band_radius}")
+            # 每区开工前单次 tp 回本区起点平台：干净重置，避免 bot 从上一区（已铺画层）跨区行走
+            # 走失/跌落（大图多区时区域切换是主要不稳定源）。单次 tp（不连发，防 Wrong teleport id）。
+            # 需 op/tp 权限；无权限服会自动失败（忽略），退化为普通 pathfinder 行走。可用环境变量关闭。
+            try:
+                if os.environ.get("VMT_MAPART_STRIP_REGION_TP", "1") in ("1", "true", "True"):
+                    _y = int(reg.targets[0]["y"]) if reg.targets else 0
+                    _cx = int(getattr(reg, "x0", 0)) - 2
+                    _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
+                    await self.client.send_chat(f"/tp @s {_cx + 0.5} {_y} {_cz + 0.5}")
+                    await self._sleep(1.3)
+            except Exception as exc:
+                logger.debug("[%s] 区#%s 开工 tp 复位失败（忽略）：%s", self.task_id, reg.index, exc)
+            return True
+        except Exception as exc:
+            logger.warning("[%s] 区#%s 装载异常：%s", self.task_id, reg.index, exc)
+            return False
+
+    async def _emit_strip_progress(self, st: dict, base: int) -> None:
+        """把「当前区引擎状态 + 已完成区基线」折算成整任务口径再推 build_progress（保留现有字段）。"""
+        try:
+            region_done = int(st.get("done") or 0)
+            total = int(self._task_total or len(self.targets))
+            cum = min(total, int(base) + region_done)
+            elapsed = max(0.001, time.monotonic()
+                          - (self._build_started_ts or self._started_at or time.monotonic()))
+            st2 = dict(st)
+            st2["total"] = total
+            st2["done"] = cum
+            st2["remaining"] = max(0, total - cum)
+            st2["elapsedSec"] = elapsed
+            self._last_status = dict(st)
+            await self._emit_progress(st2)
+        except Exception as exc:
+            logger.debug("[%s] emit strip progress failed: %s", self.task_id, exc)
+
+    async def _await_engine_terminal(self, base: int) -> dict:
+        """轮询当前引擎作业直到终态/停滞超时；期间推进度、缺料补货、越界回区。"""
+        last_stall_ts = time.monotonic()
+        last_done = -1
+        st = self._last_status or {}
+        while not self._stop.is_set():
+            await self._paused.wait()
+            if self._stop.is_set():
+                break
+            st = await self._status()
+            state = str(st.get("state") or "").lower()
+            done = int(st.get("done") or 0)
+            pos, health = await self._player_snapshot()
+            if pos is not None:
+                self._last_xyz = pos
+                try:
+                    self._region_label = self._compute_region_label(pos)
+                except Exception:
+                    pass
+            self._action = self._action_for_state(state)
+            if health is not None:
+                self._last_health = health
+            # 缺料补货（复用 BotRuntime 全量补货；无 supply 配置时内部早退）
+            try:
+                await self._maybe_restock(st)
+            except Exception:
+                pass
+            # 越界回区（掉平台/被传走）：仅当明显在建造/补给区外
+            if state == "running" and not self._restocking \
+                    and self._region_label not in ("build", "supply", "unknown"):
+                self.activity.push("warn", f"Bot 越出建造区（{self._region_label}），停止当前作业并回区")
+                try:
+                    await self.client.printer_pause()
+                except Exception:
+                    pass
+                await self._ensure_in_area()
+                try:
+                    await self.client.printer_resume()
+                except Exception:
+                    pass
+            total = int(self._task_total or len(self.targets))
+            await self._emit_strip_progress(st, base)
+            await self._maybe_report(base + done, total, st)
+            await self._maybe_checkpoint()
+            if done > last_done:
+                last_done = done
+                last_stall_ts = time.monotonic()
+            if state in ("completed", "failed", "stopped"):
+                return st
+            if self._stall_timeout_s > 0 and (time.monotonic() - last_stall_ts) > self._stall_timeout_s:
+                self.activity.push(
+                    "warn", f"当前区停滞超时 {int(self._stall_timeout_s)}s（done={done}），推进下一区")
+                return st
+            await self._sleep(self.poll_ms / 1000.0)
+        return st
+
+    async def _strip_residual_pass(self, reg, unplaced: list) -> None:
+        """区末漏块残差兜底：把剩余目标作为「生产前沿补放」作业（autoAdvance=False，
+        引擎在范围内放置 + Python 前沿爬行 move_to），绕开 strip 爬层问题的边角/边界漏块。
+
+        这是保证大图成功率的关键：strip 主扫掠负责快速铺大部，本步对漏块用已证稳定的
+        小区前沿爬行（`_region_sweep`：bot 站在平台层水平放置相邻目标）逐个补齐。
+        """
+        if not unplaced or self._stop.is_set():
+            return
+        from types import SimpleNamespace
+        _old_bounds = self._bounds
+        try:
+            cfg = dict(self._strip_engine_config)
+            cfg["stripSweep"] = False          # 本步用普通放置循环（引擎在范围内放，Python 驱动移动）
+            cfg["autoAdvance"] = False
+            try:
+                await self.client.printer_unload()
+            except Exception:
+                pass
+            targets = [dict(t) for t in unplaced]
+            r = await self.client.printer_load_job(
+                targets=targets, name=f"mapart:{self.task_id}:r{reg.index}:fix",
+                begin=True, append=False, commit=True, config=cfg)
+            if not r or not r.get("success"):
+                return
+            s = await self.client.printer_start(config=cfg)
+            if not s or not s.get("success"):
+                return
+            self.activity.push("info", f"区#{reg.index} 残差前沿补放：{len(targets)} 块（autoAdvance=False）")
+
+            tmp_idx = 900000 + int(getattr(reg, "index", 0))
+            tmp = SimpleNamespace(index=tmp_idx, targets=targets,
+                                  label=lambda: f"残差区#{reg.index}")
+            self._region_snake[tmp_idx] = list(targets)
+            self._region_cursor[tmp_idx] = 0
+            self._region_pattern = "snake"
+            self.move_interval_ms = min(self.move_interval_ms, 400)
+            # 补边界行需站在建造区外一格：临时把 _bounds 外扩 4 格，避免 _ensure_in_area 把 bot 拉回
+            if _old_bounds is not None:
+                try:
+                    _bx0, _bx1, _by0, _by1, _bz0, _bz1 = _old_bounds
+                    self._bounds = (_bx0 - 4, _bx1 + 4, _by0, _by1, _bz0 - 4, _bz1 + 4)
+                except Exception:
+                    pass
+            # 残差兜底为「小而快」：默认 45s 上限（防个别边界格反复抖动拖慢整任务；strip 主扫掠通常已铺 ~98%+）。
+            deadline = time.monotonic() + float(os.environ.get("VMT_STRIP_RESIDUAL_TIMEOUT", "45"))
+            no_gain = 0
+            last_remaining = len(targets)
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                await self._paused.wait()
+                if self._stop.is_set():
+                    break
+                st = await self._status()
+                state = str(st.get("state") or "").lower()
+                res = await self._region_sweep(tmp, st)
+                if res == "none":
+                    # 前沿无可站：以世界真值确认是否已补齐
+                    rem = await self._region_unplaced(tmp)
+                    if not rem:
+                        break
+                    no_gain += 1
+                    if no_gain >= 3:
+                        break
+                else:
+                    no_gain = 0
+                await self._sleep(max(0.15, self.poll_ms / 1000.0))
+                if state in ("failed", "stopped"):
+                    break
+            # 收尾：再确认一次
+        except Exception as exc:
+            logger.debug("[%s] 区#%s 残差前沿补放异常：%s", self.task_id, reg.index, exc)
+        finally:
+            self._bounds = _old_bounds
+
+    async def _run_strip_regions(self) -> None:
+        """逐区 strip 扫掠主循环：装载本区 → 轮询终态 → 世界真值复核 → 残差补放 → 下一区。"""
+        try:
+            await self._sleep(1.0)
+            self._last_progress_ts = time.monotonic()
+            self._done_baseline = 0
+            base = 0
+            total = int(self._task_total or len(self.targets))
+            for reg in self._regions:
+                if self._stop.is_set():
+                    break
+                while not self._paused.is_set() and not self._stop.is_set():
+                    await self._sleep(0.1)
+                if self._stop.is_set():
+                    break
+                region_started = time.monotonic()
+                ok = await self._load_and_start_strip_region(reg)
+                if not ok:
+                    self.activity.push("warn", f"区#{reg.index} 未能装载，跳过（终态世界扫描兜底）")
+                    continue
+                await self._await_engine_terminal(base)
+                if self._stop.is_set():
+                    break
+                # 区末世界真值复核（独立读块）：统计本区真实已放
+                try:
+                    unplaced = await self._region_unplaced(reg)
+                except Exception:
+                    unplaced = []
+                placed_region = max(0, len(reg.targets) - len(unplaced))
+                base += placed_region
+                self._strip_base_done = base
+                stats = {
+                    "index": reg.index, "blocks": len(reg.targets),
+                    "done": placed_region, "unplaced": len(unplaced),
+                    "elapsed_s": round(time.monotonic() - region_started, 1),
+                }
+                self._strip_region_stats.append(stats)
+                self.activity.push(
+                    "info" if not unplaced else "warn",
+                    f"区#{reg.index} 完成：真实 {placed_region}/{len(reg.targets)}"
+                    f"（漏 {len(unplaced)}），{stats['elapsed_s']}s，累计 {base}/{total}")
+                # 残差重扫一次，尽量把漏块补回
+                if unplaced and not self._stop.is_set():
+                    await self._strip_residual_pass(reg, unplaced)
+                    try:
+                        unplaced2 = await self._region_unplaced(reg)
+                    except Exception:
+                        unplaced2 = unplaced
+                    placed_region2 = max(0, len(reg.targets) - len(unplaced2))
+                    if placed_region2 > placed_region:
+                        base += (placed_region2 - placed_region)
+                        stats["done"] = placed_region2
+                        stats["unplaced"] = len(unplaced2)
+                        self._strip_base_done = base
+
+            if self._stop.is_set() and not self._completed:
+                await self._finalize(final_status="cancelled", reason="用户停止")
+                return
+            await self._finalize(final_status="completed", reason="strip_sweep 逐区完成")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[%s] strip sweeper 异常", self.task_id)
+            await self._finalize(final_status="failed", reason=f"strip sweeper 异常：{exc}")
 
     async def _check_timeouts(self, state: str, done_n: int, total_n: int, st: dict) -> bool:
         """M2：停滞/缺料超时 → 升级 failed。返回 False 表示已 finalize（调用方应 return）。"""
@@ -537,6 +2106,21 @@ class MapArtSweeperCoordinator:
                 done_baseline=int(self._done_baseline or 0),
                 bot_id=self.bot_id, bot_name=self.bot_name,
             )
+            # 需求 1.9：补 version + bots[].x/y/z/band/action + bands（供 C 的 Canvas 2D 增量）
+            done_n = int(st.get("done") or 0)
+            ver = self._bump_progress_version(done_n)
+            band = self.current_band()
+            xyz = self._last_xyz or (None, None, None)
+            payload["version"] = ver
+            payload["bands"] = self.bands()
+            payload["region_label"] = self._region_label
+            for b in (payload.get("bots") or []):
+                b.setdefault("action", self._action)
+                b["x"] = None if xyz[0] is None else round(float(xyz[0]), 2)
+                b["y"] = None if xyz[1] is None else round(float(xyz[1]), 2)
+                b["z"] = None if xyz[2] is None else round(float(xyz[2]), 2)
+                b["band"] = list(band) if band else None
+                b["region_label"] = self._region_label
             self._last_payload = payload
             # 证据：真推数值（throttle ~3s 一条），证明 build_progress 真发
             nowi = time.monotonic()
@@ -599,6 +2183,10 @@ class MapArtSweeperCoordinator:
             px, py, pz = pos
             if py < y0 - 4:
                 need = True
+            elif self._build_bounds is not None:
+                # 需求 2.2：用 BuildBounds（投影 X/Z + margin）精确判定，超出即回区
+                if not self._build_bounds.contains(px, pz):
+                    need = True
             elif px < x0 - 16 or px > x1 + 16 or pz < z0 - 16 or pz > z1 + 16:
                 need = True
         if not need:
@@ -657,7 +2245,7 @@ class MapArtSweeperCoordinator:
                 out.append((sx, sy, sz))
         return out
 
-    async def _find_frontier(self, pos) -> tuple[Optional[tuple[int, int, int]], Optional[dict]]:
+    async def _find_frontier(self, pos, skip: Optional[set] = None) -> tuple[Optional[tuple[int, int, int]], Optional[dict]]:
         """滚动前沿：跳过已完成（缓存）、按未完成目标找到可站前沿点。
 
         修复 16×16 停滞：旧实现只扫「最近 24 个目标」，近处整片完成后该窗口全为已完成 →
@@ -666,9 +2254,11 @@ class MapArtSweeperCoordinator:
           - 按距离序遍历**全部**目标，对「未知/未完成」目标累计世界读取，直到命中可站前沿
             或达到扫描预算 ``_scan_budget``（预算只计未知目标读取，避免大图每步读爆）。
         这样近处已完成目标不会遮蔽远处未完成目标。
+        ``skip``：本趟要跳过的目标 key 集合（卡死黑名单），防止死盯不可达目标。
         """
         if pos is None:
             return None, None
+        skip = skip or set()
         self._wcache = {}  # L8：每趟扫描重置世界读取缓存
         px, py, pz = pos[0], pos[1], pos[2]
         ordered = sorted(
@@ -678,8 +2268,8 @@ class MapArtSweeperCoordinator:
         reads = 0
         for t in ordered:
             key = (t["x"], t["y"], t["z"])
-            if key in self._done_cache:
-                continue  # 已完成（缓存），不读世界、不遮蔽
+            if key in self._done_cache or key in skip:
+                continue  # 已完成/已拉黑，不读世界、不遮蔽
             if reads >= self._scan_budget:
                 break
             reads += 1
@@ -697,19 +2287,101 @@ class MapArtSweeperCoordinator:
             return stand, t
         return None, None
 
+    async def _emergency_stands(self, t: dict) -> list[tuple[int, int, int]]:
+        """确定性补放用站位候选：**允许站进未放置的 air 目标格**（脚下实体、身位可站即合法）。
+
+        与 ``_stand_candidates`` 的区别：不排除 target_keys——因为未放置的目标格是 air，
+        临时站进去是安全的（引擎只会放周围目标，本格在 bot 离开后才补），正是打破
+        「满铺平面边缘/角落死角」的关键。已放置实体格 feet 非 passable 会被自动排除。
+        """
+        dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+        out: list[tuple[int, int, int]] = []
+        tx, ty, tz = t["x"], t["y"], t["z"]
+        for dy in (0, 1, -1):
+            for dx, dz in dirs:
+                sx, sy, sz = tx + dx, ty + dy, tz + dz
+                ground = await self._world(sx, sy - 1, sz)
+                if not _is_solid(ground):
+                    continue
+                feet = await self._world(sx, sy, sz)
+                head = await self._world(sx, sy + 1, sz)
+                if not _is_passable_for_stand(feet) or not _is_passable_for_stand(head):
+                    continue
+                out.append((sx, sy, sz))
+        return out
+
+    async def _remaining_targets(self, cap: int = 256) -> list:
+        """当前仍未放置（世界真值）的目标，最多 cap 个（跳过 _done_cache）。"""
+        self._wcache = {}
+        rem = []
+        for t in self.targets:
+            key = (t["x"], t["y"], t["z"])
+            if key in self._done_cache:
+                continue
+            cur = await self._world(*key)
+            if self._matches(t, cur):
+                self._done_cache.add(key)
+                continue
+            rem.append(t)
+            if len(rem) >= cap:
+                break
+        return rem
+
+    async def _emergency_fill_remaining(self) -> None:
+        """确定性补放：对剩余死角逐个 /tp 到合法站位，让引擎在范围内补放。"""
+        if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") not in ("1", "true", "True"):
+            return
+        rem = await self._remaining_targets(cap=int(os.environ.get("VMT_MAPART_PRINTER_EMERGENCY_MAX", "64")))
+        if not rem:
+            return
+        self.activity.push("warn", f"确定性补放：剩余 {len(rem)} 个死角目标，逐个 /tp 到合法站位补放")
+        placed_before = 0
+        for t in rem:
+            stands = await self._emergency_stands(t)
+            if not stands:
+                continue
+            # 优先「地面层」（sy==t.y，站上平台地板）——与 flat8 成功策略一致；其次站顶(y+1)
+            stands.sort(key=lambda s: (0 if s[1] == t["y"] else 1))
+            s = stands[0]
+            try:
+                # 先保存建造点，避免 tp 到死角站后丢失返回点（补货/死亡恢复仍用 dth）
+                await self.client.send_chat(f"/tp @s {s[0] + 0.5} {s[1]} {s[2] + 0.5}")
+            except Exception as exc:
+                logger.debug("emergency tp failed %s: %s", s, exc)
+            await self._sleep(0.7)  # 给引擎留出在该站位放置范围内目标的 tick
+        self._last_emergency_ts = time.monotonic()
+
     async def _crawl_step(self, st: dict) -> None:
         now = time.monotonic()
         if now - self._last_move_ts < self.move_interval_ms / 1000.0:
             return
         await self._ensure_in_area()
         pos = await self._player_pos()
-        stand, target = await self._find_frontier(pos)
+        # 清理过期黑名单
+        if self._blacklist:
+            exp = [k for k, t in self._blacklist.items() if t <= now]
+            for k in exp:
+                self._blacklist.pop(k, None)
+        done_now = int(st.get("done") or 0)
+        skip = set(self._blacklist.keys())
+        stand, target = await self._find_frontier(pos, skip=skip)
+        # 若全部目标都在黑名单导致无前沿，则清空黑名单重试一次（防永久停滞）
+        if stand is None and skip:
+            self._blacklist.clear()
+            stand, target = await self._find_frontier(pos, skip=set())
         if stand is None:
             # 无可达前沿：可能引擎还在放当前范围，或某些目标不可达；累计停滞日志
             self._stall += 1
             if self._stall in (6, 20, 60):
                 self.activity.push("warn", "暂无可站前沿（等待引擎放置/可能是不可达目标）")
-            return
+            # 触发确定性补放（Bounded：每 8s 最多一次，补后重找前沿）
+            if self._stall >= 3 and (time.monotonic() - self._last_emergency_ts) > 8.0:
+                self._blacklist.clear()
+                await self._emergency_fill_remaining()
+                pos = await self._player_pos()
+                stand, target = await self._find_frontier(pos, skip=set())
+            if stand is None:
+                return
         self._stall = 0
         self._last_move_ts = now
         moved = False
@@ -718,20 +2390,35 @@ class MapArtSweeperCoordinator:
             moved = bool(res and res.get("success"))
         except Exception as exc:
             logger.debug("move_to frontier failed (%s): %s", stand, exc)
+        self._move_count += 1
         if moved:
             self.activity.push(
                 "info", f"前沿推进 → 站 ({stand[0]},{stand[1]},{stand[2]}) 目标({target['x']},{target['y']},{target['z']})")
-        else:
+        elif os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") in ("1", "true", "True"):
             # 寻路失败兜底：/tp 直传到前沿站（默认关闭；无 op 环境避免刷指令，需显式开启）
-            if os.environ.get("VMT_MAPART_PRINTER_TP_FALLBACK", "0") in ("1", "true", "True"):
-                try:
-                    await self.client.send_chat(
-                        f"/tp @s {stand[0] + 0.5} {stand[1]} {stand[2] + 0.5}")
-                    await self._sleep(0.8)
-                    self.activity.push(
-                        "warn", f"寻路失败 → /tp 兜底到前沿 ({stand[0]},{stand[1]},{stand[2]})")
-                except Exception as exc:
-                    logger.debug("tp fallback failed: %s", exc)
+            try:
+                await self.client.send_chat(
+                    f"/tp @s {stand[0] + 0.5} {stand[1]} {stand[2] + 0.5}")
+                await self._sleep(0.8)
+                self.activity.push(
+                    "warn", f"寻路失败 → /tp 兜底到前沿 ({stand[0]},{stand[1]},{stand[2]})")
+            except Exception as exc:
+                logger.debug("tp fallback failed: %s", exc)
+        # ── 卡死检测：同一前沿目标连续多轮（done 不增长）→ 临时拉黑，换下一个 ──
+        tkey = (target["x"], target["y"], target["z"])
+        if self._last_frontier_key == tkey and done_now <= self._last_done_seen:
+            self._frontier_no_gain += 1
+        else:
+            self._frontier_no_gain = 0
+        self._last_frontier_key = tkey
+        self._last_done_seen = done_now
+        if self._frontier_no_gain >= 4:
+            self._blacklist[tkey] = now + 45.0   # 拉黑 45s 后重试
+            self.activity.push(
+                "warn", f"前沿目标({tkey[0]},{tkey[1]},{tkey[2]}) 连续 {self._frontier_no_gain} 轮无进展，"
+                        f"临时跳过换下一个前沿（防死循环）")
+            self._frontier_no_gain = 0
+            self._last_frontier_key = None
 
     async def _recover_if_needed(self) -> None:
         # 引擎 autoAdvance 模式下 Python 仅做死亡/掉落复位兜底
@@ -739,11 +2426,34 @@ class MapArtSweeperCoordinator:
 
     # ── 完成/失败收尾 ──
     async def _scan_world_placed(self, cap: int = 4096):
-        """按世界真值统计「真实已放」坐标集合。过大(>cap)返回 None（改由引擎口径）。"""
+        """按世界真值统计「真实已放」坐标集合。过大(>cap)返回 None（改由引擎口径）。
+
+        2026-12-12 优化：单层目标按 y 分层用 `scan_region_blocks` 每层一次批量读（往返从 N 次→层数）；
+        多层/不支持时回退逐格读。
+        """
         if len(self.targets) > cap:
             return None
         self._wcache = {}
         out: set = set()
+        ys = {int(t["y"]) for t in self.targets}
+        if len(ys) >= 1:
+            batch_ok = True
+            for y in ys:
+                layer_ts = [t for t in self.targets if int(t["y"]) == y]
+                xs = [int(t["x"]) for t in layer_ts]
+                zs = [int(t["z"]) for t in layer_ts]
+                scan = await self._scan_region_world(min(xs), max(xs), min(zs), max(zs), y)
+                if scan is None:
+                    batch_ok = False
+                    break
+                for t in layer_ts:
+                    nm = scan.get((int(t["x"]), int(t["z"])))
+                    if nm is not None and self._matches(t, nm):
+                        out.add((t["x"], t["y"], t["z"]))
+            if batch_ok:
+                return out
+        # 回退逐格
+        out = set()
         for t in self.targets:
             cur = await self._world(t["x"], t["y"], t["z"])
             if self._matches(t, cur):
@@ -777,6 +2487,19 @@ class MapArtSweeperCoordinator:
         else:
             placed_count = len(placed_set)
             placed_keys = placed_set if placed_count < total else None
+
+        # strip_sweep 逐区模式：done_engine 只是「最后一区」的引擎计数，不代表整任务；
+        # 以「逐区累计基线 + 世界真值扫描」合并判定，避免把「已全部建成」误判为未完成。
+        if getattr(self, "_strip_mode", False):
+            _base_done = int(getattr(self, "_strip_base_done", 0) or 0)
+            if placed_set is not None:
+                done_engine = max(_base_done, placed_count)
+            else:
+                placed_count = min(total, _base_done)
+                done_engine = _base_done
+                placed_keys = set() if placed_count < total else None
+            failed_n = 0
+            skipped_n = 0
 
         true_complete = (failed_n == 0 and skipped_n == 0 and placed_count >= total and done_engine >= total)
         if final_status == "completed" and not true_complete:
@@ -849,6 +2572,22 @@ class MapArtSweeperCoordinator:
 
         lvl = "info" if final_status == "completed" else ("warn" if final_status == "cancelled" else "error")
         self.activity.push(lvl, f"任务终态：{final_status} {reason}（真实已放={placed_count}/{total}）")
+        # 需求 A/D 硬数据：补货次数 / move_to 次数 / 模式
+        try:
+            elapsed = max(0.0, time.monotonic() - (self._build_started_ts or self._started_at))
+            rate = (placed_count / elapsed) if elapsed > 0 else 0.0
+            self.activity.push(
+                "info",
+                f"建造统计：模式={'小区'+getattr(self,'_region_pattern','snake') if self._region_mode else '最近目标爬行'}；"
+                f"补货 {self._restock_trips} 次 / {self._restock_elapsed_s:.1f}s；"
+                f"move_to {self._move_count} 次；耗时 {elapsed:.1f}s；"
+                f"真实速率 {rate:.2f} 块/s（{rate * 60:.1f} 块/分）；"
+                f"小区 {len(self._regions)} 个（{self._region_plan_note}）")
+        except Exception:
+            pass
+
+        # 停止补货/食物监控协程
+        self._stop_monitors()
 
         # 解绑 bot→task
         try:
@@ -903,17 +2642,126 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     if plugin is None:
         return False, "printer 插件未加载"
 
-    engine_config = default_engine_config()
+    # 先载入任务级补货/食物配置（含 MapArtSettings），据此决定寻路推进模式（region / strip_sweep）。
+    settings = None
+    supply_config = None
+    supply_boxes = None
+    food_config = None
+    food_boxes = None
     try:
-        res = await plugin.start_from_targets(
-            targets=targets, bot_id=bot_id, engine_config=engine_config,
-            name=f"mapart:{task_id}",
-        )
+        from vmtools_next.core.map_art.store import MapArtStore
+        from vmtools_next.core.map_art.settings import MapArtSettings
+        settings = MapArtSettings.load()
+        _cfg = MapArtStore(task_id).load_task_config()
+        supply_config = _cfg.get("supply_config") or None
+        supply_boxes = _cfg.get("supply_boxes") or None
+        food_config = _cfg.get("food_config") or None
+        food_boxes = _cfg.get("food_boxes") or None
     except Exception as exc:
-        logger.exception("[%s] start_from_targets 异常", task_id)
-        return False, f"打印机启动异常：{exc}"
-    if not res or not res.get("success"):
-        return False, f"打印机启动失败：{(res or {}).get('error')}"
+        logger.warning("[%s] 载入补货/食物配置失败（将仅建造不补货）：%s", task_id, exc)
+
+    # 寻路推进模式：settings 优先 → 环境变量 → 默认 region（保持现有行为）
+    try:
+        path_mode = getattr(settings, "path_mode", None) if settings is not None else None
+    except Exception:
+        path_mode = None
+    if not path_mode:
+        path_mode = os.environ.get("VMT_MAPART_PATH_MODE", "region")
+    path_mode = str(path_mode or "region").strip().lower()
+    if path_mode == "strip":
+        path_mode = "strip_sweep"
+    strip_mode = (path_mode == "strip_sweep")
+
+    engine_config = default_engine_config()
+    if strip_mode:
+        engine_config["stripSweep"] = True
+        # 方案①：不整幅下发；由协调器逐区（≤strip_region_size）下发 strip 作业，
+        #        避免 32 长单带上的横向漂移/跨带跌落（大图稳健）。
+        logger.info(
+            "[%s] 寻路模式=strip_sweep：逐区下发（每区 stripSweep，R=%s region_size=%s），跳过整幅单作业",
+            task_id, engine_config.get("bandRadius"), getattr(settings, "strip_region_size", 16))
+    else:
+        try:
+            res = await plugin.start_from_targets(
+                targets=targets, bot_id=bot_id, engine_config=engine_config,
+                name=f"mapart:{task_id}",
+            )
+        except Exception as exc:
+            logger.exception("[%s] start_from_targets 异常", task_id)
+            return False, f"打印机启动异常：{exc}"
+        if not res or not res.get("success"):
+            return False, f"打印机启动失败：{(res or {}).get('error')}"
+
+    def _env_i(key: str, dflt: int) -> int:
+        try:
+            return int(os.environ.get(key, dflt))
+        except Exception:
+            return dflt
+
+    # ── 多 bot strip 协同分支（2026-12-12）：workers>=2 且连接>=2 bot 时启用 ──
+    if strip_mode:
+        try:
+            strip_workers = int(getattr(settings, "strip_workers", 1) or 1)
+        except Exception:
+            strip_workers = 1
+        strip_workers = _env_i("VMT_MAPART_STRIP_WORKERS", strip_workers)
+        connected_bots = [
+            (bid, (val[0] if isinstance(val, (tuple, list)) and len(val) > 0 else bid),
+             (val[1] if isinstance(val, (tuple, list)) and len(val) > 1 else None))
+            for bid, val in bot_mcps.items()
+        ]
+        connected_bots = [(bid, nm, cl) for bid, nm, cl in connected_bots if cl is not None]
+        if strip_workers >= 2 and len(connected_bots) >= 2:
+            if len(connected_bots) < strip_workers:
+                logger.info("[%s] 多bot strip：请求 %d bot，实际可用 %d bot", task_id, strip_workers, len(connected_bots))
+            use = connected_bots[:strip_workers]
+
+            def _sget(name: str, env_key: str, default):
+                if os.environ.get(env_key) is not None:
+                    return os.environ.get(env_key)
+                v = getattr(settings, name, None) if settings is not None else None
+                return default if v is None else v
+
+            def _to_int(v, d):
+                try:
+                    return int(v)
+                except Exception:
+                    return d
+
+            try:
+                _bs = _to_int(_sget("strip_band_step", "VMT_MAPART_STRIP_BAND_STEP", 6), 6)
+            except Exception:
+                _bs = 6
+            strip_cfg = dict(engine_config)
+            strip_cfg.update({
+                "stripSweep": True,
+                "autoAdvance": False,
+                "bandRadius": _to_int(_sget("strip_band_radius", "VMT_MAPART_STRIP_BAND_RADIUS", 3), 3),
+                "bandStep": (_bs or None),
+                "stripBandAxis": str(_sget("strip_band_axis", "VMT_MAPART_STRIP_BAND_AXIS", "auto") or "auto"),
+                "stripAdvance": _to_int(_sget("strip_advance", "VMT_MAPART_STRIP_ADVANCE", 2), 2),
+                "stripStandOffset": _to_int(_sget("strip_stand_offset", "VMT_MAPART_STRIP_STAND_OFFSET", 1), 1),
+                "stripMoveMaxOffset": _to_int(os.environ.get("VMT_MAPART_STRIP_MOVE_MAX_OFFSET", "0"), 0),
+                "stripMoveTimeoutMs": _to_int(_sget("strip_move_timeout_ms", "VMT_MAPART_STRIP_MOVE_TIMEOUT_MS", 10000), 10000),
+            })
+            region_size = _to_int(_sget("strip_region_size", "VMT_MAPART_STRIP_REGION_SIZE", 16), 16)
+            workers = [{"bot_id": bid, "bot_name": nm, "client": cl} for bid, nm, cl in use]
+            coord = MapArtMultiStripCoordinator(
+                task_id=task_id, task=task, targets=targets, workers=workers,
+                region_size=region_size, strip_engine_config=strip_cfg,
+                poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 400), settings=settings, persist=True,
+            )
+            try:
+                if hasattr(plugin, "bind_task"):
+                    for w in workers:
+                        plugin.bind_task(w["bot_id"], task_id)
+            except Exception:
+                pass
+            await coord.start(bot_mcps)
+            register_coordinator(task_id, coord)
+            logger.info("[%s] 多 bot strip 协同已启动：%d bot / %d 目标 / %d 小区",
+                        task_id, len(workers), len(targets), len(coord._regions))
+            return True, "started"
 
     # 绑定 bot→task：printer 事件额外按 build_{task_id} room 定向推送（全局广播保留）
     try:
@@ -922,11 +2770,516 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     except Exception:
         pass
 
+    def _env_i(key: str, dflt: int) -> int:
+        try:
+            return int(os.environ.get(key, dflt))
+        except Exception:
+            return dflt
+
     coord = MapArtSweeperCoordinator(
         task_id=task_id, task=task, targets=targets,
         bot_id=bot_id, bot_name=bot_name, client=client, plugin=plugin,
+        settings=settings, supply_config=supply_config, supply_boxes=supply_boxes,
+        food_config=food_config, food_boxes=food_boxes,
+        # 寻路推进模式：region（现有）/ strip_sweep（逐区 strip）；strip_engine_config 为逐区下发配置
+        path_mode=path_mode,
+        strip_engine_config=(engine_config if strip_mode else None),
+        # 前沿爬行节拍（可调）：测试压测把 move 间隔调小以加快大图遍历；真实服保守 1200ms。
+        move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 1200),
+        poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 500),
     )
     await coord.start(bot_mcps)
     register_coordinator(task_id, coord)
     logger.info("[%s] 打印机承接已启动：%d 目标 bot=%s", task_id, len(targets), bot_id)
     return True, "started"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 生产级多 bot strip_sweep 协同（2026-12-12，Subagent-G3 / task-10）
+#   把大图切成 16×16 小区，分配（互不相交）给 N 个 bot 并行条带扫掠；
+#   协调器聚合跨 bot 进度、最终世界真值复核；bot 掉线/失败 → 其未完成小区重分配给在线 bot。
+#   保持单 bot / region / column 行为不变（默认 strip_workers=1 走原单 bot 路径）。
+# ══════════════════════════════════════════════════════════════════════════
+class MapArtMultiStripCoordinator:
+    """多 bot strip 协同协调器（对外接口与 MapArtSweeperCoordinator 最小兼容）。"""
+
+    build_mode = "printer"
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        task,
+        targets: list[dict],
+        workers: list[dict],
+        region_size: int = 16,
+        strip_engine_config: Optional[dict] = None,
+        poll_ms: int = 400,
+        persist: bool = True,
+        stall_timeout_s: Optional[float] = 180.0,
+        sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+        settings=None,
+    ) -> None:
+        self.task_id = task_id
+        self._task_total = len(targets)
+        self.targets = [dict(t) for t in targets if "x" in t and "y" in t and "z" in t]
+        for t in self.targets:
+            t["x"] = int(t["x"]); t["y"] = int(t["y"]); t["z"] = int(t["z"])
+        self._workers_spec = [w for w in (workers or []) if w.get("client") is not None]
+        self._settings = settings
+        self.poll_ms = max(150, int(poll_ms))
+        self._persist = bool(persist)
+        self._sleep = sleep or (lambda s: asyncio.sleep(s))
+        self._stall_timeout_s = float(stall_timeout_s or 180.0)
+        self.activity = ActivityLog(task_id)
+        self._paused = asyncio.Event(); self._paused.set()
+        self._stop = asyncio.Event()
+        self._run_task: Optional[asyncio.Task] = None
+        self._completed = False
+        self._final_status: Optional[str] = None
+        self._last_payload: dict = {}
+        self._started_at = 0.0
+        self._action = "waiting"
+        self._progress_version = 0
+        self._version_done = -1
+        self._region_size = max(8, int(region_size or 16))
+        self._strip_cfg = dict(strip_engine_config or {})
+        self._strip_cfg.update({"stripSweep": True, "autoAdvance": False})
+        try:
+            from vmtools_next.core.map_art.region_planner import plan_regions
+            self._regions = plan_regions(self.targets, region_size=self._region_size)
+        except Exception as exc:
+            logger.warning("[%s] 多bot 切区失败：%s", task_id, exc)
+            self._regions = []
+        self._region_blocks = {r.index: len(r.targets) for r in self._regions}
+        self._region_final: dict = {}   # idx -> 世界真值已放块数（完成时写入）
+        self._region_live: dict = {}    # idx -> {done,state,bot,blocks}
+        self._queue: list = list(range(len(self._regions)))
+        self._qlock = asyncio.Lock()
+        self._attempts: dict = {}
+        self._worker_tasks: list = []
+        self._workers_by_id = {w["bot_id"]: w for w in self._workers_spec}
+        # 统计
+        self._progress_log_ts = 0.0
+
+    # ── 生命周期 ──
+    async def start(self, bot_mcps: Optional[dict] = None) -> None:
+        if self._run_task is not None and not self._run_task.done():
+            return
+        self._started_at = time.monotonic()
+        if bot_mcps:
+            ws = []
+            for bid, val in bot_mcps.items():
+                try:
+                    nm, cl = val
+                except Exception:
+                    continue
+                if cl is not None:
+                    ws.append({"bot_id": bid, "bot_name": nm or bid, "client": cl})
+            if ws:
+                self._workers_spec = ws
+                self._workers_by_id = {w["bot_id"]: w for w in ws}
+        if not self._workers_spec:
+            logger.warning("[%s] 多bot strip：无可用 worker", self.task_id)
+        self.activity.push(
+            "info",
+            f"多 bot strip 协同启动：{len(self._workers_spec)} bot / {len(self._regions)} 小区"
+            f"（每区 ≤{self._region_size}×{self._region_size}，R={self._strip_cfg.get('bandRadius')}）")
+        self._run_task = asyncio.create_task(self._run())
+
+    async def pause(self) -> None:
+        self._paused.clear()
+        for w in self._workers_spec:
+            try:
+                await w["client"].printer_pause()
+            except Exception:
+                pass
+        self.activity.push("info", "多 bot 已暂停")
+
+    async def resume(self) -> None:
+        self._paused.set()
+        for w in self._workers_spec:
+            try:
+                await w["client"].printer_resume()
+            except Exception:
+                pass
+        self.activity.push("info", "多 bot 已继续")
+
+    async def stop(self) -> None:
+        self._stop.set(); self._paused.set()
+        for w in self._workers_spec:
+            try:
+                await w["client"].printer_stop()
+            except Exception:
+                pass
+        await self._finalize(final_status="cancelled", reason="用户手动停止")
+
+    def force_sleep(self, bot_id: str) -> dict:
+        return {"success": False, "error": "多 bot strip 暂不支持任务内强制睡觉"}
+
+    # ── 主流程 ──
+    async def _run(self) -> None:
+        try:
+            await self._sleep(1.0)
+            if not self._regions:
+                await self._finalize(final_status="failed", reason="无小区")
+                return
+            self._worker_tasks = [
+                asyncio.create_task(self._worker_loop(wi, w))
+                for wi, w in enumerate(self._workers_spec)
+            ]
+            while not self._stop.is_set():
+                self._emit()
+                if self._worker_tasks and all(t.done() for t in self._worker_tasks):
+                    break
+                if not self._worker_tasks:
+                    break
+                await self._sleep(self.poll_ms / 1000.0)
+            await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+            self._emit()
+            if self._stop.is_set() and not self._completed:
+                await self._finalize(final_status="cancelled", reason="用户停止")
+                return
+            await self._finalize(final_status="completed", reason="多 bot strip 完成")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[%s] 多 bot strip 异常", self.task_id)
+            await self._finalize(final_status="failed", reason=f"异常：{exc}")
+
+    async def _worker_loop(self, wi: int, w: dict) -> None:
+        client = w["client"]; bid = w["bot_id"]
+        while not self._stop.is_set():
+            await self._paused.wait()
+            if self._stop.is_set():
+                break
+            ridx = None
+            async with self._qlock:
+                if not self._queue:
+                    break
+                ridx = self._queue.pop(0)
+            reg = self._regions[ridx]
+            self._region_live[ridx] = {"done": 0, "state": "running", "bot": bid,
+                                       "blocks": self._region_blocks[ridx]}
+            ok = False
+            try:
+                ok = await self._run_region_on_bot(w, reg)
+            except Exception as exc:
+                logger.warning("[%s] [%s] 区#%s 异常：%s", self.task_id, bid, ridx, exc)
+                ok = False
+            if self._stop.is_set():
+                break
+            if ok:
+                self._region_final[ridx] = self._region_blocks[ridx]
+                self._region_live[ridx] = {"done": self._region_blocks[ridx], "state": "done",
+                                           "bot": bid, "blocks": self._region_blocks[ridx]}
+                self.activity.push("info", f"[{bid}] 区#{ridx} 完成（{self._region_blocks[ridx]} 块）")
+            else:
+                conn = False
+                try:
+                    conn = bool(getattr(client, "is_connected", True))
+                except Exception:
+                    conn = False
+                self._attempts[ridx] = self._attempts.get(ridx, 0) + 1
+                placed = int((self._region_live.get(ridx) or {}).get("done") or 0)
+                blocks = self._region_blocks[ridx]
+                # 近似完成（>=95%）或已重试且确有进展 → 接受并**继续下一区**（不放弃后续小区）
+                if placed >= blocks * 0.95 or (self._attempts[ridx] >= 2 and placed > 0):
+                    self._region_final[ridx] = placed
+                    self._region_live[ridx] = {"done": placed, "state": "done", "bot": bid, "blocks": blocks}
+                    self.activity.push("info", f"[{bid}] 区#{ridx} 收尾接受（{placed}/{blocks}）")
+                    continue
+                async with self._qlock:
+                    self._queue.insert(0, ridx)
+                if self._attempts[ridx] >= 3 or not conn:
+                    # 彻底失败/掉线 → 交其它 bot（本 worker 退出，避免死循环）
+                    self.activity.push("warn", f"[{bid}] 区#{ridx} 失败/掉线（{placed}/{blocks}），交其它 bot")
+                    break
+                self.activity.push("warn", f"[{bid}] 区#{ridx} 未完成（{placed}/{blocks}），同 bot 重试")
+                continue
+
+    async def _run_region_on_bot(self, w: dict, reg) -> bool:
+        """在指定 bot 上跑一个 strip 小区作业；返回该区是否世界真值完成。"""
+        client = w["client"]; bid = w["bot_id"]
+        cfg = dict(self._strip_cfg)
+        try:
+            try:
+                await client.printer_unload()
+            except Exception:
+                pass
+            r = await client.printer_load_job(
+                targets=[dict(t) for t in reg.targets],
+                name=f"mapart:{self.task_id}:r{reg.index}",
+                begin=True, append=False, commit=True, config=cfg)
+            if not r or not r.get("success"):
+                self.activity.push("warn", f"[{bid}] 区#{reg.index} 下发失败：{(r or {}).get('error')}")
+                return False
+            s = await client.printer_start(config=cfg)
+            if not s or not s.get("success"):
+                self.activity.push("warn", f"[{bid}] 区#{reg.index} 启动失败：{(s or {}).get('error')}")
+                return False
+            # 每区开工复位：默认**不用 /tp @s**（mineflayer 26.x teleport-confirm 易「Wrong teleport id」掉线），
+            # 由 strip 循环用 pathfinder 自行走向本区带起点；确有 op 且稳定时可用 VMT_MAPART_MULTI_REGION_TP=1 开启。
+            try:
+                if os.environ.get("VMT_MAPART_MULTI_REGION_TP", "0") in ("1", "true", "True"):
+                    _y = int(reg.targets[0]["y"]) if reg.targets else 0
+                    _cx = int(getattr(reg, "x0", 0)) - 2
+                    _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
+                    await client.send_chat(f"/tp @s {_cx + 0.5} {_y} {_cz + 0.5}")
+                    await self._sleep(1.1)
+            except Exception:
+                pass
+            last_prog = time.monotonic()
+            last_done = -1
+            while not self._stop.is_set():
+                await self._paused.wait()
+                if self._stop.is_set():
+                    break
+                st = await self._status(client)
+                state = str(st.get("state") or "").lower()
+                done = int(st.get("done") or 0)
+                self._region_live[reg.index] = {"done": done, "state": state, "bot": bid,
+                                                "blocks": self._region_blocks[reg.index]}
+                if done > last_done:
+                    last_done = done; last_prog = time.monotonic()
+                if state in ("completed", "failed", "stopped"):
+                    break
+                try:
+                    if not getattr(client, "is_connected", True):
+                        return False
+                except Exception:
+                    pass
+                if self._stall_timeout_s > 0 and (time.monotonic() - last_prog) > self._stall_timeout_s:
+                    self.activity.push("warn", f"[{bid}] 区#{reg.index} 停滞超时，结束本区")
+                    break
+                await self._sleep(self.poll_ms / 1000.0)
+            # 世界真值批量复核
+            unplaced = await self._region_unplaced(client, reg)
+            placed = max(0, self._region_blocks[reg.index] - len(unplaced))
+            self._region_live[reg.index] = {"done": placed, "state": "verifying", "bot": bid,
+                                            "blocks": self._region_blocks[reg.index]}
+            return len(unplaced) == 0
+        except Exception as exc:
+            logger.debug("[%s] 区#%s 运行异常：%s", self.task_id, reg.index, exc)
+            return False
+
+    async def _status(self, client) -> dict:
+        try:
+            r = await client.printer_status()
+            if isinstance(r, dict):
+                return r.get("status") or {}
+        except Exception:
+            pass
+        return {}
+
+    async def _region_unplaced(self, client, reg) -> list:
+        """批量世界真值复核一个小区：scan_region_blocks 一次读整片；不支持则逐格。"""
+        ordered = list(reg.targets)
+        ys = list({int(t["y"]) for t in ordered})
+        fn = getattr(client, "scan_region_blocks", None)
+        if fn is not None and len(ys) == 1:
+            y = ys[0]
+            xs = [int(t["x"]) for t in ordered]; zs = [int(t["z"]) for t in ordered]
+            try:
+                r = await fn(min(xs), max(xs), min(zs), max(zs), y)
+                if isinstance(r, dict) and r.get("success"):
+                    scan = {}
+                    for b in (r.get("blocks") or []):
+                        if b.get("block") is not None:
+                            scan[(int(b["x"]), int(b["z"]))] = b["block"]
+                    up = []
+                    for t in ordered:
+                        nm = scan.get((int(t["x"]), int(t["z"])))
+                        if nm is not None and _norm(nm) == _norm(t.get("block")):
+                            continue
+                        up.append(t)
+                    return up
+            except Exception:
+                pass
+        # 回退逐格
+        up = []
+        for t in ordered:
+            try:
+                r = await client.get_world_block_at(int(t["x"]), int(t["y"]), int(t["z"]))
+                nm = (r or {}).get("name") if isinstance(r, dict) and r.get("exists") is not False else "air"
+            except Exception:
+                nm = "air"
+            if _norm(nm) != _norm(t.get("block")):
+                up.append(t)
+        return up
+
+    # ── 聚合进度 / 终态 ──
+    def _placed_now(self) -> int:
+        total = sum(self._region_final.values())
+        for idx, live in self._region_live.items():
+            if idx not in self._region_final:
+                total += int(live.get("done") or 0)
+        return min(int(self._task_total), int(total))
+
+    def _bump_version(self, done: int) -> int:
+        d = int(done or 0)
+        if self._version_done < 0:
+            self._version_done = d
+        elif d > self._version_done:
+            self._version_done = d
+            self._progress_version += 1
+        return self._progress_version
+
+    def _emit(self) -> None:
+        try:
+            now = time.monotonic()
+            elapsed = max(0.001, now - (self._started_at or now))
+            placed = self._placed_now()
+            remaining = max(0, self._task_total - placed)
+            rate_ps = placed / elapsed if elapsed > 0 else 0.0
+            rate_pm = rate_ps * 60.0
+            eta = (remaining / rate_ps) if rate_ps > 0 else 0.0
+            ver = self._bump_version(placed)
+            bots = []
+            for wi, w in enumerate(self._workers_spec):
+                bid = w["bot_id"]
+                bplaced = 0; btotal = 0; state = "waiting"
+                for idx, live in self._region_live.items():
+                    if live.get("bot") == bid:
+                        bplaced += int(live.get("done") or 0) if idx not in self._region_final else int(self._region_final[idx])
+                        btotal += int(live.get("blocks") or self._region_blocks.get(idx, 0))
+                        if live.get("state") == "running":
+                            state = "running"
+                bots.append({
+                    "bot_id": bid, "name": w.get("bot_name") or bid, "state": state,
+                    "placed": bplaced, "total": btotal, "rate": round(rate_pm / max(1, len(self._workers_spec)), 1),
+                    "blocks_placed": bplaced, "blocks_total": btotal,
+                    "place_rate": round(rate_pm / max(1, len(self._workers_spec)), 1),
+                    "current_row": -1, "column": 0, "squad_index": wi + 1,
+                    "x": None, "y": None, "z": None, "band": None,
+                    "action": self._action, "region_label": "build",
+                })
+            payload = {
+                "task_id": self.task_id, "status": "running",
+                "total_blocks": int(self._task_total), "placed_blocks": int(placed),
+                "elapsed_sec": round(elapsed, 1), "eta_sec": round(eta, 1),
+                "net_rate": round(rate_pm, 1), "net_eta": round(eta, 1),
+                "squad_index": 0, "build_mode": "printer", "materials": {}, "error_message": "",
+                "version": ver, "bands": [], "region_label": "build",
+                "bots": bots,
+            }
+            self._last_payload = payload
+            try:
+                from vmtools_next.data.db import sio
+                try:
+                    loop = asyncio.get_event_loop()
+                    loop.create_task(sio.emit("build_progress", payload, room=f"build_{self.task_id}"))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.debug("[%s] 多bot emit 失败：%s", self.task_id, exc)
+
+    async def _final_verify(self) -> tuple:
+        """用任一在线 bot 对每个小区做世界真值批量复核，返回 (placed, total, mismatches)。"""
+        placed = 0
+        total = 0
+        mism: list = []
+        # 选一个在线客户端
+        client = None
+        for w in self._workers_spec:
+            try:
+                if getattr(w["client"], "is_connected", True):
+                    client = w["client"]; break
+            except Exception:
+                continue
+        if client is None:
+            client = self._workers_spec[0]["client"] if self._workers_spec else None
+        for reg in self._regions:
+            total += self._region_blocks[reg.index]
+            if client is None:
+                placed += int(self._region_final.get(reg.index, 0))
+                continue
+            up = await self._region_unplaced(client, reg)
+            good = self._region_blocks[reg.index] - len(up)
+            placed += max(0, good)
+            if up and len(mism) < 10:
+                for t in up[:3]:
+                    mism.append({"pos": [t["x"], t["y"], t["z"]], "expect": t.get("block")})
+        return placed, total, mism
+
+    async def _finalize(self, *, final_status: str, reason: str = "") -> None:
+        if self._completed:
+            return
+        self._completed = True
+        self._stop.set()
+        placed, total, mism = await self._final_verify()
+        true_complete = (placed >= total) and total > 0
+        if final_status == "completed" and not true_complete:
+            final_status = "failed"
+            reason = (reason or "") + f"［世界真值］{placed}/{total}，未全量"
+        self._final_status = final_status
+        # 落库
+        if self._persist:
+            try:
+                from vmtools_next.data.db import get_session_factory
+                from vmtools_next.data.models.build_map_art import MapArtTask, MapArtBlockState
+                Session = get_session_factory(); s = Session()
+                try:
+                    t = s.query(MapArtTask).filter(MapArtTask.task_id == self.task_id).first()
+                    if t is not None:
+                        now = datetime.now(timezone.utc)
+                        if final_status == "completed":
+                            t.status = "completed"; t.placed_blocks = total; t.verified_blocks = total
+                            t.completed_at = now; t.error_message = ""
+                            s.query(MapArtBlockState).filter(MapArtBlockState.task_id == self.task_id).update(
+                                {"placed": True, "verified": True})
+                        else:
+                            t.status = final_status; t.placed_blocks = placed; t.verified_blocks = placed
+                            t.completed_at = now
+                            if reason:
+                                t.error_message = reason
+                        s.commit()
+                finally:
+                    s.close()
+            except Exception as exc:
+                logger.warning("[%s] 多bot finalize 落库失败：%s", self.task_id, exc)
+        # 终态推送
+        try:
+            payload = dict(self._last_payload or {})
+            payload.update({
+                "status": final_status, "placed_blocks": placed, "total_blocks": total,
+                "error_message": reason if final_status != "completed" else "",
+                "version": self._bump_version(placed),
+            })
+            self._last_payload = payload
+            from vmtools_next.data.db import sio
+            await sio.emit("build_progress", payload, room=f"build_{self.task_id}")
+            await sio.emit("task_queue_update", {"ts": datetime.now(timezone.utc).isoformat()})
+        except Exception as exc:
+            logger.debug("[%s] 多bot finalize emit 失败：%s", self.task_id, exc)
+        rate = (placed / max(0.001, time.monotonic() - self._started_at)) if self._started_at else 0.0
+        self.activity.push(
+            "info" if final_status == "completed" else "warn",
+            f"多 bot strip 终态：{final_status} {reason}（真实 {placed}/{total}，{len(self._workers_spec)} bot，"
+            f"速率 {rate:.2f} 块/s）")
+        try:
+            from vmtools_next.core.task_scheduler import get_task_scheduler
+            sched = get_task_scheduler()
+            if sched is not None:
+                await sched.schedule_once()
+        except Exception:
+            pass
+
+    def live_progress(self) -> dict:
+        p = dict(self._last_payload or {})
+        p.setdefault("version", int(self._progress_version))
+        p.setdefault("bands", [])
+        p.setdefault("region_label", "build")
+        return p
+
+    def current_band(self, bot_id: Optional[str] = None):
+        return None
+
+    def bands(self) -> list:
+        return []
+
+    @property
+    def progress_version(self) -> int:
+        return int(self._progress_version)

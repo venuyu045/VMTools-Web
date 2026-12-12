@@ -128,6 +128,9 @@ def _map_art_to_task(t: MapArtTask, assignments: list[MapArtBotAssignment]) -> d
         ],
         "engine": "mineflayer",  # 地图画仅支持 MF
         "detail_url": f"/map-art/{t.task_id}",
+        # 暂停原因（2026-12-11 契约三.1）：PAUSED_BY_USER / PAUSED_BY_MAINTENANCE /
+        # PAUSED_BY_DEATH_LOOP；无则 null。
+        "pause_reason": getattr(t, "pause_reason", None),
         "created_at": _iso(t.created_at),
         "started_at": _iso(t.started_at),
         "finished_at": _iso(t.completed_at),
@@ -309,6 +312,8 @@ def _logistics_to_task(r: LogisticsTaskRunModel, template_name: str, engine: str
         "current_state": r.current_state,
         "loop_count": r.loop_count or 0,
         "error_message": r.error_message,
+        # 物流任务无暂停原因字段（契约要求每 task 都有 pause_reason，补 null 对齐前端）
+        "pause_reason": None,
         "created_at": _iso(r.started_at),
         "started_at": _iso(r.started_at),
         "finished_at": _iso(r.finished_at),
@@ -382,6 +387,7 @@ def tasks_overview(
             "bots": [{"bot_id": s.bot_id, "bot_name": s.bot_id}],
             "engine": "mineflayer",
             "detail_url": "/warehouses",
+            "pause_reason": None,
             "created_at": _iso(s.created_at),
             "started_at": _iso(s.started_at),
             "finished_at": _iso(s.finished_at),
@@ -425,6 +431,35 @@ def tasks_overview(
             "manual": manual,  # 手动标记「工作中」（任务中心 Bot 卡片展示）
         })
 
+    # ── 调度中心聚合（2026-12-11 契约三.1）──
+    # 顶层 server：服务器维护状态机精简视图（无 history）；
+    # 顶层 bot_status：全 bot 状态快照（含 afk）。
+    server_view: dict = {}
+    try:
+        from vmtools_next.core.maintenance_state import get_maintenance_state
+
+        server_view = get_maintenance_state().get_status(db, include_history=False)
+    except Exception as e:
+        logger.debug("overview server status failed: %s", e)
+        server_view = {}
+    bot_status_list: list[dict] = []
+    try:
+        from vmtools_next.core import bot_status_store
+
+        bot_status_list = bot_status_store.list_snapshots(db)
+    except Exception as e:
+        logger.debug("overview bot_status failed: %s", e)
+        bot_status_list = []
+
+    # run#3 口径统一：在线以 bot_status_snapshot.online 为准，快照缺失回退 DB mcc_bots.status。
+    # （DB mcc_bots.status 常因事件漏更新而停留在 offline，与 Bot 卡片显示矛盾）
+    snap_online = {
+        s.get("bot_id"): bool(s.get("online"))
+        for s in bot_status_list if s.get("bot_id")
+    }
+    for b in bot_list:
+        b["online"] = snap_online.get(b["bot_id"], b["status"] == "online")
+
     # 统计
     stats = {
         "running": sum(1 for t in tasks if t["status"] == "running"),
@@ -432,8 +467,8 @@ def tasks_overview(
         "completed": sum(1 for t in tasks if t["status"] == "completed"),
         "failed": sum(1 for t in tasks if t["status"] in ("failed", "cancelled")),
         "bot_total": len(bot_list),
-        "bot_online": sum(1 for b in bot_list if b["status"] == "online"),
-        "bot_idle": sum(1 for b in bot_list if b["status"] == "online" and not b["busy"]),
+        "bot_online": sum(1 for b in bot_list if b.get("online")),
+        "bot_idle": sum(1 for b in bot_list if b.get("online") and not b["busy"]),
     }
 
     # ⚠️ 2026-10-19 审查修复（中等）：访客可见此接口后，error_message 会泄露内部实现细节
@@ -448,6 +483,8 @@ def tasks_overview(
         "tasks": tasks,
         "stats": stats,
         "bots": bot_list,
+        "server": server_view,
+        "bot_status": bot_status_list,
     }
 
 

@@ -1,0 +1,170 @@
+{
+  "time": "2026-12-11T16:12:29.525Z",
+  "base": "http://127.0.0.1:18080",
+  "summary": {
+    "passed": 27,
+    "failed": 0,
+    "total": 27,
+    "passRate": 100
+  },
+  "results": [
+    {
+      "name": "登录 VenusYu（UI 表单）",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "侧栏点击进入调度中心",
+      "status": "PASS",
+      "detail": "服务器徽章=运行中"
+    },
+    {
+      "name": "PC 亮色主题生效",
+      "status": "PASS",
+      "detail": "data-theme=light"
+    },
+    {
+      "name": "PC 暗色主题生效",
+      "status": "PASS",
+      "detail": "data-theme=dark"
+    },
+    {
+      "name": "移动端 390×844 明/暗截图",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "Bot 卡片实时显示血量18/饱食15",
+      "status": "PASS",
+      "detail": "MIN MapBot 在线 建造区 建造中 100, 96, 320 血量 18 饱食 15 背包快照 (4) AFK 策略 原地待机 秒 保存 任务队列 (3"
+    },
+    {
+      "name": "Bot 卡片显示区域标签(建造区)",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "Bot 详情(状态/区域/背包) 截图",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "补货指令：合法指令一键校验通过",
+      "status": "PASS",
+      "detail": "校验通过（1 条指令）"
+    },
+    {
+      "name": "补货指令：非法指令校验给出错误反馈",
+      "status": "PASS",
+      "detail": "校验失败：2 条指令格式有误"
+    },
+    {
+      "name": "supply-config/validate 合法返回 ok=true",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "supply-config/validate 非法返回 errors",
+      "status": "PASS",
+      "detail": "[{\"color\":\"stone\",\"reason\":\"指令必须以 / 开头\"}]"
+    },
+    {
+      "name": "补货指令映射已落库(item_commands.stone)",
+      "status": "PASS",
+      "detail": "{\"stone\":\"/res tp lixiangxiang.qwp\"}"
+    },
+    {
+      "name": "派发后 Bot 任务队列出现队列项",
+      "status": "PASS",
+      "detail": "queueItems=4"
+    },
+    {
+      "name": "派发地图画任务到指定 Bot（队列）",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "地图画详情 Canvas 2D 预览渲染",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "2D 增量：progress.version 递增",
+      "status": "PASS",
+      "detail": "v0=0 -> v1=4"
+    },
+    {
+      "name": "2D 增量：Canvas 像素发生变化(增量重绘)",
+      "status": "PASS",
+      "detail": "sha c3985f5b -> 6748ae9b"
+    },
+    {
+      "name": "blocks/placed?since 返回增量方块",
+      "status": "PASS",
+      "detail": "delta=48 version=4"
+    },
+    {
+      "name": "连续失败达阈值进入 SUSPECTED",
+      "status": "PASS",
+      "detail": "state=SUSPECTED failures=3"
+    },
+    {
+      "name": "备用验证失败(ping 不通)→MAINTENANCE",
+      "status": "PASS",
+      "detail": "state=MAINTENANCE detail=端口拒绝连接（服务未监听）"
+    },
+    {
+      "name": "运行任务被置 paused + PAUSED_BY_MAINTENANCE",
+      "status": "PASS",
+      "detail": "status=paused reason=PAUSED_BY_MAINTENANCE"
+    },
+    {
+      "name": "服务器维护徽章/探活倒计时 截图",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "端口恢复(ping 通)→RUNNING",
+      "status": "PASS",
+      "detail": "state=RUNNING detail=ping 通过（端口可达（Fake-1.20.x））；登录验证：未配置备用探测Bot（仅端口探测通过）"
+    },
+    {
+      "name": "维护暂停任务已自动续建(不再 PAUSED_BY_MAINTENANCE)",
+      "status": "PASS",
+      "detail": "status=failed reason=null"
+    },
+    {
+      "name": "PAUSED_BY_USER 任务不被动恢复",
+      "status": "PASS",
+      "detail": "status=paused reason=PAUSED_BY_USER"
+    },
+    {
+      "name": "无未捕获页面异常(pageerror)",
+      "status": "PASS",
+      "detail": "count=0"
+    }
+  ],
+  "screenshots": [
+    "02-pc-light-dispatch-overview.png",
+    "03-pc-dark-dispatch-overview.png",
+    "04-mobile-light-dispatch-overview.png",
+    "05-mobile-dark-dispatch-overview.png",
+    "06-pc-bot-status.png",
+    "06b-pc-bot-status-fullpage.png",
+    "07-supply-cmd-valid.png",
+    "08-supply-cmd-invalid.png",
+    "09-dispatch-dialog.png",
+    "10-queue-after-dispatch.png",
+    "11-mapart-canvas-initial.png",
+    "12-mapart-canvas-incremented.png",
+    "13-server-suspected.png",
+    "14-server-maintenance.png",
+    "15-server-recovered.png"
+  ],
+  "consoleErrors": [
+    {
+      "kind": "console",
+      "text": "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+    }
+  ]
+}

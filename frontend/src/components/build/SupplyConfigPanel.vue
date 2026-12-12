@@ -23,6 +23,9 @@
       </el-form>
     </el-card>
 
+    <!-- 颜色—传送指令映射（契约 §3.3，2026-12-11：自定义每色补货传送指令 + 一键校验） -->
+    <SupplyCommandEditor :task-id="props.taskId" />
+
     <!-- 材料 ↔ 潜影盒坐标（需求6：每种材料定义对应潜影盒坐标；2026-08-14 改为可折叠，配置一次后基本不用动） -->
     <el-card class="panel" header="补货潜影盒配置（材料 ↔ 坐标）">
       <div class="collapse-toggle">
@@ -94,6 +97,10 @@
         <el-form-item label="进食阈值·血量">
           <el-input-number v-model="foodCfg.eat_threshold_health" :min="1" :max="20" :controls="false" />
           <span class="cfg-hint">低于该值吃副手猪排</span>
+        </el-form-item>
+        <el-form-item label="自动补猪排 / 自动进食">
+          <el-switch v-model="foodCfg.auto_food_enabled" active-text="开启" inactive-text="关闭" />
+          <span class="cfg-hint">关闭后不再自动去猪排仓库补货、也不自动进食（其它材料补货不受影响）</span>
         </el-form-item>
         <el-form-item>
           <el-button type="primary" size="small" :loading="savingFoodCfg" @click="saveFoodCfg">保存食物配置</el-button>
@@ -177,6 +184,7 @@
 import { ref, onMounted, reactive } from 'vue'
 import { ElMessage } from 'element-plus'
 import ItemIcon from '@/components/ItemIcon.vue'
+import SupplyCommandEditor from '@/components/build/SupplyCommandEditor.vue'
 import { mapArtApi } from '@/api/mapArt'
 import { botApi } from '@/api/bot'
 import { errMsg } from '@/utils/error'
@@ -202,6 +210,8 @@ const foodCfg = reactive({
   wait_after_go_ms: 5000,
   eat_threshold_food: 15,
   eat_threshold_health: 15,
+  // 2026-12-10：自动补猪排/自动进食总开关（默认开启；false=不自动补猪排、不自动进食）
+  auto_food_enabled: true,
 })
 const foodBoxes = ref<Box[]>([])
 const savingFoodCfg = ref(false)
@@ -356,7 +366,7 @@ async function load() {
     const c = cfgResp.data || {}
     cfg.go = c.go || '/ehomes mdssj'
     cfg.save = c.save || '/esethomes dth'
-    cfg.returnCmd = c.return || c.return_ || '/ehomes dth'
+    cfg.returnCmd = c.return || '/ehomes dth'
     cfg.returnFixed = c.return_fixed || '/ehomes mapart'
     items.value = (boxResp.data?.items || []).map((it: any) => ({
       item_id: it.item_id,
@@ -370,6 +380,8 @@ async function load() {
     foodCfg.wait_after_go_ms = fc.wait_after_go_ms ?? 5000
     foodCfg.eat_threshold_food = fc.eat_threshold_food ?? 15
     foodCfg.eat_threshold_health = fc.eat_threshold_health ?? 15
+    // 2026-12-10：未定义（旧后端/旧数据）时按 true 兜底显示
+    foodCfg.auto_food_enabled = fc.auto_food_enabled ?? true
     foodBoxes.value = (foodBoxResp.data?.boxes || []).map((b: any) => ({ x: b.x, y: b.y, z: b.z }))
     // 睡觉点（2026-08-16）
     const sp = sleepResp.data || {}
@@ -429,11 +441,21 @@ async function saveSleepPointCfg() {
 async function saveCfg() {
   savingCfg.value = true
   try {
+    // 保存 go/save/return 时保留「颜色—传送指令」映射，避免旧后端整块覆盖丢配置
+    let itemCommands: Record<string, string> | undefined
+    let useItemCommands: boolean | undefined
+    try {
+      const { data } = await mapArtApi.getSupplyConfig(props.taskId)
+      if (data.item_commands && Object.keys(data.item_commands).length) itemCommands = data.item_commands
+      if (data.use_item_commands != null) useItemCommands = data.use_item_commands
+    } catch { /* 忽略：读取失败时不带映射字段 */ }
     await mapArtApi.saveSupplyConfig(props.taskId, {
       go: cfg.go.trim(),
       save: cfg.save.trim(),
       return: cfg.returnCmd.trim(),
       return_fixed: cfg.returnFixed.trim(),
+      ...(itemCommands ? { item_commands: itemCommands } : {}),
+      ...(useItemCommands != null ? { use_item_commands: useItemCommands } : {}),
     })
     ElMessage.success('传送指令已保存')
   } catch (e) {

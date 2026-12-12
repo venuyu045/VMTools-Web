@@ -1,0 +1,13 @@
+{
+  "name": "vmtools-shot-harness",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VMTools-Web 前端可复现截图 harness（Playwright）——登录 + 路由 + 桌面/窄屏截图",
+  "type": "module",
+  "scripts": {
+    "shot": "node shot.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}
