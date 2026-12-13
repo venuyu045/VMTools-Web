@@ -78,6 +78,8 @@ function createPrinterHandlers(bot, deps = {}) {
     if ('safeModeMaxBatch' in c) c.safeModeMaxBatch = clampInt(c.safeModeMaxBatch, 1, 64, 8);
     if ('safeModeMaxPacketsPerSec' in c) c.safeModeMaxPacketsPerSec = clampInt(c.safeModeMaxPacketsPerSec, 1, 200, 20);
     if ('trustDown' in c) c.trustDown = !!c.trustDown;
+    // 2026-12-13：凭空放置开关（对齐 litematica-printer PLACE_IN_AIR）
+    if ('placeInAir' in c) c.placeInAir = !!c.placeInAir;
     if ('referenceAware' in c) c.referenceAware = !!c.referenceAware;
     if ('fastLook' in c) c.fastLook = !!c.fastLook;
     if ('verifyDelayMs' in c) c.verifyDelayMs = clampInt(c.verifyDelayMs, 0, 5000, 120);

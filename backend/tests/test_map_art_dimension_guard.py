@@ -119,8 +119,12 @@ async def test_guard_build_env_pauses_when_offline():
 
 @pytest.mark.asyncio
 async def test_runtime_verify_warehouse_dimension():
-    """仓库维度校验：到达末地→True；一直主世界→False；完全无维度数据→放行 True。"""
-    async def run_seq(seq):
+    """仓库维度校验：到达末地→True；一直主世界→False；完全无维度数据→保守 False（2026-12-13 修复）。
+
+    旧行为「无维度数据→放行 True」会在死亡/重连瞬间读不到维度时误判「已到仓库」，
+    随后在主世界逐箱 move_to 末地坐标 → 跨维度寻路死循环。现改为保守判失败（放弃本次取货）。
+    """
+    async def run_seq(seq, dim_seen=True):
         it = iter(seq)
 
         async def _live():
@@ -132,12 +136,16 @@ async def test_runtime_verify_warehouse_dimension():
             _get_live_dimension=_live,
             _warehouse_dims=lambda: {"world_the_end"},
             _activity=lambda *a, **k: None,
+            _dim_seen=dim_seen,
         )
         return await BotRuntime._verify_warehouse_dimension(rt, timeout_s=2.5)
 
     assert await run_seq(["overworld", "world_the_end", "world_the_end"]) is True
     assert await run_seq(["overworld", "overworld", "overworld"]) is False
-    assert await run_seq([None, None, None]) is True
+    # 2026-12-13：会上报维度的客户端读不到维度时，改为保守 False（防跨维度寻路死循环）
+    assert await run_seq([None, None, None], dim_seen=True) is False
+    # 旧 MCC 从不上报维度（_dim_seen=False）→ 兼容放行 True
+    assert await run_seq([None, None, None], dim_seen=False) is True
 
 
 @pytest.mark.asyncio

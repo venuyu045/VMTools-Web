@@ -696,14 +696,41 @@ async def test_strip_save_anchor_and_region_reset_ehomes():
     assert "/esethomes dth" in client.chats
 
     reg = coord._regions[0]
+    # 2026-12-13：把 bot 放到远离建造区的位置，强制走「传送复位」分支（近距会走直连快路径）
+    client.pos = [9999.0, 64.0, 9999.0]
     client.chats.clear()
     client.moves.clear()
     await coord._strip_region_reset(reg)
-    assert "/ehomes dth" in client.chats, f"复位应使用 /ehomes dth，实际 {client.chats}"
+    assert "/ehomes dth" in client.chats, f"远离建造区时复位应使用 /ehomes dth，实际 {client.chats}"
     assert client.moves, "复位后应发起前往本区西缘的 move_to"
     # 目标西缘 x0-2
     moved_x = client.moves[-1][0]
     assert moved_x == int(getattr(reg, "x0", 0)) - 2
+
+
+@pytest.mark.asyncio
+async def test_strip_region_reset_direct_move_when_near():
+    """2026-12-13 提速：bot 已在建造区且距本区起点很近时，直接寻路、跳过 /ehomes 传送复位。"""
+    targets = _flat_targets(8, 8)
+    client = _RecordingClient(targets, start=(0, 64, -1))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-near", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=client,
+        auto_advance=False, poll_ms=80, move_interval_ms=0, persist=False,
+        sleep=lambda s: asyncio.sleep(0), region_mode=True,
+        path_mode="strip_sweep",
+        supply_config={"save": "/esethomes dth", "return": "/ehomes dth"},
+    )
+    coord._strip_region_size = 16
+    coord._build_strip_regions()
+    await coord._strip_save_anchor()
+    reg = coord._regions[0]
+    # 锚点保存后 bot 已在建造区西侧暂存点，距本区起点很近 → 应走直连快路径（不传回 dth）
+    client.chats.clear()
+    client.moves.clear()
+    await coord._strip_region_reset(reg)
+    assert client.moves, "近距复位应直接发起 move_to"
+    assert client.moves[-1][0] == int(getattr(reg, "x0", 0)) - 2
 
 
 def test_parse_supply_config_carries_path_mode():

@@ -87,6 +87,7 @@ class BotRuntime:
         on_activity: Optional[callable] = None,
         on_busy_start: Optional[callable] = None,
         on_busy_end: Optional[callable] = None,
+        enable_death_handler: bool = True,
     ):
         self.bot_id = bot_id
         self.bot_name = bot_name
@@ -104,6 +105,9 @@ class BotRuntime:
         self._on_activity = on_activity
         self._on_busy_start = on_busy_start
         self._on_busy_end = on_busy_end
+        # 2026-12-13：是否注册「本层」死亡事件处理。printer 模式由 MapArtSweeperCoordinator
+        # 统一处理死亡复位，需关闭本层 handle_death（详见 _register 处的说明）。
+        self._enable_death_handler = bool(enable_death_handler)
 
         self.progress = BotProgress(bot_id=bot_id)
 
@@ -162,6 +166,8 @@ class BotRuntime:
         self._food_boxes: list[tuple[int, int, int]] = food_boxes or []
         self._y_whitelist: set[tuple[int, int]] = {(b[0], b[2]) for b in self._food_boxes}
         self._whitelist_dims: set[str] = set(self.settings.whitelist_dimensions)
+        # 2026-12-13：是否曾从客户端读到过维度（用于区分「旧客户端不上报维度」与「瞬时读不到」）
+        self._dim_seen: bool = False
 
         # ── 补货参数（B1 修复：最小间隔真正生效）──
         self._restock_stacks: int = self.settings.restock_stacks
@@ -233,10 +239,15 @@ class BotRuntime:
         self._column_place_interval: float = self.settings.column_place_interval_s
 
         # 注册死亡事件（Node 广播 bot_death）
-        try:
-            mcp.on_event(self._on_bot_event)
-        except Exception:
-            pass
+        # 2026-12-13 修复（自我复位跨维度死循环）：printer 模式由 MapArtSweeperCoordinator
+        # 统一处理死亡恢复（等复活→校验维度→回建造区→续建），本层 handle_death 会叠加
+        # /back + 降级链，与协调器 _recover_after_death 抢发传送/移动造成复位不可靠，
+        # 故允许调用方传 enable_death_handler=False 关闭本层死亡处理。
+        if self._enable_death_handler:
+            try:
+                mcp.on_event(self._on_bot_event)
+            except Exception:
+                pass
 
         # EssentialsX 传送点（config 可覆盖类默认）
         if self.settings.warehouse_home:
@@ -2441,10 +2452,12 @@ class BotRuntime:
             restocker = self._get_restocker()
             restocker.reset_drained()
             for _round in range(2):
-                if not need_with_boxes:
+                if not need_with_boxes or restocker.aborted:
                     break
                 next_round: list = []
                 for need in need_with_boxes:
+                    if restocker.aborted:
+                        break
                     have = await restocker.restock_material(need.item_id, need.target, need.boxes)
                     if have < need.target:
                         next_round.append(need)
@@ -2452,6 +2465,19 @@ class BotRuntime:
                 if need_with_boxes:
                     self._activity("warn",
                                    f"第一轮补货后仍缺：{'，'.join(n.item_id for n in need_with_boxes)}，再补一轮")
+            # 2026-12-13 修复（跨维度寻路死循环）：取货途中因死亡/维度丢失被守卫中止 →
+            # 立即返回建造点，交给上层死亡恢复统一复位；不要继续「零收获」判定或逐箱重试。
+            if restocker.aborted:
+                self._activity(
+                    "warn", "补货途中环境守卫中止（bot 死亡/维度丢失），返回建造点等待复位（不再逐箱寻路）")
+                try:
+                    await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                    await asyncio.sleep(1.5)
+                except Exception:
+                    pass
+                self._last_pos = None
+                self.progress.state = "placing"
+                return False
             still_missing = [n.item_id for n in need_with_boxes]
 
             # 5) 返回建造点（报告最终缺失 + 零收获总闸）
@@ -2656,9 +2682,14 @@ class BotRuntime:
             restocker.reset_drained()
 
             for bi, batch in enumerate(batches):
+                # 2026-12-13：环境守卫中止（死亡/维度丢失）后不再处理后续批次（防止继续传仓库/寻路）
+                if restocker.aborted:
+                    break
                 if per_color and (self._supply_homes or self._item_commands):
                     # 逐色直传：优先用该色「自定义补货指令」（需求 1.3），无则回退 /ehomes <home>。
                     for color, extra in batch.items():
+                        if restocker.aborted:
+                            break
                         home = self._supply_home_for(color)
                         cmd = self._item_command_for(color) if self._use_item_commands else None
                         if not cmd and home:
@@ -2713,6 +2744,8 @@ class BotRuntime:
                             return stat
                         stat["used_homes"].append(f"anchor->{anchor}")
                     for color, extra in batch.items():
+                        if restocker.aborted:
+                            break
                         boxes = self._supply_boxes_for(color)
                         cur = await self._check_inventory_level(color)
                         tgt = cur + int(extra)
@@ -2721,6 +2754,9 @@ class BotRuntime:
                         stat["have_after"][color] = got
                     stat["trips"] += 1
 
+            if restocker.aborted:
+                self._activity(
+                    "warn", "小区补货途中环境守卫中止（bot 死亡/维度丢失），返回建造点等待复位（不再逐箱寻路）")
             # 返回建造点
             try:
                 await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
@@ -2780,11 +2816,20 @@ class BotRuntime:
         return mp.get(s, s)
 
     async def _get_live_dimension(self) -> Optional[str]:
-        """实时读取 bot 当前维度（归一化）；失败返回 None。"""
+        """实时读取 bot 当前维度（归一化）；失败返回 None。
+
+        2026-12-13：顺带记录「该客户端是否曾上报过维度」(_dim_seen)。用于区分两种 None：
+          · 客户端本来就不上报维度（旧 MCC）→ 兼容放行；
+          · 客户端会上报维度、但此刻（死亡/重连瞬间）读不到 → 必须保守判失败，
+            否则会误判「已到仓库」并在主世界对末地坐标逐箱 move_to → 跨维度寻路死循环。
+        """
         try:
             st = await self.mcp.get_player_state()
             d = st.get("data", st) if isinstance(st, dict) else {}
-            return self._norm_dim(d.get("dimension"))
+            cur = self._norm_dim(d.get("dimension"))
+            if cur is not None:
+                self._dim_seen = True
+            return cur
         except Exception:
             return None
 
@@ -2837,8 +2882,16 @@ class BotRuntime:
                     return True
             await asyncio.sleep(1.0)
         if not saw_dim:
-            # 整个窗口都读不到维度（客户端未上报 dimension）：视为无法判定，跳过校验（保底兼容）
-            self._activity("debug", "补货后无法读取维度（客户端未上报），跳过维度校验")
+            # 2026-12-13 修复（跨维度寻路死循环）：旧逻辑「读不到维度 → 放行 True」极其危险——
+            # bot 死亡/重连瞬间 get_player_state 可能抛异常，读不到维度即被误判「已到仓库」，
+            # 随后在主世界逐箱 move_to 末地箱子坐标 → 永远寻路不到 → 死循环。
+            if getattr(self, "_dim_seen", False):
+                # 客户端会上报维度，但整个窗口都读不到（死亡/重连抖动）→ 保守判失败
+                self._activity(
+                    "warn", "补货后读不到维度（曾上报维度、此刻不可读），保守判「未到仓库」，放弃本次取货并回建造点")
+                return False
+            # 客户端从不回报维度（旧 MCC 等）→ 兼容放行（其 move_to 不跨维度困扰）
+            self._activity("debug", "客户端未上报维度（历史无维度数据），跳过仓库维度校验（兼容旧客户端）")
             return True
         return False
 
@@ -2898,8 +2951,49 @@ class BotRuntime:
                 move_to_cb=_move_to_box,
                 activity_cb=self._activity,
                 log_prefix=self.bot_id,
+                # 2026-12-13 修复（跨维度寻路死循环）：每次逐箱寻路前先做「在世 + 仍在仓库维度」
+                # 实时守卫；一旦 bot 死亡/被传走/掉出仓库维度，立即中止整趟取货并回建造点，
+                # 绝不在主世界对末地箱子坐标反复 move_to。
+                guard_cb=self._guard_restock_env,
             )
         return self._restocker
+
+    async def _guard_restock_env(self, where: str = "") -> bool:
+        """补货取货途中的「实时环境守卫」：bot 必须仍在世且仍处于补货仓库维度。
+
+        返回 False 时 ShulkerRestocker 会立刻中止本趟取货（不再对后续箱子 move_to）。
+        这是修复「死亡后仍反复意图寻路末地仓库」的关键：
+          · 死亡/重生瞬间 bot 位置/维度会突变，旧的「只在传送后校验一次」无法覆盖取货途中；
+          · 一旦判定不在世或不在仓库维度，立即收手，把复位让给上层 _recover_after_death。
+        """
+        try:
+            st = await self.mcp.get_player_state()
+            d = (st.get("data", st) if isinstance(st, dict) else {}) or {}
+            dim = self._norm_dim(d.get("dimension"))
+            health = d.get("health")
+            loc = d.get("location")
+        except Exception as exc:
+            self._activity("warn", f"补货守卫读取 bot 状态异常（{where}）：{exc}，保守中止取货")
+            return False
+        # 在世判定：位置可读且有血量（mineflayer 死亡瞬间 health=0/location=null）
+        if loc is None or (health is not None and float(health) <= 0):
+            self._activity("warn", f"补货途中 bot 疑似死亡/离线（health={health}, {where}），中止取货")
+            return False
+        # 维度判定：能读到维度就必须在仓库维度白名单内；读不到维度时区分两种客户端：
+        #   · 曾上报过维度（26.3 mineflayer）→ 死亡/重连抖动读不到，保守判失败（防跨维度乱走）；
+        #   · 从不上报维度（旧 MCC）→ 只靠「在世」判定放行，保持兼容。
+        if dim is not None:
+            self._dim_seen = True
+            if dim not in self._warehouse_dims():
+                self._activity(
+                    "warn",
+                    f"补货途中 bot 维度={dim} 不在仓库维度 {self._warehouse_dims()}（{where}），中止取货并回建造点")
+                return False
+        elif getattr(self, "_dim_seen", False):
+            self._activity(
+                "warn", f"补货途中读不到维度（曾上报维度、此刻不可读，{where}），保守中止取货并回建造点")
+            return False
+        return True
 
     async def _ensure_food_offhand(self) -> bool:
         """确保副手 (slot 40 归一化 = 原始45) 有食物（猪排），没有则补货。

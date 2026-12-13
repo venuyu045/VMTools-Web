@@ -86,6 +86,38 @@ function createBlockHandlers(bot) {
     } catch (e) { /* 本地更新失败忽略 */ }
   }
 
+  // ── 凭空放置（2026-12-13，对齐 litematica-printer `Configs.Print.PLACE_IN_AIR`「凭空放置」）──
+  // 与普通放置的区别：不依赖「相邻可点击参考方块」，直接把 use_item_on 包的 location 指向
+  // 目标格本身（air），direction 取「目标→bot」方向的面；由服务器判定是否落地
+  // （最终仍由引擎 verify 读取服务器真实方块状态确认，绝不本地伪造）。
+  // 适用：平坦地图画（脚下有无平台均可）、真实服参考块同步滞后/垫块慢的场景。
+  // 不适用：下落方块（会掉落）、楼梯/半砖/门/床等需几何朝向或两段合并的方块（继续走普通路径）。
+  const AIR_PLACE_EXCLUDE = /stairs|_slab|_wall$|fence|_door|_trapdoor|_pane$|_plate$|_carpet|_bed$|piston|observer|_torch|_sign$|banner|_button$|lever|_rail|_snow$|_layer$|_candle|_anvil|_grindstone|_hopper|_furnace|_chest$|_barrel|_dispenser|_dropper|_brewing|_beacon|_conduit|_campfire|_lectern|_composter|_stonecutter|_smithing|_loom|_cartography|_bell$|_cauldron|_jukebox|_note_block|_tnt$|_spawner|_head$|_skull$/i;
+
+  function _isAirPlaceableSimpleBlock(name) {
+    if (!name) return false;
+    const n = String(name).toLowerCase();
+    if (isFallingBlockName(n)) return false;  // 下落方块必须走支撑检查
+    if (AIR_PLACE_EXCLUDE.test(n)) return false;  // 几何/朝向敏感块走普通路径
+    return true;
+  }
+
+  // 选择「朝向 bot」的面：把 use_item_on 的 direction 指向 bot 一侧，
+  // 命中点落在目标格朝向 bot 的那个面中心（服务器按此判定落点，与朝向无关的整块均可落位）。
+  function _chooseAirPlaceFace(pos) {
+    const cx = pos.x + 0.5, cy = pos.y + 0.5, cz = pos.z + 0.5;
+    let bx = cx, by = cy + 2.0, bz = cz;
+    try {
+      const p = bot.entity && bot.entity.position;
+      if (p) { bx = p.x; by = p.y + 1.6; bz = p.z; }
+    } catch (e) { /* ignore */ }
+    const dx = bx - cx, dy = by - cy, dz = bz - cz;
+    const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+    if (ay >= ax && ay >= az) return dy >= 0 ? FACE_VECTORS.UP : FACE_VECTORS.DOWN;
+    if (ax >= az) return dx >= 0 ? FACE_VECTORS.EAST : FACE_VECTORS.WEST;
+    return dz >= 0 ? FACE_VECTORS.SOUTH : FACE_VECTORS.NORTH;
+  }
+
   // ── 放置方块 ──
   // face: UP/DOWN/NORTH/SOUTH/WEST/EAST（点击参考方块的哪个面）
   //       AUTO = 自动选面：遍历候选面找第一个非空气、非液体的参考方块
@@ -102,7 +134,7 @@ function createBlockHandlers(bot) {
   //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
   //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
   //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, retry_wait_ms = 1500, allow_pad = true } = {}) {
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
@@ -119,6 +151,23 @@ function createBlockHandlers(bot) {
         const belowName = (below && below.name) || 'air';
         if (isAirLikeName(belowName) || isLiquidBlock(below)) {
           return { success: false, error: `下落方块无支撑（${targetName} 下方为 ${belowName}），跳过` };
+        }
+      }
+
+      // 0.5) 凭空放置（可选，默认关闭）：直接把 use_item_on 包的 location 指向目标格本身，
+      //     不找参考面、不垫块、不转头。仅对「普通整块」启用（下落块/楼梯/半砖等走普通路径）。
+      //     服务器按自身规则判定是否落位；引擎仍会在之后 verify 读真实状态，避免假成功。
+      if (place_in_air && _isAirPlaceableSimpleBlock(targetName)) {
+        if (!bot.heldItem) return { success: false, error: 'No item in hand' };
+        const airFaceVec = _chooseAirPlaceFace(pos);
+        try {
+          await bot._genericPlace({ position: pos }, airFaceVec, { swingArm: 'right', forceLook: 'ignore' });
+          if (process.env.VMT_PLACE_DIAG === '1') {
+            console.log(`[place-diag] AIR placed ${x},${y},${z} face=${airFaceVec} held=${bot.heldItem.name}`);
+          }
+          return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face: 'AIR', place_in_air: true };
+        } catch (err) {
+          return { success: false, error: `凭空放置失败：${err.message}` };
         }
       }
 

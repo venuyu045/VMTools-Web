@@ -427,7 +427,7 @@ def _parse_supply_config(raw: Optional[str]) -> dict:
         data = json.loads(raw)
         if not isinstance(data, dict):
             return default
-        return {
+        cfg = {
             "go": str(data.get("go") or default["go"]),
             "save": str(data.get("save") or default["save"]),
             "return": str(data.get("return") or default["return"]),
@@ -446,6 +446,10 @@ def _parse_supply_config(raw: Optional[str]) -> dict:
             "path_mode": str(data.get("path_mode") or ""),
             "strip_reset_mode": str(data.get("strip_reset_mode") or ""),
         }
+        # 2026-12-13：凭空放置开关——仅在显式给出时透传（缺省不写入，避免覆盖 env 默认）
+        if "place_in_air" in data:
+            cfg["place_in_air"] = bool(data.get("place_in_air"))
+        return cfg
     except Exception:
         return default
 

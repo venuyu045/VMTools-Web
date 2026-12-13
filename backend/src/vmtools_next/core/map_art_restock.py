@@ -269,17 +269,42 @@ class ShulkerRestocker:
     """
 
     def __init__(self, mcp, check_inventory: Callable, move_to_cb: Callable,
-                 activity_cb: Optional[Callable] = None, log_prefix: str = ""):
+                 activity_cb: Optional[Callable] = None, log_prefix: str = "",
+                 guard_cb: Optional[Callable] = None):
         self._mcp = mcp
         self._check_inventory = check_inventory      # async (clean_id) -> int
         self._move_to_cb = move_to_cb                # async (x, y, z) -> bool
         self._activity = activity_cb or (lambda lv, msg: None)
         self._prefix = log_prefix
         self._drained: set[tuple[int, int, int]] = set()  # 本轮已判定无货坐标
+        # 2026-12-13：取货途中的「实时环境守卫」（async (where) -> bool）。
+        # 为 None 表示不启用（向后兼容）；启用后每次逐箱寻路前都会校验 bot 是否仍在世
+        # 且仍在仓库维度，一旦为 False 立即置 _aborted 并中止整趟取货（防跨维度寻路死循环）。
+        self._guard_cb = guard_cb
+        self._aborted: bool = False
 
     def reset_drained(self) -> None:
-        """新一次补货旅程开始时清空取空记忆。"""
+        """新一次补货旅程开始时清空取空记忆与中止标志。"""
         self._drained.clear()
+        self._aborted = False
+
+    @property
+    def aborted(self) -> bool:
+        """本趟取货是否因环境守卫失败（死亡/维度丢失）而被中止。"""
+        return self._aborted
+
+    async def _guard(self, where: str) -> bool:
+        """调用实时环境守卫；失败则置中止标志并返回 False。"""
+        if self._guard_cb is None:
+            return True
+        try:
+            ok = await self._guard_cb(where)
+        except Exception:
+            ok = False
+        if not ok:
+            self._aborted = True
+            self._activity("warn", f"补货环境守卫失败（{where}），中止本趟取货并回建造点")
+        return ok
 
     async def restock_material(self, clean_id: str, target_count: int, boxes: list) -> int:
         """按坐标列表取货直到背包 ≥ target_count（或坐标取尽）。
@@ -297,6 +322,9 @@ class ShulkerRestocker:
 
         target_count = max(0, int(target_count))
         for (bx, by, bz) in boxes:
+            # 2026-12-13：一旦环境守卫判定中止（死亡/维度丢失），立即停止后续所有坐标
+            if self._aborted:
+                break
             key = (bx, by, bz)
             if key in self._drained:
                 continue
@@ -309,6 +337,8 @@ class ShulkerRestocker:
                 return have
 
             got = await self._restock_from_one(clean_id, target_count, bx, by, bz)
+            if self._aborted:
+                return got
             if got >= target_count:
                 return got
             # 本箱未取够（可能取空/容量不够）→ 继续下一个坐标做余量
@@ -329,13 +359,22 @@ class ShulkerRestocker:
         服务器每次 withdraw 立即扣箱入包（客户端背包快照在窗口期滞后，故关箱后统一确认）。
         """
         self._activity("info", f"寻路到潜影盒 ({bx},{by},{bz}) 取 {clean_id}（目标 {target_count}）")
+        # 2026-12-13：逐箱寻路前先做实时环境守卫（在世 + 仍在仓库维度）。
+        # 未通过则立即中止（不回退去「直接开箱」，否则又会在错误维度开末地箱子）。
+        if not await self._guard(f"寻路潜影盒({bx},{by},{bz})"):
+            return 0
         t0 = time.monotonic()
         moved = await self._move_to_cb(bx, by, bz)
         self._activity("debug",
                        f"寻路到 ({bx},{by},{bz}) {'成功' if moved else '失败'}，耗时 {time.monotonic() - t0:.1f}s")
+        if self._aborted:
+            return 0
         if not moved:
             self._activity("debug",
                            f"寻路到 ({bx},{by},{bz}) 失败，尝试直接开箱（bot 可能在附近）")
+            # move 失败后再确认一次环境：防止 move 过程中 bot 死亡/被传走仍去开箱
+            if not await self._guard(f"开箱前({bx},{by},{bz})"):
+                return 0
         container_id = await self._open_box(bx, by, bz)
         if not container_id:
             return 0

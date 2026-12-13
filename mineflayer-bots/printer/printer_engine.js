@@ -85,6 +85,11 @@ const DEFAULT_OPTIONS = {
   // 300~400ms/1.5s 兜底等待，直接以目标下方为参考发包（服务器判定成败，最终仍由 verify 读真实状态确认）。
   // 默认 false（保持既有行为）；平坦地面批量打印可开启以进一步提速。仅当目标正下方确有实心平台时使用。
   trustDown: false,
+  // 凭空放置（2026-12-13，对齐 litematica-printer `Configs.Print.PLACE_IN_AIR`）：
+  //   true 时把 use_item_on 包 location 指向目标格本身（不依赖相邻参考块、不垫块、不转头），
+  //   由服务器判定落位；引擎仍 verify 读真实状态，绝不本地伪造。默认 false（保持既有行为）；
+  //   ⚠️ 依赖服务端接受「对空气格 use_item_on」的放置（多数原版/宽松服接受，严格反作弊服可能拒绝）。
+  placeInAir: false,
   // 参考就绪感知（多分层/3D 结构）：流水线批内只发放「参考面已在客户端世界就绪」的块，
   //   若某块的参考邻居是「尚未放置的其它目标」则本 tick 延后，避免误触发垫块兜底（可能垫错/拖慢）。
   //   平坦单层（地图画）不受影响（下方为平台非目标）。2026-12-11 起默认 true。
@@ -1404,7 +1409,7 @@ class PrinterEngine {
       // 安全限速：真实服按每秒包数节流（safeMode 关闭时不生效，跑高速档）
       await this._awaitPacketSlot();
       const res = this.io.placeBlock
-        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook })
+        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook, place_in_air: !!this.opts.placeInAir })
         : { success: false, error: 'no placeBlock' };
       this._stats.packetsSent++;
 

@@ -826,6 +826,60 @@ async function testCase(name, fn) {
     assert.strictEqual(stZero.bot_status.food, 0, 'food=0 不得被 || 20 变成 20');
   });
 
+  // ── T-PlaceInAir：凭空放置开关透传 ──
+  await testCase('T-PlaceInAir 凭空放置开关透传（true/false）', async () => {
+    const { positionKey } = require('./schematic');
+    const mk = () => {
+      const world = new Map();
+      const captured = [];
+      let held = null;
+      const io = {
+        readBlock: (x, y, z) => world.get(positionKey(x, y, z)) || { name: 'air', props: {} },
+        getHeldItemName: () => held,
+        selectItem: async (it) => { held = String(it).replace(/^minecraft:/, ''); return { success: true, item: held }; },
+        placeBlock: async (p) => {
+          captured.push(p);
+          world.set(positionKey(p.x, p.y, p.z), { name: held, props: {} });
+          return { success: true, block: { x: p.x, y: p.y, z: p.z }, placed_with: held, face: p.face };
+        },
+        digBlock: async () => ({ success: true }),
+        moveTo: async () => ({ success: true }),
+        emit: () => {},
+      };
+      return { world, captured, io };
+    };
+    // placeInAir=true → place_in_air 应为 true
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TPA');
+      job.addTargets([[0, 64, 0, 'stone'], [1, 64, 0, 'stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 16, verify: true, verifyDelayMs: 0,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5, placeInAir: true,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine);
+      assert.ok(captured.length >= 2, '应有放置调用');
+      assert.ok(captured.every((p) => p.place_in_air === true), 'placeInAir=true 应透传 place_in_air=true');
+    }
+    // 默认（不传 placeInAir）→ place_in_air 应为 false
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TPA2');
+      job.addTargets([[0, 64, 0, 'stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 16, verify: true, verifyDelayMs: 0,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine);
+      assert.ok(captured.length >= 1, '默认应有放置调用');
+      assert.ok(captured.every((p) => p.place_in_air === false), '默认应透传 place_in_air=false');
+    }
+  });
+
   // ── 汇总 ──
   const failed = results.filter((r) => !r.ok);
   console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`);

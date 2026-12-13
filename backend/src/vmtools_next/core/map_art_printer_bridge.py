@@ -230,6 +230,10 @@ def default_engine_config() -> dict:
         "safeModeMaxPacketsPerSec": _i("VMT_MAPART_PRINTER_SAFE_MAX_PPS", 40),
         # 平坦平台信任下方参考（地图画平台场景提速，规避「参考不可读→垫块」等待）。
         "trustDown": _b("VMT_MAPART_PRINTER_TRUSTDOWN", False),
+        # 凭空放置（2026-12-13，对齐 litematica-printer PLACE_IN_AIR）：直接对目标格本身发
+        # use_item_on，不依赖相邻参考块/不垫块/不转头，显著减少真实服「磨蹭」。
+        # 默认关闭；由 env 或任务级 supply_config.place_in_air 开启（需服务端接受，严格反作弊服可能拒绝）。
+        "placeInAir": _b("VMT_MAPART_PRINTER_PLACE_IN_AIR", False),
         # 高速 look 优化（批内跳过逐块 lookAt）；2026-12-11 起默认开启。
         "fastLook": _b("VMT_MAPART_PRINTER_FASTLOOK", True),
         # 参考就绪感知：平坦单层地图画不启用（sweeper 远处区块未同步时下方读 air 会导致永久 defer、
@@ -566,6 +570,13 @@ class MapArtSweeperCoordinator:
             "stripMoveTimeoutMs": self._strip_move_timeout_ms,
             "autoAdvance": False,
         })
+        # 2026-12-13：任务级 supply_config.place_in_air 可覆盖「凭空放置」开关（无需改环境变量/重启）
+        try:
+            _pa = (self._supply_config or {}).get("place_in_air")
+            if _pa is not None:
+                self._strip_engine_config["placeInAir"] = bool(_pa)
+        except Exception:
+            pass
         self._strip_base_done = 0            # 已完成区累计真实放置数（跨区进度基线）
         self._strip_cur_region = None
         self._strip_region_stats: list = []  # 每区 {index, blocks, done, elapsed_s}
@@ -708,6 +719,10 @@ class MapArtSweeperCoordinator:
                 sleep_point=self._sleep_point,
                 on_busy_start=self._on_runtime_busy_start,
                 on_busy_end=self._on_runtime_busy_end,
+                # 2026-12-13 修复（双重死亡恢复冲突）：printer 模式下 deaths 由本协调器
+                # _recover_after_death 统一处理，关闭 BotRuntime 自带的 handle_death，
+                # 避免 /back + 降级链与协调器抢发传送/移动，导致复位不可靠、反复乱走。
+                enable_death_handler=False,
             )
         except Exception as exc:
             logger.warning("[%s] 构造补货 runtime 失败：%s", self.task_id, exc)
@@ -2448,6 +2463,34 @@ class MapArtSweeperCoordinator:
             return
         if not self._strip_anchor_saved:
             await self._strip_save_anchor()
+        # 2026-12-13 提速优化：相邻区推进时 bot 往往已在建造区、距本区起点很近，
+        # 无需每区都先 /ehomes dth 传回西侧锚点再走回来（每区白费 ~1.5s 传送 + 最多 15s 寻路）。
+        # 若当前已在建造维度、站在建造区内、且距本区起点足够近（≤64 格、高度差 ≤6），直接寻路过去。
+        try:
+            env_now = await self._player_env(fresh=True)
+            p_now = env_now.get("pos")
+            _bw = self._build_world_kind()
+            if (p_now is not None
+                    and (env_now.get("dim") is None or env_now.get("dim") == _bw)
+                    and self._build_bounds is not None
+                    and self._build_bounds.contains(p_now[0], p_now[2])
+                    and abs(float(p_now[1]) - float(_y)) <= 6.0
+                    and math.hypot(float(p_now[0]) - _cx, float(p_now[2]) - _cz) <= 64.0):
+                self.activity.push("info", f"区#{reg.index} 已在建造区且距起点较近，直接寻路（跳过传送复位）")
+                try:
+                    await self.client.move_to(int(_cx), int(_y), int(_cz), max_offset=1, timeout_ms=15000)
+                except Exception as exc:
+                    logger.debug("[%s] 区#%s 直连寻路失败（回退传送复位）：%s", self.task_id, reg.index, exc)
+                env_direct = await self._player_env(fresh=True)
+                p_direct = env_direct.get("pos")
+                if p_direct is not None:
+                    self._region_label = self._compute_region_label(p_direct)
+                    out_flag, _ = self._is_pos_out_of_area(p_direct, env_direct)
+                    if not out_flag:
+                        return
+                # 直连后仍越界/失败 → 继续走下方 /ehomes dth 传送兜底
+        except Exception:
+            pass
         cmd = (self._supply_config.get("return") or "/ehomes dth").strip()
         try:
             await self.client.send_chat(cmd)
