@@ -1604,7 +1604,9 @@ class PrinterEngine {
       if (this._stopRequested) return;
       if (!this.remaining.has(key)) continue;
       const rb = this._readBlock(t.x, t.y, t.z);
-      if (this._matches(t, rb)) this._markPlaced(key);
+      // 2026-12-13 修复（审查项5）：启动对账命中的格子本就「已符合」，不进入增量落库队列，
+      // 否则续建时会把上一轮 verified=True 的行回写成 verified=False（verified_blocks 统计回退）。
+      if (this._matches(t, rb)) this._markPlaced(key, false);
       i++;
       if (i % this.opts.reconcileChunk === 0) {
         this._emitProgress(false);
@@ -1712,7 +1714,7 @@ class PrinterEngine {
     if (set) set.delete(t.key);
   }
 
-  _markPlaced(key) {
+  _markPlaced(key, record = true) {
     if (!this.remaining.has(key)) return;
     const t = this.remaining.get(key);
     this.remaining.delete(key);
@@ -1721,7 +1723,7 @@ class PrinterEngine {
     this._cooldowns.delete(key);
     this._stateMismatch.delete(key);
     this.doneCount++;
-    if (this._placedQueue.length < 100000) {
+    if (record && this._placedQueue.length < 100000) {
       this._placedQueue.push({ x: t.x, y: t.y, z: t.z, block: t.block });
     }
     this._noteBandKey(key);

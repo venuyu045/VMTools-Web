@@ -436,6 +436,13 @@ class MapArtSweeperCoordinator:
         self._reconnecting: bool = False
         self._recover_lock = asyncio.Lock()
         self._busy_depth: int = 0
+        # 2026-12-13 修复（审查项1/4）：busy 事件独立计数与标志归属，避免与补货/死亡恢复业务标志互相踩踏；
+        # _out_of_area_fail 用于越界恢复连续失败升级为环境守卫暂停。
+        self._busy_food: int = 0
+        self._busy_rescue: int = 0
+        self._restock_busy_owned: bool = False
+        self._recover_busy_owned: bool = False
+        self._out_of_area_fail: int = 0
         self._sleep_task: Optional[asyncio.Task] = None
         self._ev_clients: list = []
         # 单次前沿扫描对「未知目标」的世界读取预算（done 目标走缓存不计入）。
@@ -725,12 +732,24 @@ class MapArtSweeperCoordinator:
         return rt
 
     async def _on_runtime_busy_start(self, kind: str) -> None:
-        """食物补给/进食/危机传送前暂停打印机，防止与引擎移动/发包冲突。"""
+        """食物补给/进食/危机传送前暂停打印机，防止与引擎移动/发包冲突。
+
+        2026-12-13 修复（审查项1）：busy 事件与协调器自身的补货(_maybe_restock)/死亡恢复
+        (_recover_after_death) 复用 _restocking/_recovering 业务标志会相互踩踏。这里改用
+        独立计数 _busy_food/_busy_rescue，并仅在本 busy 事件「首次」置起某标志时记归属，
+        busy_end 只清理自己拥有的标志，避免清掉他人正在持有的状态。
+        """
         self._busy_depth += 1
         if kind == "food":
-            self._restocking = True
+            self._busy_food += 1
+            if not self._restocking:
+                self._restocking = True
+                self._restock_busy_owned = True
         elif kind == "rescue":
-            self._recovering = True
+            self._busy_rescue += 1
+            if not self._recovering:
+                self._recovering = True
+                self._recover_busy_owned = True
         if self._busy_depth == 1:
             try:
                 await self.client.printer_pause()
@@ -740,12 +759,22 @@ class MapArtSweeperCoordinator:
     async def _on_runtime_busy_end(self, kind: str) -> None:
         self._busy_depth = max(0, self._busy_depth - 1)
         if kind == "food":
-            self._restocking = False
+            self._busy_food = max(0, self._busy_food - 1)
+            if self._busy_food == 0 and self._restock_busy_owned:
+                self._restocking = False
+                self._restock_busy_owned = False
         elif kind == "rescue":
-            self._recovering = False
+            self._busy_rescue = max(0, self._busy_rescue - 1)
+            if self._busy_rescue == 0 and self._recover_busy_owned:
+                self._recovering = False
+                self._recover_busy_owned = False
         self._last_progress_ts = time.monotonic()
+        # 2026-12-13 修复（审查项1）：仅在确无睡觉/死亡恢复/重连/补货进行时才恢复引擎，
+        # 防止「边睡/边传送/边恢复时仍放块」；只清理本 busy 事件拥有的标志。
         if self._busy_depth == 0 and not self._paused_by_user and not self._stop.is_set() \
-                and not self._paused_by_env_guard and not self._paused_by_death_loop:
+                and not self._paused_by_env_guard and not self._paused_by_death_loop \
+                and not self._sleeping and not self._recovering \
+                and not self._reconnecting and not self._restocking:
             try:
                 await self.client.printer_resume()
             except Exception:
@@ -2188,6 +2217,12 @@ class MapArtSweeperCoordinator:
                 if not env.get("online"):
                     offline_ticks += 1
                     if offline_ticks >= 10 and not self._recovering and not self._restocking:
+                        if self._reconnecting:
+                            # 2026-12-13 修复（审查项2）：已有重连在进行（事件回调触发）→
+                            # 等待其完成，勿重复调用拿到 False 而误判失败退出主循环。
+                            self._last_progress_ts = time.monotonic()
+                            await self._sleep(0.5)
+                            continue
                         if not self._is_client_connected():
                             if not await self._handle_disconnect_reconnect("连续无法读取 bot 状态"):
                                 return
@@ -2252,12 +2287,21 @@ class MapArtSweeperCoordinator:
                         await self.client.printer_pause()
                     except Exception:
                         pass
-                    await self._ensure_in_area()
-                    if not self._paused_by_user and not self._stop.is_set():
-                        try:
-                            await self.client.printer_resume()
-                        except Exception:
-                            pass
+                    # 2026-12-13 修复（审查项4）：回区失败要升级，防「pause→传送→resume」无限空转。
+                    back_ok = await self._ensure_in_area()
+                    if back_ok:
+                        self._out_of_area_fail = 0
+                        if not self._paused_by_user and not self._stop.is_set():
+                            try:
+                                await self.client.printer_resume()
+                            except Exception:
+                                pass
+                    else:
+                        self._out_of_area_fail += 1
+                        if self._out_of_area_fail >= 5:
+                            await self._pause_for_env_guard(
+                                f"连续 {self._out_of_area_fail} 次无法回到建造区（{out_reason}）")
+                            return
                     self._recover_events += 1
                     self._report_retries = self._recover_events
 
@@ -2557,12 +2601,21 @@ class MapArtSweeperCoordinator:
                     await self.client.printer_pause()
                 except Exception:
                     pass
-                await self._ensure_in_area()
-                if not self._paused_by_user and not self._stop.is_set():
-                    try:
-                        await self.client.printer_resume()
-                    except Exception:
-                        pass
+                # 2026-12-13 修复（审查项4）：回区失败升级，防无限空转。
+                back_ok = await self._ensure_in_area()
+                if back_ok:
+                    self._out_of_area_fail = 0
+                    if not self._paused_by_user and not self._stop.is_set():
+                        try:
+                            await self.client.printer_resume()
+                        except Exception:
+                            pass
+                else:
+                    self._out_of_area_fail += 1
+                    if self._out_of_area_fail >= 5:
+                        await self._pause_for_env_guard(
+                            f"连续 {self._out_of_area_fail} 次无法回到建造区（{out_reason}）")
+                        return st
                 last_stall_ts = time.monotonic()
             total = int(self._task_total or len(self.targets))
             await self._emit_strip_progress(st, base)
@@ -2707,7 +2760,14 @@ class MapArtSweeperCoordinator:
                 term_st = await self._await_engine_terminal(base)
                 # 断线恢复：等待重连并在本区重新接续，绝不误把未建区计为已完成跳过
                 if str((term_st or {}).get("state") or "").lower() == "disconnected" and not self._stop.is_set():
-                    if await self._handle_disconnect_reconnect(f"区#{reg.index} 执行中掉线"):
+                    # 2026-12-13 修复（审查项2）：先等待可能正在进行的重连完成，避免重复调用返回 False
+                    # 被误当失败而跳过本区（造成该区漏建却继续推进）。
+                    while self._reconnecting and not self._stop.is_set():
+                        await self._sleep(1.0)
+                    ok_conn = self._is_client_connected()
+                    if not ok_conn:
+                        ok_conn = await self._handle_disconnect_reconnect(f"区#{reg.index} 执行中掉线")
+                    if ok_conn:
                         ok_retry = await self._load_and_start_strip_region(reg)
                         if ok_retry:
                             term_st = await self._await_engine_terminal(base)
@@ -2848,17 +2908,22 @@ class MapArtSweeperCoordinator:
         if not self._persist:
             return
         if self._placed_dirty and self._store is not None:
-            dirty = self._placed_dirty
-            self._placed_dirty = []
+            # 2026-12-13 修复（审查项6）：先 flush 成功再移除已提交前缀，失败则保留本批待下次重试，
+            # 避免 flush 异常时整批静默丢失（长跑中途 DB 滞后）。
+            dirty = list(self._placed_dirty)
             try:
                 norm_dirty = [
                     (int(item[0]), int(item[1]), int(item[2]),
                      str(item[3]) if len(item) > 3 else self._target_block_by_key.get((int(item[0]), int(item[1]), int(item[2])), "placed"))
                     for item in dirty
                 ]
-                self._store.flush_placed(norm_dirty, self.bot_id)
+                n = self._store.flush_placed(norm_dirty, self.bot_id)
+                if n and n > 0:
+                    del self._placed_dirty[:len(dirty)]
+                else:
+                    logger.debug("[%s] flush_placed 返回 0，保留 %d 条待下次重试", self.task_id, len(dirty))
             except Exception as exc:
-                logger.debug("[%s] flush_placed failed: %s", self.task_id, exc)
+                logger.warning("[%s] flush_placed failed, 保留 %d 条待重试: %s", self.task_id, len(dirty), exc)
         try:
             from vmtools_next.data.db import get_session_factory
             from vmtools_next.data.models.build_map_art import MapArtTask
