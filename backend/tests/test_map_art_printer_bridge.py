@@ -747,3 +747,67 @@ def test_parse_supply_config_carries_path_mode():
     cfg2 = _parse_supply_config(_json.dumps({}))
     assert cfg2["path_mode"] == ""
     assert cfg2["strip_reset_mode"] == ""
+
+
+@pytest.mark.asyncio
+async def test_return_to_work_position_uses_ehomes_dth_after_death():
+    """2026-12-13：死亡重生后用「返回工作位置」指令 /ehomes dth 复位并校验到位。"""
+    targets = _flat_targets(8, 8)
+    client = _RecordingClient(targets, start=(9999.0, 64.0, 9999.0))
+
+    async def _send(msg):
+        client.chats.append(msg)
+        if str(msg).strip() == "/ehomes dth":
+            client.pos = [3.5, 64.0, 3.5]   # 传送后落到建造区内
+        return {"success": True}
+
+    client.send_chat = _send
+    coord = MapArtSweeperCoordinator(
+        task_id="t-return", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=client, auto_advance=False, poll_ms=80,
+        move_interval_ms=0, persist=False, sleep=lambda s: asyncio.sleep(0),
+        region_mode=False, supply_config={"return": "/ehomes dth"},
+    )
+
+    async def _noop():
+        return None
+
+    coord._refresh_supply_config = _noop
+    ok = await coord._return_to_work_position("死亡重生后")
+    assert ok is True
+    assert "/ehomes dth" in client.chats, f"应发送 /ehomes dth，实际 {client.chats}"
+
+
+@pytest.mark.asyncio
+async def test_recover_after_death_calls_return_to_work_position_first():
+    """2026-12-13：死亡恢复流程必须先调用 _return_to_work_position（/ehomes dth 复位）。"""
+    targets = _flat_targets(4, 4)
+    client = _RecordingClient(targets, start=(5.0, 64.0, 5.0))
+    coord = MapArtSweeperCoordinator(
+        task_id="t-rec", task=_Task(), targets=targets,
+        bot_id="b", bot_name="B", client=client, auto_advance=False, poll_ms=80,
+        move_interval_ms=0, persist=False, sleep=lambda s: asyncio.sleep(0),
+        region_mode=False, supply_config={"return": "/ehomes dth"},
+    )
+    calls = []
+
+    async def _wr(timeout_s=60.0):
+        return {"online": True, "dim": None, "pos": (5.0, 64.0, 5.0), "health": 20}
+
+    async def _ret(reason=""):
+        calls.append(reason)
+        return True
+
+    async def _dim(reason=""):
+        return True
+
+    async def _area():
+        return True
+
+    coord._wait_respawn = _wr
+    coord._return_to_work_position = _ret
+    coord._ensure_build_dimension = _dim
+    coord._ensure_in_area = _area
+    await coord._recover_after_death()
+    assert calls, "死亡重生后应先调用 _return_to_work_position（/ehomes dth 复位）"
+    assert not coord._paused_by_env_guard

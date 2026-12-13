@@ -1703,6 +1703,12 @@ class MapArtSweeperCoordinator:
                     return
                 self.activity.push(
                     "info", f"已复活：维度={env.get('dim')} 位置={env.get('pos')} 血量={env.get('health')}")
+                # 2026-12-13（用户要求）：死亡重生后，先用「返回工作位置」指令（默认 /ehomes dth）复位
+                # 到建造点；到位则跳过后续寻路启发式，未到位再走维度/区域兜底。
+                if await self._return_to_work_position("死亡重生后"):
+                    self.activity.push("info", "死亡重生后已用返回工作位置指令复位回建造点")
+                else:
+                    self.activity.push("warn", "死亡重生后用返回工作位置指令未确认到位，继续按维度/区域复位兜底")
                 # 1) 若不在建造维度 → 跨维度传送回建造点
                 if not await self._ensure_build_dimension("死亡复活后"):
                     self.activity.push("error", "死亡复活后无法回到建造维度，暂停等待人工处理")
@@ -3137,6 +3143,56 @@ class MapArtSweeperCoordinator:
                 last = p
             await self._sleep(0.5)
         return env
+
+    def _pos_in_build_area(self, pos) -> bool:
+        """位置是否在建造区（含高度容差）。pos 为空返回 False。"""
+        if pos is None:
+            return False
+        b = self._bounds
+        if b is None:
+            return True
+        x0, x1, y0, y1, z0, z1 = b
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        if py < float(y0) - 4.0 or py > float(y1) + 8.0:
+            return False
+        if self._build_bounds is not None:
+            return self._build_bounds.contains(px, pz)
+        return (x0 - 16 <= px <= x1 + 16) and (z0 - 16 <= pz <= z1 + 16)
+
+    async def _return_to_work_position(self, reason: str = "") -> bool:
+        """用「返回工作位置」指令（``supply_config.return``，默认 ``/ehomes dth``）把 bot 复位到建造点。
+
+        2026-12-13 用户要求：bot 死亡重生产后先发射一次返回工作位置指令复位，再校验
+        维度=建造维度且位置在建造区内；到位返回 True。指令/维度/位置任一不满足返回 False，
+        由调用方继续走维度/区域兜底（不在此处暂停）。
+        """
+        try:
+            await self._refresh_supply_config()
+        except Exception:
+            pass
+        cmd = str((self._supply_config or {}).get("return") or "/ehomes dth").strip()
+        if not cmd:
+            return False
+        try:
+            await self.client.send_chat(cmd)
+            self.activity.push("info", f"发送返回工作位置指令（{cmd}）复位（{reason}）")
+        except Exception as exc:
+            logger.debug("[%s] 返回工作位置指令 %s 异常：%s", self.task_id, cmd, exc)
+            return False
+        bw = self._build_world_kind()
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            env = await self._player_env(fresh=True)
+            if env.get("online"):
+                dim_ok = (env.get("dim") is None or env.get("dim") == bw)
+                if dim_ok and self._pos_in_build_area(env.get("pos")):
+                    p = env["pos"]
+                    self.activity.push(
+                        "info", f"已返回工作位置（{cmd}，{reason}）：({p[0]:.1f},{p[1]:.1f},{p[2]:.1f})")
+                    return True
+            await self._sleep(1.0)
+        self.activity.push("warn", f"返回工作位置指令（{cmd}）未确认到位（{reason}）")
+        return False
 
     async def _teleport_to_build(self, reason: str = "") -> bool:
         """发跨维度传送指令回建造点（return → return_fixed），轮询直到维度=建造维度。"""
