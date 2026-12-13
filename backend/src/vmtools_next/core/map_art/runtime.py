@@ -145,6 +145,8 @@ class BotRuntime:
         self._min_restock_interval_s: float = self.settings.min_restock_interval_s
         self._last_restock_at: float = 0.0
         self._no_gain_cycles: int = 0
+        # 2026-12-14：逐色补货传送后等待 chunk 加载/落地的秒数（全量补货逐色路径用；测试可置 0）。
+        self._item_teleport_wait_s: float = 2.0
 
         # ── 移动 / 放置参数 ──
         self._stand_y_offset: int = self.settings.stand_y_offset
@@ -2487,40 +2489,64 @@ class BotRuntime:
                 return False
             self._activity("info", f"暂存当前位置（{self._supply_cfg.get('save', '/esethome dth')}）")
             await asyncio.sleep(1.5)
-            r2 = await self.mcp.send_chat(self._supply_cfg.get("go", "/ehomes mdssj"))
-            if isinstance(r2, dict) and r2.get("success") is False:
-                logger.warning("[%s] go command failed: %s", self.bot_id, r2.get("error", "?"))
-                return False
-            self._activity("info", f"传送前往仓库（{self._supply_cfg.get('go', '/ehomes mdssj')}）")
-            self._activity("debug", "传送指令已发出，等待 3.5s 让 chunk 加载、bot 落地...")
-            await asyncio.sleep(3.5)
-            self._activity("debug", "等待完成，开始逐个取货")
-            # 2026-12-12：传送仓库后必须确认已在补货仓库维度；否则（仍在主世界/传送被拦）
-            # 绝不逐箱 move_to（末地坐标跨维度寻路必失败 → 反复意图寻路仓库），直接返回建造点。
-            if not await self._verify_warehouse_dimension(timeout_s=8.0):
+            # 2026-12-14（逐色补货修复）：判断是否走「逐色传送」——
+            # 配了每色自定义补货指令（item_commands）或每色 home（item_homes）时，
+            # 不再"一次锚点 + 逐色逐箱寻路"，改为对每种颜色分别发对应传送指令。
+            # 生产反馈：任务配了「颜色→指令」后，bot 传过去仍只拿一个颜色，之后一路
+            # 寻路到另一个颜色的潜影盒——根因是全量补货路径没走逐色指令。
+            per_color = bool(
+                (self._use_item_commands and self._item_commands)
+                or (self._use_item_homes and self._supply_homes)
+            )
+            if per_color:
                 self._activity(
-                    "error",
-                    f"补货传送后不在仓库维度（期望 {self._warehouse_dims()}），"
-                    f"放弃本次逐箱取货并返回建造点（防止主世界寻路末地死循环）")
-                try:
-                    await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
-                    await asyncio.sleep(1.5)
-                except Exception:
-                    pass
-                self._last_pos = None
-                self.progress.state = "placing"
-                return False
+                    "info",
+                    f"逐色补货模式：按颜色分别传送取货（{len(need_with_boxes)} 色，"
+                    f"共 {len(self._item_commands or {})} 条逐色指令）")
+            else:
+                r2 = await self.mcp.send_chat(self._supply_cfg.get("go", "/ehomes mdssj"))
+                if isinstance(r2, dict) and r2.get("success") is False:
+                    logger.warning("[%s] go command failed: %s", self.bot_id, r2.get("error", "?"))
+                    return False
+                self._activity("info", f"传送前往仓库（{self._supply_cfg.get('go', '/ehomes mdssj')}）")
+                self._activity("debug", "传送指令已发出，等待 3.5s 让 chunk 加载、bot 落地...")
+                await asyncio.sleep(3.5)
+                self._activity("debug", "等待完成，开始逐个取货")
+                # 2026-12-12：传送仓库后必须确认已在补货仓库维度；否则（仍在主世界/传送被拦）
+                # 绝不逐箱 move_to（末地坐标跨维度寻路必失败 → 反复意图寻路仓库），直接返回建造点。
+                if not await self._verify_warehouse_dimension(timeout_s=8.0):
+                    self._activity(
+                        "error",
+                        f"补货传送后不在仓库维度（期望 {self._warehouse_dims()}），"
+                        f"放弃本次逐箱取货并返回建造点（防止主世界寻路末地死循环）")
+                    try:
+                        await self.mcp.send_chat(self._supply_cfg.get("return", "/ehomes dth"))
+                        await asyncio.sleep(1.5)
+                    except Exception:
+                        pass
+                    self._last_pos = None
+                    self.progress.state = "placing"
+                    return False
 
             # 4) ShulkerRestocker 逐个补齐（满足度最低优先；dryTicks/背包满/背包确认；补两轮）
             restocker = self._get_restocker()
             restocker.reset_drained()
+            # 逐色模式每轮进入前重置锚点状态：未配逐色的颜色每轮可回退发一次仓库锚点。
+            anchor_ref: dict = {"sent": not per_color}
             for _round in range(2):
                 if not need_with_boxes or restocker.aborted:
                     break
                 next_round: list = []
+                if per_color:
+                    anchor_ref = {"sent": False}
                 for need in need_with_boxes:
                     if restocker.aborted:
                         break
+                    # 逐色补货：取该色前先传送到该色仓库点（未配逐色的颜色回退锚点）。
+                    if per_color and not await self._restock_position_for_color(
+                            need.item_id, anchor_ref=anchor_ref):
+                        next_round.append(need)
+                        continue
                     have = await restocker.restock_material(need.item_id, need.target, need.boxes)
                     if have < need.target:
                         next_round.append(need)
@@ -2620,6 +2646,63 @@ class BotRuntime:
             logger.warning("[%s] Full restock failed: %s", self.bot_id, e)
             self._activity("warn", f"全量补货异常：{e}")
             return False
+
+    async def _restock_position_for_color(self, item_id: str, *, anchor_ref: dict) -> bool:
+        """全量补货时，把 bot 移到「该颜色的补货仓库位置」再取货（2026-12-14 逐色传送修复）。
+
+        背景：原 ``_do_full_restock`` 只发一次仓库锚点 ``go`` 指令，随后对每种颜色用
+        ``ShulkerRestocker.restock_material`` **逐箱 move_to 寻路**取货。生产任务配置了
+        「每色自定义补货指令」（``item_commands``，如 ``light_blue → /ehomes danlanse``）
+        后，用户仍看到 bot「传过去只拿一个颜色，之后一路寻路到另一个颜色的潜影盒」——
+        根因就是全量补货路径没有走逐色指令。本方法把「到货」抽象成按色入口：
+
+        - 该色配了 ``item_commands`` 或逐色 home（``item_homes``）→ 发该色传送指令，
+          并校验「已在补货仓库维度」；
+        - 该色没配逐色 → 回退到仓库锚点 ``go`` 指令（每轮只发一次，``anchor_ref`` 记录），
+          保留「部分颜色没配逐色」时的可用性；
+        - 传送后统一 ``_verify_warehouse_dimension``；不通过返回 ``False``（调用方跳过该色
+          本轮，避免在错误维度对箱子坐标寻路 → 跨维度死循环）。
+
+        ``anchor_ref``：跨颜色共享的可变字典，``{"sent": bool}`` 记录本轮锚点是否已发送。
+        """
+        item_id = self._normalize_item_id(item_id)
+        cmd = self._item_command_for(item_id) if self._use_item_commands else None
+        if not cmd:
+            home = self._supply_home_for(item_id)
+            if home:
+                cmd = f"/ehomes {home}"
+        if cmd:
+            self._activity("info", f"逐色补货：缺 {item_id} → 传送补货指令 {cmd}")
+            try:
+                r = await self.mcp.send_chat(cmd)
+                if isinstance(r, dict) and r.get("success") is False:
+                    self._activity("warn", f"逐色传送 {cmd} 失败：{r.get('error', '?')}")
+            except Exception as e:
+                self._activity("warn", f"逐色传送 {cmd} 异常：{e}")
+                return False
+            await asyncio.sleep(self._item_teleport_wait_s)
+            # 2026-12-12 守卫：逐色传送后必须确认已在补货仓库维度，否则跳过该色（防跨维度寻路）
+            if not await self._verify_warehouse_dimension(timeout_s=5.0):
+                self._activity(
+                    "warn", f"逐色传送 {cmd} 后不在仓库维度，跳过该色取货（避免跨维度寻路）")
+                return False
+            return True
+        # 回退：该色没有逐色指令/home → 用仓库锚点（每轮只发一次）
+        if not anchor_ref.get("sent"):
+            anchor_ref["sent"] = True
+            try:
+                r_go = await self.mcp.send_chat(self._supply_cfg.get("go", "/ehomes mdssj"))
+                if isinstance(r_go, dict) and r_go.get("success") is False:
+                    self._activity("warn", f"传送仓库失败：{r_go.get('error', '?')}")
+            except Exception as e:
+                self._activity("warn", f"传送仓库异常：{e}")
+                return False
+            await asyncio.sleep(3.5)
+            if not await self._verify_warehouse_dimension(timeout_s=8.0):
+                self._activity(
+                    "warn", "传送仓库后不在仓库维度，跳过该色取货（避免跨维度寻路）")
+                return False
+        return True
 
     # ──────────────────────────────────────────────────────────────
     # 需求 A：小区（region）批量补货 —— 一次取够一个建造小区的全部颜色
