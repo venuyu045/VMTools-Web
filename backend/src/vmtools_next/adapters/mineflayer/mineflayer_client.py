@@ -73,6 +73,8 @@ METHOD_MOVE_TO,
     METHOD_FIND_BED,
     METHOD_SLEEP_AT,
     METHOD_WAKE_UP,
+    # 2026-12-14 与床交互一次（保存重生点，白天可触发）
+    METHOD_INTERACT_BED,
     # 2026-12-08 打印机（投影自动建造）
     METHOD_PRINTER_LOAD_JOB,
     METHOD_PRINTER_START,
@@ -656,6 +658,20 @@ class MineflayerBridgeClient(AbstractBotAgent):
         """手动唤醒（天亮后 bot 自动醒，一般无需调用）。"""
         return await self._send_request(METHOD_WAKE_UP, {},
                                         timeout=5.0)
+
+    async def interact_bed(self, x: int, y: int, z: int,
+                           timeout_ms: int = 20000) -> dict:
+        """与睡觉点（床）交互一次：走到床旁右键，用于「保存重生点」（2026-12-14）。
+
+        不检查昼夜（白天也可调用）；返回 {success, interacted, bed, time_of_day,
+        day_time, hint}。⚠️ 原版服务器白天右键床不会写重生点（只提示"不能休息"），
+        实际是否保存重生点取决于服务器；结果里 day_time/hint 会如实告知。
+        reason 可能为：no_entity / bed_not_found_at_point / path_failed / interact_failed。
+        """
+        return await self._send_request(METHOD_INTERACT_BED, {
+            "x": x, "y": y, "z": z,
+            "timeout_ms": timeout_ms,
+        }, timeout=timeout_ms / 1000 + 10.0)
 
     # ── 玩家操控（背包页移动控制台：前后左右/跳跃/蹲下/视角） ──
 

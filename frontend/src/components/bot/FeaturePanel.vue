@@ -82,6 +82,13 @@
         <button class="pixel-btn outline" :disabled="!status?.sleep_point || sleepingNow" @click="sleepNow">
           {{ sleepingNow ? '睡觉中…' : '立即睡一次（测试）' }}
         </button>
+        <button class="pixel-btn outline" :disabled="!status?.sleep_point || interacting" @click="interactBed">
+          {{ interacting ? '交互中…' : '与床交互（设置重生点）' }}
+        </button>
+      </div>
+      <div class="point-hint">
+        提示：原版服务器只有「夜晚成功入睡」才保存重生点；白天点「与床交互」只会右键床一次，
+        不会保存重生点（需夜晚入睡，或用 /spawnpoint 命令）。
       </div>
     </div>
 
@@ -101,6 +108,7 @@ const props = defineProps<{ botId: string }>()
 const loading = ref(false)
 const toggling = ref(false)
 const sleepingNow = ref(false)
+const interacting = ref(false)
 const status = ref<any>(null)
 const point = reactive({ x: 0, y: 0, z: 0 })
 let timer: number | undefined
@@ -222,6 +230,29 @@ async function sleepNow() {
     ElMessage.error(errMsg(e, '睡觉失败'))
   } finally {
     sleepingNow.value = false
+  }
+}
+
+// 与床交互一次（保存重生点；白天也可触发，2026-12-14）。
+// 注：原版服务器白天右键床不会保存重生点，成功时若 day_time=true 会提示用户。
+async function interactBed() {
+  if (interacting.value) return
+  interacting.value = true
+  try {
+    const resp = await botApi.interactBed(props.botId)
+    const r = resp.data?.result || {}
+    if (!resp.data?.success) {
+      ElMessage.warning(`交互失败：${r.reason || '未知原因'}`)
+    } else if (r.day_time) {
+      ElMessage.warning(r.hint || '已与床交互；当前白天，原版服务器不会保存重生点')
+    } else {
+      ElMessage.success(r.hint || '已与床交互')
+    }
+    await load()
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '与床交互失败'))
+  } finally {
+    interacting.value = false
   }
 }
 

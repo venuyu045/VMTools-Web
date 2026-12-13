@@ -144,4 +144,8 @@ export const botApi = {
   sleepNow(botId: string) {
     return client.post(`/mcc-bots/${botId}/sleep`)
   },
+  // 与已设置的床交互一次（保存重生点；白天也可触发，2026-12-14）
+  interactBed(botId: string) {
+    return client.post(`/mcc-bots/${botId}/sleep/interact-bed`)
+  },
 }

@@ -85,6 +85,8 @@ METHOD_GET_TIME_STATUS = "get_time_status"
 METHOD_FIND_BED = "find_bed"
 METHOD_SLEEP_AT = "sleep_at"
 METHOD_WAKE_UP = "wake_up"
+# 与床交互一次（保存重生点；不检查昼夜，白天手动触发，2026-12-14）
+METHOD_INTERACT_BED = "interact_bed"
 
 # ── 打印机（投影自动建造，2026-12-08）──────────────────────────────
 # 由 mf bot 进程内运行的 printer_engine 提供；后端通过下列方法载入投影/启停/查询。

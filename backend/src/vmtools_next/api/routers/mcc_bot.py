@@ -1438,3 +1438,26 @@ async def sleep_now(bot_id: str, db: Session = Depends(get_db),
         raise HTTPException(502, f"MCP error: {str(e) or repr(e)}")
     finally:
         if owned: await client.disconnect()
+
+
+@router.post("/{bot_id}/sleep/interact-bed")
+async def sleep_interact_bed(bot_id: str, db: Session = Depends(get_db),
+                             user=Depends(require_admin)):
+    """与已设置的床交互一次（保存重生点；白天也可触发，2026-12-14）。
+
+    让 bot 走到「睡觉点」的床旁并右键一次。⚠️ 原版服务器只有夜晚成功入睡才写重生点，
+    白天右键床通常只提示"不能休息"、不保存重生点；结果里的 ``day_time`` / ``hint``
+    会如实告知，调用方/前端据此提示用户。
+    """
+    bot = _get_scoped_bot(db, user, bot_id)
+    if bot.sleep_x is None or bot.sleep_y is None or bot.sleep_z is None:
+        raise HTTPException(400, "未配置睡觉点，请先在「功能」tab 保存床的坐标")
+    client, owned = await _get_sleep_client(bot_id, db, user)
+    try:
+        result = await client.interact_bed(x=bot.sleep_x, y=bot.sleep_y, z=bot.sleep_z,
+                                           timeout_ms=20000)
+        return {"success": bool(result.get("success")), "bot_id": bot_id, "result": result}
+    except (MccMcpError, MineflayerError) as e:
+        raise HTTPException(502, f"MCP error: {str(e) or repr(e)}")
+    finally:
+        if owned: await client.disconnect()

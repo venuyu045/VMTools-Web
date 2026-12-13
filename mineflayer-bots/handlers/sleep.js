@@ -317,6 +317,95 @@ function createSleepHandlers(bot, ctx = {}) {
     }
   }
 
+  // ── 与床交互一次（保存重生点；不检查昼夜，供白天手动触发，2026-12-14）──
+  // 说明：原版服务器只有「夜晚成功入睡」才会写重生点；白天右键床通常只提示
+  // "你现在不能休息"，并不会保存重生点。本方法只负责「走到床旁右键一次」，并如实
+  // 返回当前是否白天（day_time），由调用方/用户判断服务器是否真的保存了重生点。
+  async function interact_bed({ x, y, z, timeout_ms = 20000 } = {}) {
+    if (!bot.entity) return { success: false, reason: 'no_entity' };
+    const point = new Vec3(Math.floor(Number(x) || 0), Math.floor(Number(y) || 0), Math.floor(Number(z) || 0));
+    let bed = null;
+    try {
+      bed = bot.findBlock({ matching: (b) => bot.isABed(b), maxDistance: 8, point });
+    } catch (err) {
+      return { success: false, reason: 'find_block_error:' + err.message };
+    }
+    if (!bed) {
+      return {
+        success: false, reason: 'bed_not_found_at_point',
+        point: { x: point.x, y: point.y, z: point.z },
+      };
+    }
+    // 走到床旁（2.5 格内可右键）
+    const dist = bot.entity.position.distanceTo(bed.position);
+    if (dist > 2.5) {
+      let moved = false;
+      try {
+        if (dist > 32) {
+          const r = await pathTo(bot, bed.position.x, bed.position.y, bed.position.z, {
+            maxOffset: 2,
+            timeoutMs: Math.min(timeout_ms, 30000),
+            onLog: (m) => console.log(`[interact_bed][baritone] ${m}`),
+          });
+          moved = !!r.success;
+        } else {
+          moved = await new Promise((resolve) => {
+            let done = false;
+            let timer = null;
+            const cleanup = () => {
+              bot.removeListener('goal_reached', onGoal);
+              bot.removeListener('path_stop', onStop);
+              if (timer) clearTimeout(timer);
+            };
+            const finish = (ok) => { if (done) return; done = true; cleanup(); resolve(ok); };
+            const onGoal = () => finish(true);
+            const onStop = () => finish(false);
+            bot.once('goal_reached', onGoal);
+            bot.once('path_stop', onStop);
+            timer = setTimeout(() => {
+              try { bot.pathfinder.stop(); } catch (e) { /* ignore */ }
+              finish(false);
+            }, Math.min(timeout_ms, 15000));
+            try {
+              bot.pathfinder.setGoal(new GoalNear(bed.position.x, bed.position.y, bed.position.z, 2));
+            } catch (e) { finish(false); }
+          });
+        }
+      } catch (err) {
+        return { success: false, reason: 'path_error:' + err.message };
+      }
+      if (!moved) {
+        return {
+          success: false, reason: 'path_failed',
+          target: { x: bed.position.x, y: bed.position.y, z: bed.position.z },
+        };
+      }
+    }
+    // 右键床（activateBlock 直接发 use block，不触发 mineflayer 的夜晚预检）
+    try {
+      await bot.activateBlock(bed);
+    } catch (err) {
+      return {
+        success: false, reason: 'interact_failed:' + err.message,
+        bed: { x: bed.position.x, y: bed.position.y, z: bed.position.z },
+      };
+    }
+    const tod = normalizeTimeOfDay(bot.time ? bot.time.timeOfDay : null);
+    const thunderstorm = bot.isRaining && (bot.thunderState > 0);
+    const dayTime = tod !== null && tod >= 0 && tod < 13000 && !thunderstorm;
+    return {
+      success: true,
+      interacted: true,
+      bed: { x: bed.position.x, y: bed.position.y, z: bed.position.z },
+      time_of_day: tod,
+      day_time: dayTime,
+      // 诚实提示：原版白天右键床不会写重生点
+      hint: dayTime
+        ? '已与床交互；当前为白天，原版服务器不会保存重生点（需夜晚入睡，或用 /spawnpoint 命令）'
+        : '已与床交互',
+    };
+  }
+
   // ── 手动唤醒 ──
   async function wake_up({} = {}) {
     if (!bot.isSleeping) return { success: false, reason: 'already_awake' };
@@ -328,7 +417,7 @@ function createSleepHandlers(bot, ctx = {}) {
     }
   }
 
-  return { get_time_status, find_bed, sleep_at, wake_up };
+  return { get_time_status, find_bed, sleep_at, interact_bed, wake_up };
 }
 
 module.exports = { createSleepHandlers };
