@@ -863,7 +863,7 @@ async function testCase(name, fn) {
       assert.ok(captured.length >= 2, '应有放置调用');
       assert.ok(captured.every((p) => p.place_in_air === true), 'placeInAir=true 应透传 place_in_air=true');
     }
-    // 默认（不传 placeInAir）→ place_in_air 应为 false
+    // 默认（2026-12-13 起 DEFAULT placeInAir=true）→ 不传也应透传 place_in_air=true
     {
       const { captured, io } = mk();
       const job = new PrinterJob('TPA2');
@@ -876,7 +876,22 @@ async function testCase(name, fn) {
       engine.loadJob(job);
       await runUntilComplete(engine);
       assert.ok(captured.length >= 1, '默认应有放置调用');
-      assert.ok(captured.every((p) => p.place_in_air === false), '默认应透传 place_in_air=false');
+      assert.ok(captured.every((p) => p.place_in_air === true), '默认应透传 place_in_air=true（默认开启）');
+    }
+    // 显式 placeInAir=false → 应透传 false（用于严格服回退）
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TPA3');
+      job.addTargets([[0, 64, 0, 'stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 16, verify: true, verifyDelayMs: 0,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5, placeInAir: false,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine);
+      assert.ok(captured.length >= 1, '应有放置调用');
+      assert.ok(captured.every((p) => p.place_in_air === false), 'placeInAir=false 应透传 place_in_air=false');
     }
   });
 

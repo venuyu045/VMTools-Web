@@ -87,9 +87,10 @@ const DEFAULT_OPTIONS = {
   trustDown: false,
   // 凭空放置（2026-12-13，对齐 litematica-printer `Configs.Print.PLACE_IN_AIR`）：
   //   true 时把 use_item_on 包 location 指向目标格本身（不依赖相邻参考块、不垫块、不转头），
-  //   由服务器判定落位；引擎仍 verify 读真实状态，绝不本地伪造。默认 false（保持既有行为）；
+  //   由服务器判定落位；引擎仍 verify 读真实状态，绝不本地伪造。2026-12-13 起【默认开启】；
+  //   后端会显式下发 placeInAir（env/任务级可关），此默认仅作引擎单独运行时的兜底。
   //   ⚠️ 依赖服务端接受「对空气格 use_item_on」的放置（多数原版/宽松服接受，严格反作弊服可能拒绝）。
-  placeInAir: false,
+  placeInAir: true,
   // 参考就绪感知（多分层/3D 结构）：流水线批内只发放「参考面已在客户端世界就绪」的块，
   //   若某块的参考邻居是「尚未放置的其它目标」则本 tick 延后，避免误触发垫块兜底（可能垫错/拖慢）。
   //   平坦单层（地图画）不受影响（下方为平台非目标）。2026-12-11 起默认 true。

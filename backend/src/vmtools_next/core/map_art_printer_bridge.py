@@ -232,8 +232,9 @@ def default_engine_config() -> dict:
         "trustDown": _b("VMT_MAPART_PRINTER_TRUSTDOWN", False),
         # 凭空放置（2026-12-13，对齐 litematica-printer PLACE_IN_AIR）：直接对目标格本身发
         # use_item_on，不依赖相邻参考块/不垫块/不转头，显著减少真实服「磨蹭」。
-        # 默认关闭；由 env 或任务级 supply_config.place_in_air 开启（需服务端接受，严格反作弊服可能拒绝）。
-        "placeInAir": _b("VMT_MAPART_PRINTER_PLACE_IN_AIR", False),
+        # 2026-12-13 起【默认开启】；可用 env VMT_MAPART_PRINTER_PLACE_IN_AIR=0 或
+        # 任务级 supply_config.place_in_air=false 关闭（严格反作弊服若拒绝放置则关掉回退普通参考放置）。
+        "placeInAir": _b("VMT_MAPART_PRINTER_PLACE_IN_AIR", True),
         # 高速 look 优化（批内跳过逐块 lookAt）；2026-12-11 起默认开启。
         "fastLook": _b("VMT_MAPART_PRINTER_FASTLOOK", True),
         # 参考就绪感知：平坦单层地图画不启用（sweeper 远处区块未同步时下方读 air 会导致永久 defer、
