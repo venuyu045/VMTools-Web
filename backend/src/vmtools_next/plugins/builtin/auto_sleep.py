@@ -128,15 +128,35 @@ class Plugin(IPlugin):
     # ── 事件 ──
 
     async def on_event(self, event_type: str, payload: dict) -> None:
-        if not self._enabled:
-            return
         bot_id = payload.get("bot_id") or ""
         if not bot_id:
             return
-        if event_type == "bot_spawned":
-            self._ensure_loop(bot_id)
-        elif event_type == "bot_disconnected":
+        if event_type == "bot_disconnected":
             self._stop_loop(bot_id)
+            return
+        # 2026-12-14 自愈：任何事件（含每 5s 的 status）都确保该 bot 的轮询 loop 在跑，
+        # 不再仅依赖 bot_spawned——「插件启用/服务重启时 bot 已在线」不会再有 bot_spawned，
+        # 若只监听它则 loop 永不启动（此前"永昼不生效"的编码层根因之一）。dispatch 已按
+        # 「该 bot 是否启用本插件」过滤，能收到事件即代表该 bot 应启用，可安全自愈。
+        self._ensure_loop(bot_id)
+
+    async def on_bot_toggle(self, bot_id: str, enabled: bool) -> None:
+        """per-bot 开关联动：启用即启动该 bot 的轮询 loop，禁用即停止（2026-12-14）。
+
+        由 ``PluginManager.set_bot_enabled``（前端「功能 tab」永昼开关）调用，
+        使单 bot 开关即时生效，不必等 bot_spawned 时序。
+        """
+        if not bot_id:
+            return
+        if enabled:
+            # per-bot 显式启用优先级最高：即使全局开关关闭也允许本 bot 的 loop 运行。
+            self._enabled = True
+            self._ensure_loop(bot_id)
+            logger.info("auto_sleep 已为 bot {} 启动轮询 loop（per-bot 启用）", bot_id)
+        else:
+            self._stop_loop(bot_id)
+            self._origin.pop(bot_id, None)
+            logger.info("auto_sleep 已停止 bot {} 的轮询 loop（per-bot 禁用）", bot_id)
 
     # ── 轮询循环（bot_spawned 启动，bot_disconnected 停止） ──
 

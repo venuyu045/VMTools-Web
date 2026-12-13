@@ -167,6 +167,24 @@ class PluginManager:
                     logger.info("Started plugin: {}", name)
                 except Exception as e:
                     logger.error("Failed to start plugin {}: {}", name, e)
+        # 2026-12-14：为「全局未启用、但某些 bot 被单独启用」的插件恢复后台循环
+        # （如 auto_sleep：服务重启后 per-bot 启用的 bot 也要恢复轮询，否则永不生效；
+        #  这类插件全局 disabled 时 start() 不会被调用，需在此按 per-bot 状态补启动）。
+        try:
+            bot_ids = self._list_mf_bot_ids()
+        except Exception:
+            bot_ids = []
+        if bot_ids:
+            for name, plugin in self._plugins.items():
+                toggle = getattr(plugin, "on_bot_toggle", None)
+                if toggle is None:
+                    continue
+                for bid in bot_ids:
+                    try:
+                        if self.is_enabled_for_bot(name, bid):
+                            await toggle(bid, True)
+                    except Exception as e:
+                        logger.debug("restore per-bot loop {}/{} failed: {}", name, bid, e)
 
     async def stop_all(self) -> None:
         """Stop all plugins."""
@@ -285,9 +303,17 @@ class PluginManager:
         """
         bot_id = payload.get("bot_id") if isinstance(payload, dict) else None
         for name, plugin in self._plugins.items():
-            if not self._enabled.get(name, False):
-                continue
-            if bot_id and not self.is_enabled_for_bot(name, bot_id):
+            # 2026-12-14 修复：per-bot 显式启用优先于全局开关。
+            # 原实现先 `if not self._enabled.get(name, False): continue` 直接跳过——导致
+            # 「全局禁用 + 某 bot 单独启用」时该 bot 的事件永远送不到插件。例：永昼自动
+            # 睡觉插件全局 disabled，用户在「功能 tab」给 mf-003 单独启用后仍完全不生效
+            # （bot_spawned/status 全被拦 → 插件轮询 loop 永不启动）。现改为：
+            #   带 bot_id 的事件 → 按该 bot 实际启用状态（per-bot 记录优先，无记录跟全局）；
+            #   不带 bot_id 的系统事件 → 仍按全局开关。
+            if bot_id:
+                if not self.is_enabled_for_bot(name, bot_id):
+                    continue
+            elif not self._enabled.get(name, False):
                 continue
             try:
                 await asyncio.wait_for(
@@ -363,6 +389,15 @@ class PluginManager:
             # 同步进程内缓存，保证热路径读到最新值（避免缓存陈旧）
             self._bot_enabled_cache[(name, bot_id)] = bool(enabled)
             logger.info("Plugin {} set {} for bot {} (enabled={})", name, "enabled" if enabled else "disabled", bot_id, enabled)
+            # 2026-12-14：联动插件即时启停该 bot 的后台循环（如 auto_sleep 的轮询 loop），
+            # 使「功能 tab」per-bot 开关立即生效，而非等下一次 bot_spawned 事件。
+            try:
+                plugin = self._plugins.get(name)
+                toggle = getattr(plugin, "on_bot_toggle", None)
+                if toggle is not None:
+                    await toggle(bot_id, bool(enabled))
+            except Exception as e:
+                logger.warning("Plugin {} on_bot_toggle {}/{} failed: {}", name, bot_id, enabled, e)
             return True
         except Exception as e:
             logger.error("Failed to persist bot plugin state {}/{}: {}", bot_id, name, e)

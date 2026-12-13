@@ -83,3 +83,15 @@ class IPlugin(ABC):
     async def on_event(self, event_type: str, payload: dict) -> None:
         """Handle an event from the event bus. Override to subscribe."""
         pass
+
+    async def on_bot_toggle(self, bot_id: str, enabled: bool) -> None:
+        """per-bot 启用/禁用联动钩子（2026-12-14，默认无操作）。
+
+        有「长生命周期后台循环」的插件（如 ``auto_sleep`` 每 20s 轮询时间的 await 循环）
+        必须实现本钩子：``enabled=True`` 时启动该 bot 的后台任务，``enabled=False`` 时停止。
+        这样「功能 tab 里对单个 bot 开关插件」能**即时生效**，不必依赖 bot_spawned 事件时序
+        （服务重启后 bot 已在线、或插件后启用时，不会再有 bot_spawned → loop 永不启动）。
+
+        无状态/纯事件驱动的插件无需实现（默认 pass）。
+        """
+        pass
