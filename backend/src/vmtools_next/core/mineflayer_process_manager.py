@@ -94,6 +94,9 @@ class MineflayerProcessManager:
         self._viewer_host = getattr(config, 'mineflayer_viewer_host', '0.0.0.0')
         self._viewer_prefix = getattr(config, 'mineflayer_viewer_prefix', '')
         self._viewer_distance = getattr(config, 'mineflayer_viewer_distance', 4)
+        # 3D viewer 总开关（2026-12-13）：默认关闭，避免每个 bot 进程多加载 three.js/prismarine-viewer
+        # （约 +16MB/bot）。关闭时不分配 viewer 端口、不传 --viewer-port，前端按钮自动隐藏。
+        self._viewer_enabled = bool(getattr(config, 'mineflayer_viewer_enabled', False))
         self._node_path = self._find_node()
         self._script_path = self._find_script()
         # 终端日志缓冲：与 MccProcessManager 共用 TerminalLogBuffer，
@@ -224,26 +227,29 @@ class MineflayerProcessManager:
 
                 # 3D 查看器端口（prismarine-viewer，每实例一个；优先复用持久化端口保证
                 # 重启后稳定；被占用则顺延；分配失败仅禁查看器，不影响 bot 启动）
+                # ⚠️ 2026-12-13：受总开关 mineflayer_viewer_enabled 控制，默认 False 时直接跳过
+                #   端口分配（不传 --viewer-port、不启 viewer），避免每个 bot 多占 ~16MB three.js。
                 viewer_port = 0
-                try:
-                    db_session2 = Session()
+                if self._viewer_enabled:
                     try:
-                        preferred = getattr(instance, "viewer_port", None) or self._preferred_viewer_port
-                        viewer_port = self._viewer_port_allocator.allocate(
-                            db_session2, preferred=preferred)
-                        # 持久化分配结果（首次启动/端口变化时写入，重启后复用同一端口）
-                        if getattr(instance, "viewer_port", None) != viewer_port:
-                            inst_db = db_session2.query(MccInstanceModel).filter(
-                                MccInstanceModel.instance_id == instance_id,
-                            ).first()
-                            if inst_db:
-                                inst_db.viewer_port = viewer_port
-                                db_session2.commit()
-                    finally:
-                        db_session2.close()
-                except Exception as exc:
-                    logger.warning("Viewer port allocation failed for %s: %s", instance_id, exc)
-                    viewer_port = 0
+                        db_session2 = Session()
+                        try:
+                            preferred = getattr(instance, "viewer_port", None) or self._preferred_viewer_port
+                            viewer_port = self._viewer_port_allocator.allocate(
+                                db_session2, preferred=preferred)
+                            # 持久化分配结果（首次启动/端口变化时写入，重启后复用同一端口）
+                            if getattr(instance, "viewer_port", None) != viewer_port:
+                                inst_db = db_session2.query(MccInstanceModel).filter(
+                                    MccInstanceModel.instance_id == instance_id,
+                                ).first()
+                                if inst_db:
+                                    inst_db.viewer_port = viewer_port
+                                    db_session2.commit()
+                        finally:
+                            db_session2.close()
+                    except Exception as exc:
+                        logger.warning("Viewer port allocation failed for %s: %s", instance_id, exc)
+                        viewer_port = 0
 
             # 加载关联的账号配置（如果有）
             account_profile = None

@@ -114,6 +114,11 @@ class MccConfig(BaseModel):
     mineflayer_ws_end_port: int = 44500
 
     # MF 3D viewer：端口分配范围 / 监听地址 / 反代前缀（OpenResty /viewer/ → 127.0.0.1:<port>）
+    # ⚠️ 2026-12-13：viewer 总开关，默认 False（2G 小内存机器每个 bot 多占 ~16MB three.js）。
+    #   关掉后不分配 viewer 端口、不传 --viewer-port，前端「查看」按钮自动隐藏；
+    #   需要恢复 3D 预览时设 mineflayer_viewer_enabled: true（或环境变量
+    #   VMT_MCC__MINEFLAYER_VIEWER_ENABLED=true）。
+    mineflayer_viewer_enabled: bool = False
     mineflayer_viewer_start_port: int = 3007
     mineflayer_viewer_end_port: int = 3060
     mineflayer_viewer_preferred_port: int = 3007
