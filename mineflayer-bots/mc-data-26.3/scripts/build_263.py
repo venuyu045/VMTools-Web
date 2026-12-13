@@ -296,7 +296,13 @@ def patch_protocol():
         {"name": "front", "type": ["option", "ItemStackTemplate"]},
     ]]
     scf["sulfur_cube_content"] = "ItemStackTemplate"
-    print("  SlotComponent.pot_decorations -> 26.3 (4 optional ItemStackTemplate); +sulfur_cube_content")
+    # instrument / jukebox_playable：26.1+(775+) 为“直接 holder”形式（无 hasHolder 包装 bool），
+    # 26.1 base 仍保留 770-774 的包装式，导致山羊角/唱片物品解码错位（A 审计 B-中高）。
+    scf["instrument"] = ["registryEntryHolder", {"baseName": "instrumentId",
+        "otherwise": {"name": "data", "type": "InstrumentData"}}]
+    scf["jukebox_playable"] = ["registryEntryHolder", {"baseName": "songId",
+        "otherwise": {"name": "data", "type": "JukeboxSongData"}}]
+    print("  SlotComponent.pot_decorations -> 26.3 (4 optional ItemStackTemplate); +sulfur_cube_content; instrument/jukebox 直接 holder")
 
     reg = load(os.path.join(UMPK, "26.3", "registries.json")) if os.path.exists(
         os.path.join(UMPK, "26.3", "registries.json")) else load(os.path.join(UMPK, "777", "registries.json"))

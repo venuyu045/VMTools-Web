@@ -187,7 +187,9 @@ async function runItems () {
     ['/give ' + USER + ' minecraft:netherite_sword 1', '下界合金剑'],
     ['/enchant ' + USER + ' minecraft:fire_aspect 2', '附魔：火焰附加2'],
     ['/give ' + USER + ' minecraft:writable_book 1', '书与笔（writable_book_content）'],
-    ['/give ' + USER + ' minecraft:splash_potion 1', '喷溅药水']
+    ['/give ' + USER + ' minecraft:splash_potion 1', '喷溅药水'],
+    ['/give ' + USER + ' minecraft:goat_horn 1', '山羊角（instrument 组件，26.1+ 直接 holder）'],
+    ['/give ' + USER + ' minecraft:music_disc_cat 1', '唱片（jukebox_playable 组件，26.1+ 直接 holder）']
   ]
   for (const [c, n] of cmds) { send(c, n); await sleep(700) }
   // 尝试现代内联组件语法（Pumpkin 已确认支持）
