@@ -74,7 +74,7 @@ class MapArtSettings:
 
     # ── 补货传送指令 ──
     supply_go: str = "/ehomes mdssj"
-    supply_save: str = "/esethomes dth"
+    supply_save: str = "/esethome dth"
     supply_return: str = "/ehomes dth"
     supply_return_fixed: str = "/ehomes mapart"
     supply_box_y_offset: int = -1
@@ -157,7 +157,7 @@ class MapArtSettings:
         ) or ("world_the_end",)
         return cls(
             supply_go=_s(cfg, "map_art_supply_go_command", "/ehomes mdssj"),
-            supply_save=_s(cfg, "map_art_supply_save_command", "/esethomes dth"),
+            supply_save=_s(cfg, "map_art_supply_save_command", "/esethome dth"),
             supply_return=_s(cfg, "map_art_supply_return_command", "/ehomes dth"),
             supply_return_fixed=_s(cfg, "map_art_supply_fixed_return_command", "/ehomes mapart"),
             supply_box_y_offset=_i(cfg, "map_art_supply_box_y_offset", -1),

@@ -33,7 +33,7 @@
           <el-input v-model="cfg.go" placeholder="/ehomes mdssj" />
         </el-form-item>
         <el-form-item label="暂存当前位置">
-          <el-input v-model="cfg.save" placeholder="/esethomes dth" />
+          <el-input v-model="cfg.save" placeholder="/esethome dth" />
         </el-form-item>
         <el-form-item label="返回工作位置">
           <el-input v-model="cfg.returnCmd" placeholder="/ehomes dth" />
@@ -225,7 +225,7 @@ const loading = ref(false)
 const savingCfg = ref(false)
 const savingBoxes = ref(false)
 const items = ref<SupplyItem[]>([])
-const cfg = reactive({ go: '/ehomes mdssj', save: '/esethomes dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart', pathMode: 'region', stripResetMode: '' })
+const cfg = reactive({ go: '/ehomes mdssj', save: '/esethome dth', returnCmd: '/ehomes dth', returnFixed: '/ehomes mapart', pathMode: 'region', stripResetMode: '' })
 // 2026-08-14：补货潜影盒配置默认折叠（配置一次后基本不用动）
 const boxesCollapsed = ref(true)
 
@@ -391,7 +391,7 @@ async function load() {
     ])
     const c = cfgResp.data || {}
     cfg.go = c.go || '/ehomes mdssj'
-    cfg.save = c.save || '/esethomes dth'
+    cfg.save = c.save || '/esethome dth'
     cfg.returnCmd = c.return || '/ehomes dth'
     cfg.returnFixed = c.return_fixed || '/ehomes mapart'
     cfg.pathMode = c.path_mode || 'region'

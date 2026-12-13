@@ -59,6 +59,7 @@ METHOD_MOVE_TO,
     METHOD_PREVIEW_CONTAINER_AT,
     METHOD_SEND_CHAT,
     METHOD_RUN_COMMAND,
+    METHOD_SEND_COMMAND_CHECKED,
     METHOD_GET_SERVER_INFO,
     METHOD_FIND_BLOCKS,
     METHOD_GET_NEARBY_ENTITIES,
@@ -968,6 +969,18 @@ class MineflayerBridgeClient(AbstractBotAgent):
     async def run_command(self, command: str) -> dict:
         return await self._send_request(METHOD_RUN_COMMAND, {
             "command": command,
+        }, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def send_command_checked(self, message: str, window_ms: int = 800) -> dict:
+        """发送命令并短暂监听服务端回显，校验是否「未知命令」。
+
+        返回 ``{"success": True}`` 或 ``{"success": False, "error": "unknown_command", "reply": ...}``。
+        用于「暂存位置」这类必须确认真的执行的命令（普通 send_chat 只保证包已发出，
+        未知命令会被服务器静默拒绝，调用方无从感知）。
+        """
+        return await self._send_request(METHOD_SEND_COMMAND_CHECKED, {
+            "message": message,
+            "window_ms": int(window_ms),
         }, timeout=DEFAULT_CMD_TIMEOUT)
 
     # ── 世界查询 ──

@@ -65,6 +65,8 @@ METHOD_PREVIEW_CONTAINER_AT = "preview_container_at"
 # Chat
 METHOD_SEND_CHAT = "send_chat"
 METHOD_RUN_COMMAND = "run_command"
+# 发送命令并校验服务端回显（「暂存位置」等必须确认执行的命令；未知命令会返回 success:false）
+METHOD_SEND_COMMAND_CHECKED = "send_command_checked"
 
 # World queries
 METHOD_GET_SERVER_INFO = "get_server_info"

@@ -584,7 +584,7 @@ class MapArtSweeperCoordinator:
         self._strip_region_moves = 0
 
         # 2026-12-12：strip 每区开工复位方式。芒果生产无 /tp 权限 → 默认 ehomes：
-        #   建开始时 /esethomes dth 存动态锚点，区切换时 /ehomes dth 传回锚点再寻路到本区起点。
+        #   建开始时 /esethome dth 存动态锚点，区切换时 /ehomes dth 传回锚点再寻路到本区起点。
         #   可选 tp（需 op）/ off（不复位，纯寻路）。任务级 supply_config.strip_reset_mode 优先，
         #   其次环境变量 VMT_MAPART_STRIP_RESET（默认 ehomes）。
         try:
@@ -820,6 +820,8 @@ class MapArtSweeperCoordinator:
         """引擎报告缺料时触发一次补货：暂停引擎 → 复用 _do_full_restock → 恢复引擎。"""
         if self._restocking or self._paused_by_user:
             return
+        # 2026-12-13：补货前热加载最新补货配置（运行中改暂存/前往/返回指令即时生效）
+        await self._refresh_supply_config()
         # 2026-12-12：补货前确保在建造维度（避免 save dth 存到错误世界 + 补货后回不来）
         if not await self._ensure_build_dimension("建造中缺料补货前"):
             self.activity.push("error", "缺料补货前无法回到建造维度，暂停任务")
@@ -1158,6 +1160,8 @@ class MapArtSweeperCoordinator:
 
     async def _ensure_region_restock(self, reg, need: dict) -> bool:
         """小区开工前批量补货（暂停引擎 → BotRuntime.ensure_region_supply → 恢复引擎）。"""
+        # 2026-12-13：补货前热加载最新补货配置（运行中改暂存/前往/返回/逐色指令即时生效）
+        await self._refresh_supply_config()
         # 2026-12-12：补货前确保在建造维度（补货会 save dth / 传送仓库，错误维度会全跑偏）
         if not await self._ensure_build_dimension(f"区#{reg.index} 补货前"):
             self.activity.push("error", f"区#{reg.index} 补货前无法回到建造维度")
@@ -1224,6 +1228,8 @@ class MapArtSweeperCoordinator:
         missing = st.get("missing") or []
         if not missing:
             return
+        # 2026-12-13：top-up 补货前热加载最新补货配置
+        await self._refresh_supply_config()
         reg = self._current_region()
         if reg is None:
             return
@@ -2407,6 +2413,53 @@ class MapArtSweeperCoordinator:
             logger.warning("[%s] 构建 strip 小区失败：%s", self.task_id, exc)
             self._regions = []
 
+    async def _refresh_supply_config(self) -> None:
+        """补货/复位前从 DB 热加载任务级补货配置，使运行中在 UI 修改的暂存/前往/返回指令即时生效。"""
+        try:
+            from vmtools_next.core.map_art.store import MapArtStore
+            cfg = await asyncio.to_thread(MapArtStore(self.task_id).load_supply_config_only)
+        except Exception as exc:
+            logger.debug("[%s] refresh supply config failed: %s", self.task_id, exc)
+            return
+        if not isinstance(cfg, dict) or not cfg:
+            return
+        merged = dict(self._supply_config or {})
+        for k, v in cfg.items():
+            if v is None or v == "":
+                continue
+            merged[k] = v
+        self._supply_config = merged
+        if self._runtime is not None:
+            try:
+                self._runtime._supply_cfg = dict(merged)
+                self._runtime._reload_supply_derived()
+            except Exception:
+                pass
+        try:
+            self._use_item_homes = bool(self._supply_config.get("use_item_homes", self._use_item_homes))
+        except Exception:
+            pass
+
+    async def _send_save_checked(self, cmd: str) -> bool:
+        """发送「暂存位置」指令并确认真正执行（真实服未知命令只回聊天，普通 send_chat 会误报成功）。"""
+        cmd = str(cmd or "").strip()
+        if not cmd:
+            return False
+        checker = getattr(self.client, "send_command_checked", None)
+        try:
+            r = await checker(cmd, 800) if checker is not None else await self.client.send_chat(cmd)
+        except Exception as exc:
+            logger.warning("[%s] 暂存指令发送异常：%s", self.task_id, exc)
+            return False
+        if isinstance(r, dict) and r.get("success") is False:
+            detail = r.get("reply") or r.get("error") or "未知错误"
+            self.activity.push(
+                "error",
+                f"暂存位置指令执行失败（{cmd}）：服务器未识别该命令（{detail}）。"
+                f"请检查任务「补货传送指令 · 暂存当前位置」（真实服通常为 /esethome dth 单数）。")
+            return False
+        return True
+
     def _strip_staging_point(self):
         """建造区西侧安全暂存点（用于存 dth 锚点）：(x, y, z)。"""
         xs = [int(t["x"]) for t in self.targets]
@@ -2417,9 +2470,11 @@ class MapArtSweeperCoordinator:
         return (min(xs) - 2, min(ys), (min(zs) + max(zs)) // 2)
 
     async def _strip_save_anchor(self) -> None:
-        """建开始时把 bot 挪到建造区西侧暂存点并 /esethomes dth 存动态锚点。"""
+        """建开始时把 bot 挪到建造区西侧暂存点并 /esethome dth 存动态锚点。"""
         if self._strip_reset_mode != "ehomes" or self._strip_anchor_saved:
             return
+        # 2026-12-13：存锚点前热加载最新补货配置（运行中改暂存指令即时生效）
+        await self._refresh_supply_config()
         pt = self._strip_staging_point()
         if pt is None:
             return
@@ -2437,15 +2492,15 @@ class MapArtSweeperCoordinator:
         pos2 = env2.get("pos")
         if pos2 is not None and self._bounds is not None and float(pos2[1]) < float(self._bounds[2]) - 3.0:
             return
-        cmd = (self._supply_config.get("save") or "/esethomes dth").strip()
-        try:
-            await self.client.send_chat(cmd)
-            await self._sleep(0.5)
-            self._strip_anchor_saved = True
-            self.activity.push("info", f"已保存建造锚点 dth（{cmd}），区切换用 "
-                                       f"{self._supply_config.get('return') or '/ehomes dth'} 复位")
-        except Exception as exc:
-            logger.debug("[%s] 保存 dth 锚点失败（忽略）：%s", self.task_id, exc)
+        cmd = (self._supply_config.get("save") or "/esethome dth").strip()
+        # 2026-12-13：用回显校验版发送，未知命令（如 /esethomes 复数）如实判失败、不标记已存锚点
+        if not await self._send_save_checked(cmd):
+            self.activity.push("warn", f"建造锚点暂存失败（{cmd} 未生效），区切换复位可能不可靠")
+            return
+        await self._sleep(0.5)
+        self._strip_anchor_saved = True
+        self.activity.push("info", f"已保存建造锚点 dth（{cmd}），区切换用 "
+                                   f"{self._supply_config.get('return') or '/ehomes dth'} 复位")
 
     async def _strip_region_reset(self, reg) -> None:
         """每区开工复位：tp（op）/ ehomes（默认，传回 dth 锚点 + 校验安全区后寻路本区西缘）/ off。"""
@@ -2455,6 +2510,8 @@ class MapArtSweeperCoordinator:
         _y = int(reg.targets[0]["y"]) + int(self._strip_stand_offset)
         _cx = int(getattr(reg, "x0", 0)) - 2
         _cz = int((int(getattr(reg, "z0", 0)) + int(getattr(reg, "z1", 0))) // 2)
+        # 2026-12-13：复位前热加载最新补货配置（运行中改返回/暂存指令即时生效）
+        await self._refresh_supply_config()
         if mode == "tp":
             try:
                 await self.client.send_chat(f"/tp @s {_cx + 0.5} {_y} {_cz + 0.5}")

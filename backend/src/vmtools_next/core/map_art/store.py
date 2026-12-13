@@ -165,6 +165,48 @@ class MapArtStore:
             logger.warning("[%s] load_task_config failed: %s", self.task_id, e)
         return out
 
+    def load_supply_config_only(self) -> dict:
+        """只读任务级补货传送配置（轻量，供补货前热加载）。
+
+        运行中在 UI 修改「暂存/前往/返回」指令后，不改任务也能下一次补货即时生效。
+        返回结构与 ``load_task_config()["supply_config"]`` 一致；失败返回空 dict。
+        """
+        out: dict = {}
+        try:
+            m = _models()
+            db = _session()
+            try:
+                task = db.query(m.MapArtTask).filter(m.MapArtTask.task_id == self.task_id).first()
+                if task is None or not task.supply_config:
+                    return out
+                d = json.loads(task.supply_config)
+                if not isinstance(d, dict):
+                    return out
+                out = {k: str(d.get(k) or "") for k in ("go", "save", "return", "return_fixed")}
+                if isinstance(d.get("item_homes"), dict):
+                    out["item_homes"] = {
+                        str(k): str(v) for k, v in d["item_homes"].items() if v
+                    }
+                if isinstance(d.get("item_commands"), dict):
+                    out["item_commands"] = {
+                        str(k): str(v).strip()
+                        for k, v in d["item_commands"].items()
+                        if v is not None and str(v).strip()
+                    }
+                for k in ("use_item_homes", "use_item_commands"):
+                    if k in d:
+                        out[k] = bool(d.get(k))
+                for k in ("warehouse_anchor", "path_mode", "strip_reset_mode"):
+                    if d.get(k):
+                        out[k] = str(d.get(k))
+                if "place_in_air" in d:
+                    out["place_in_air"] = bool(d.get("place_in_air"))
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug("[%s] load_supply_config_only failed: %s", self.task_id, e)
+        return out
+
     def bot_sleep_point(self, bot_id: str, fallback: Optional[tuple[int, int, int]] = None):
         """per-bot 睡觉点（mcc_bots.sleep_x/y/z 优先，回退任务级）。"""
         try:

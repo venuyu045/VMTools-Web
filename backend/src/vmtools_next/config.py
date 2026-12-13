@@ -144,7 +144,8 @@ class MineflayerConfig(BaseModel):
     #   save   暂存当前位置指令（bot 离开建造位置前保存位置）
     #   return 返回工作位置指令（补货完成后传送回来）
     map_art_supply_go_command: str = "/ehomes mdssj"
-    map_art_supply_save_command: str = "/esethomes dth"
+    # 2026-12-13：真实芒果服暂存命令为单数 /esethome（复数 /esethomes 会返回 Unknown command）
+    map_art_supply_save_command: str = "/esethome dth"
     map_art_supply_return_command: str = "/ehomes dth"
     # 固定返回指令（2026-08-14：兜底）——死亡/意外导致临时传送点（dth）不在地图画
     # 区域时，用此固定方式传回地图画（如 /ehomes mapart 或 /tp x y z），可自定义。

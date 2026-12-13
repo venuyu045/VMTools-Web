@@ -320,7 +320,7 @@ class BotManageRequest(BaseModel):
 class SupplyConfigRequest(BaseModel):
     """补货传送指令（2026-08-14）：三个指令均可自定义 + 固定返回兜底指令。"""
     go: str = ""       # 前往补给点指令（如 "/ehomes mdssj"）
-    save: str = ""     # 暂存当前位置指令（如 "/esethomes dth"）
+    save: str = ""     # 暂存当前位置指令（如 "/esethome dth"）
     # 前端 JSON 字段名为 "return"（Python 关键字不能做字段名），用 alias 映射到 return_
     return_: str = Field(default="", alias="return")
     # 2026-08-14：固定返回指令（死亡/意外导致临时点不在地图画区域时的兜底传送）
@@ -407,14 +407,14 @@ def _default_supply_config() -> dict:
         mf = _cfg().mineflayer
         return {
             "go": getattr(mf, "map_art_supply_go_command", "/ehomes mdssj") or "/ehomes mdssj",
-            "save": getattr(mf, "map_art_supply_save_command", "/esethomes dth") or "/esethomes dth",
+            "save": getattr(mf, "map_art_supply_save_command", "/esethome dth") or "/esethome dth",
             "return": getattr(mf, "map_art_supply_return_command", "/ehomes dth") or "/ehomes dth",
             "return_fixed": getattr(mf, "map_art_supply_fixed_return_command", "/ehomes mapart") or "/ehomes mapart",
             "path_mode": "",
             "strip_reset_mode": "",
         }
     except Exception:
-        return {"go": "/ehomes mdssj", "save": "/esethomes dth", "return": "/ehomes dth",
+        return {"go": "/ehomes mdssj", "save": "/esethome dth", "return": "/ehomes dth",
                 "return_fixed": "/ehomes mapart", "path_mode": "", "strip_reset_mode": ""}
 
 

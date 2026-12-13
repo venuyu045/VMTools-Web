@@ -46,7 +46,56 @@ function createChatHandlers(bot) {
     }
   }
 
-  return { send_chat, run_command };
+  // ── 发送命令并校验服务端回显（2026-12-13）──
+  // 背景：真实服对「未知命令」只在聊天里回 "Unknown or incomplete command"，
+  // bot.chat 已成功发出 → send_chat 返回 success:true，调用方被静默欺骗
+  // （历史事故：暂存指令误写成 /esethomes 复数 → 位置从未保存 → 补货后 /ehomes dth 传回旧点）。
+  // 本方法发送后监听 message 事件 ~window_ms，识别到未知命令则返回 success:false。
+  const UNKNOWN_CMD_RE = /unknown or incomplete command|unknown command|unknown or incomplete|未知.{0,6}命令|命令不存在|不完整的命令/i;
+
+  function send_command_checked({ message, window_ms } = {}) {
+    return new Promise((resolve) => {
+      const text = String(message == null ? '' : message);
+      if (!text.trim()) return resolve({ success: false, error: 'empty_command' });
+      // shim 启用且命中 ess 指令 → 直接用 shim 的判定
+      if (essShim.enabled) {
+        const r = essShim.handle(text);
+        if (r) return resolve(r);
+      }
+      if (!text.startsWith('/')) {
+        try { bot.chat(text); return resolve({ success: true }); }
+        catch (err) { return resolve({ success: false, error: err.message }); }
+      }
+      let done = false;
+      let timer = null;
+      const captured = [];
+      const finish = (res) => {
+        if (done) return;
+        done = true;
+        try { bot.removeListener('message', onMsg); } catch (e) { /* ignore */ }
+        if (timer) { clearTimeout(timer); timer = null; }
+        resolve(res);
+      };
+      const onMsg = (jsonMsg) => {
+        try {
+          const t = (jsonMsg && typeof jsonMsg.toMotd === 'function')
+            ? jsonMsg.toMotd()
+            : (typeof jsonMsg.toString === 'function' ? jsonMsg.toString() : String(jsonMsg));
+          if (!t) return;
+          captured.push(t);
+          if (UNKNOWN_CMD_RE.test(t)) {
+            finish({ success: false, error: 'unknown_command', reply: captured.join(' | ') });
+          }
+        } catch (e) { /* ignore */ }
+      };
+      const ms = Math.max(200, Math.min(Number(window_ms) || 800, 5000));
+      timer = setTimeout(() => finish({ success: true }), ms);
+      try { bot.on('message', onMsg); } catch (e) { /* ignore */ }
+      try { bot.chat(text); } catch (err) { finish({ success: false, error: err.message }); }
+    });
+  }
+
+  return { send_chat, run_command, send_command_checked };
 }
 
 module.exports = { createChatHandlers };

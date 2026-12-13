@@ -130,38 +130,9 @@ class BotRuntime:
         self._supply_box = supply_box
         self._supply_boxes: dict[str, list[tuple[int, int, int]]] = supply_boxes or {}
         self._supply_cfg: dict = dict(supply_config or self.settings.default_supply_config())
-        # 需求 B：每材料/每色自带传送 home（如 item_homes={"white_concrete":"c_white"}）。
-        # 批量补货默认 anchor+相邻箱走位（快）；单色中途缺料可走 per-color home 直传。
-        _ih = self._supply_cfg.get("item_homes") or {}
-        self._supply_homes: dict[str, str] = {}
-        if isinstance(_ih, dict):
-            for _k, _v in _ih.items():
-                _nk = self._normalize_item_id(str(_k))
-                if _nk and _v:
-                    self._supply_homes[_nk] = str(_v)
-        # 批量补货是否走「每色直传 home」（默认 False=anchor + 相邻箱走位；测试/演示可开）
-        self._use_item_homes: bool = bool(self._supply_cfg.get("use_item_homes", False))
-        # ── 需求 1.3：每色自定义补货传送指令（{颜色: 命令}，如 {"red_concrete": "/ehomes c_red"}）──
-        # 缺某色时优先动态调用对应命令；无配置回退既有 item_homes（/ehomes x）/ go 逻辑。
-        _ic = self._supply_cfg.get("item_commands") or {}
-        self._item_commands: dict[str, str] = {}
-        if isinstance(_ic, dict):
-            for _k, _v in _ic.items():
-                _nk = self._normalize_item_id(str(_k))
-                _cmd = str(_v or "").strip()
-                if _nk and _cmd:
-                    self._item_commands[_nk] = _cmd
-        self._use_item_commands: bool = bool(self._supply_cfg.get("use_item_commands", False))
-        # 背包空闲槽低于该阈值时，才丢弃「非本任务材料且不在白名单」的杂物（需求 1.2）。
-        try:
-            self._junk_drop_free_threshold: int = int(
-                self._supply_cfg.get("junk_drop_free_threshold", 8))
-        except (TypeError, ValueError):
-            self._junk_drop_free_threshold = 8
-        # 仓库锚点 home（默认用 supply go 指令里的 home 名，如 mdssj/wh16）
-        self._warehouse_anchor: str = str(
-            self._supply_cfg.get("warehouse_anchor") or self._supply_cfg.get("anchor_home") or ""
-        ).strip()
+        # 补货前热加载任务级配置（运行中改暂存/前往/返回指令即时生效）的节流时间戳
+        self._supply_reload_ts: float = 0.0
+        self._reload_supply_derived()
         self._food_cfg: dict = food_config or self.settings.default_food_config()
         self._food_boxes: list[tuple[int, int, int]] = food_boxes or []
         self._y_whitelist: set[tuple[int, int]] = {(b[0], b[2]) for b in self._food_boxes}
@@ -515,6 +486,97 @@ class BotRuntime:
         return ok, pending
 
     # ──────────────────────────────────────────
+    # 补货配置热加载 + 暂存指令确认（2026-12-13）
+    # ──────────────────────────────────────────
+
+    def _reload_supply_derived(self) -> None:
+        """根据 ``self._supply_cfg`` 重新派生每色 home/指令/锚点等缓存。"""
+        _cfg = self._supply_cfg or {}
+        # 需求 B：每材料/每色自带传送 home（如 item_homes={"white_concrete":"c_white"}）
+        _ih = _cfg.get("item_homes") or {}
+        self._supply_homes = {}
+        if isinstance(_ih, dict):
+            for _k, _v in _ih.items():
+                _nk = self._normalize_item_id(str(_k))
+                if _nk and _v:
+                    self._supply_homes[_nk] = str(_v)
+        self._use_item_homes = bool(_cfg.get("use_item_homes", False))
+        # 需求 1.3：每色自定义补货传送指令（{颜色: 命令}）
+        _ic = _cfg.get("item_commands") or {}
+        self._item_commands = {}
+        if isinstance(_ic, dict):
+            for _k, _v in _ic.items():
+                _nk = self._normalize_item_id(str(_k))
+                _cmd = str(_v or "").strip()
+                if _nk and _cmd:
+                    self._item_commands[_nk] = _cmd
+        self._use_item_commands = bool(_cfg.get("use_item_commands", False))
+        try:
+            self._junk_drop_free_threshold = int(_cfg.get("junk_drop_free_threshold", 8))
+        except (TypeError, ValueError):
+            self._junk_drop_free_threshold = 8
+        # 仓库锚点 home（默认用 supply go 指令里的 home 名）
+        self._warehouse_anchor = str(
+            _cfg.get("warehouse_anchor") or _cfg.get("anchor_home") or ""
+        ).strip()
+
+    async def _refresh_supply_cfg(self) -> None:
+        """补货前从 DB 热加载任务级补货配置，使运行中在 UI 修改的暂存/前往/返回指令即时生效。
+
+        - 1 秒内最多刷新一次，避免补货内多处调用重复查库；
+        - 只覆盖非空字段，DB 读取失败/字段缺失时保留旧配置。
+        """
+        if not getattr(self, "task_id", None):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_supply_reload_ts", 0.0) < 1.0:
+            return
+        self._supply_reload_ts = now
+        try:
+            cfg = await asyncio.to_thread(self.store.load_supply_config_only)
+        except Exception as exc:
+            logger.debug("[%s] refresh supply cfg failed: %s", self.bot_id, exc)
+            return
+        if not isinstance(cfg, dict) or not cfg:
+            return
+        merged = dict(self._supply_cfg or {})
+        for k, v in cfg.items():
+            if v is None or v == "":
+                continue
+            merged[k] = v
+        self._supply_cfg = merged
+        self._reload_supply_derived()
+
+    async def _send_save_checked(self, cmd: str) -> bool:
+        """发送「暂存位置」指令并确认真正执行成功。
+
+        真实服对未知命令只回聊天 "Unknown or incomplete command"，普通 send_chat 会误报成功；
+        这里优先用带回显校验的 ``send_command_checked``（Node 侧），识别到未知命令返回 False。
+        客户端不支持该校验时退化为普通 send_chat（保持向后兼容）。
+        """
+        cmd = str(cmd or "").strip()
+        if not cmd:
+            return False
+        checker = getattr(self.mcp, "send_command_checked", None)
+        try:
+            if checker is not None:
+                r = await checker(cmd, 800)
+            else:
+                r = await self.mcp.send_chat(cmd)
+        except Exception as exc:
+            logger.warning("[%s] 暂存指令发送异常：%s", self.bot_id, exc)
+            # 发送异常视为失败（保守：宁可留在原地也不带着未保存位置去仓库）
+            return False
+        if isinstance(r, dict) and r.get("success") is False:
+            detail = r.get("reply") or r.get("error") or "未知错误"
+            self._activity(
+                "error",
+                f"暂存位置指令执行失败（{cmd}）：服务器未识别该命令（{detail}）。"
+                f"请检查任务「补货传送指令 · 暂存当前位置」配置（真实服通常为 /esethome dth 单数）。")
+            return False
+        return True
+
+    # ──────────────────────────────────────────
     # 启动序列（两引擎共用）
     # ──────────────────────────────────────────
 
@@ -638,12 +700,11 @@ class BotRuntime:
     async def save_dth(self, label: str) -> None:
         """保存临时传送点（dth）。"""
         try:
-            r = await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
-            if isinstance(r, dict) and r.get("success") is False:
-                logger.warning("[%s] save build home failed: %s", self.bot_id, r.get("error", "?"))
-            else:
-                await asyncio.sleep(1.0)
+            if await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
+                await asyncio.sleep(0.5)
                 self._activity("info", f"已保存建造点位置（dth）· {label}")
+            else:
+                logger.warning("[%s] save build home failed (%s)", self.bot_id, label)
         except Exception as e:
             logger.warning("[%s] save build home error: %s", self.bot_id, e)
 
@@ -2308,12 +2369,12 @@ class BotRuntime:
             mf = get_config().mineflayer
             return {
                 "go": getattr(mf, "map_art_supply_go_command", "/ehomes mdssj") or "/ehomes mdssj",
-                "save": getattr(mf, "map_art_supply_save_command", "/esethomes dth") or "/esethomes dth",
+                "save": getattr(mf, "map_art_supply_save_command", "/esethome dth") or "/esethome dth",
                 "return": getattr(mf, "map_art_supply_return_command", "/ehomes dth") or "/ehomes dth",
                 "return_fixed": getattr(mf, "map_art_supply_fixed_return_command", "/ehomes mapart") or "/ehomes mapart",
             }
         except Exception:
-            return {"go": "/ehomes mdssj", "save": "/esethomes dth", "return": "/ehomes dth",
+            return {"go": "/ehomes mdssj", "save": "/esethome dth", "return": "/ehomes dth",
                     "return_fixed": "/ehomes mapart"}
 
     @staticmethod
@@ -2351,6 +2412,8 @@ class BotRuntime:
         - 零收获总闸：连续 3 轮补货无收获 → 终止本 bot 区域（防缺料死循环）
         """
         clean_trigger = self._normalize_item_id(trigger_item)
+        # 2026-12-13：补货前热加载任务级补货配置（运行中改暂存/前往/返回指令即时生效）
+        await self._refresh_supply_cfg()
         # B1 修复：最小补货间隔（历史只写不读 → 缺料时高频往返传送）
         _now = time.monotonic()
         if self._last_restock_at > 0 and (_now - self._last_restock_at) < self._min_restock_interval_s:
@@ -2418,11 +2481,11 @@ class BotRuntime:
         except Exception as exc:
             logger.debug("[%s] free_slots before full restock failed: %s", self.bot_id, exc)
         try:
-            r1 = await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
-            if isinstance(r1, dict) and r1.get("success") is False:
-                logger.warning("[%s] save command failed: %s", self.bot_id, r1.get("error", "?"))
+            if not await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
+                self._activity("error", "暂存当前位置失败，已放弃本次补货（不传送去仓库，避免丢失建造点）")
+                self.progress.state = "placing"
                 return False
-            self._activity("info", f"暂存当前位置（{self._supply_cfg.get('save', '/esethomes dth')}）")
+            self._activity("info", f"暂存当前位置（{self._supply_cfg.get('save', '/esethome dth')}）")
             await asyncio.sleep(1.5)
             r2 = await self.mcp.send_chat(self._supply_cfg.get("go", "/ehomes mdssj"))
             if isinstance(r2, dict) and r2.get("success") is False:
@@ -2589,6 +2652,9 @@ class BotRuntime:
             partition_batches, normalize_item,
         )
 
+        # 2026-12-13：补货前热加载任务级补货配置（运行中改暂存/前往/返回指令即时生效）
+        await self._refresh_supply_cfg()
+
         norm_need: dict[str, int] = {}
         for k, v in (region_need or {}).items():
             nk = normalize_item(k)
@@ -2671,11 +2737,11 @@ class BotRuntime:
         anchor = (warehouse_anchor or self._warehouse_anchor
                   or str(self._supply_cfg.get("go", "/ehomes mdssj")).split()[-1])
         try:
-            # 暂存当前位置（dth），取完统一返回
-            try:
-                await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
-            except Exception:
-                pass
+            # 暂存当前位置（dth），取完统一返回（2026-12-13：确认命令真正执行，失败则不传仓库）
+            if not await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
+                self._activity("error", "暂存当前位置失败，放弃本区补货（不传送去仓库，避免丢失建造点）")
+                stat["ok"] = False
+                return stat
             await asyncio.sleep(1.2)
 
             restocker = self._get_restocker()
@@ -3105,15 +3171,17 @@ class BotRuntime:
             self.progress.state = "placing"
             return False
 
+        await self._refresh_supply_cfg()
         try:
             # 1. 保存当前位置（暂存 dth——取猪排后 /ehomes dth 传回建造点）
             # ⚠️ 2026-08-18 用户反馈"取猪排前为什么不先暂存当前位置"：逻辑已有，
             # 但缺 activity 日志用户看不到；补日志 + 保存失败直接中断（防返回错位）。
+            # 2026-12-13：用回显校验版发送，未知命令（如 /esethomes 复数）会如实判失败。
             self._activity("info",
-                           f"暂存当前位置（{self._supply_cfg.get('save', '/esethomes dth')}）——取完猪排后传回此处")
-            r1 = await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
-            if isinstance(r1, dict) and r1.get("success") is False:
-                logger.warning("[%s] Food save command failed: %s", self.bot_id, r1.get("error", "?"))
+                           f"暂存当前位置（{self._supply_cfg.get('save', '/esethome dth')}）——取完猪排后传回此处")
+            if not await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
+                self._activity("error", "暂存当前位置失败，放弃本次猪排补货（不传送去仓库）")
+                self.progress.state = "placing"
                 return False
             await asyncio.sleep(1.5)
 
@@ -3361,7 +3429,7 @@ class BotRuntime:
     async def _sleep_monitor_loop(self) -> None:
         """睡觉监控协程：轮询服务器时间，进入夜晚/雷暴可睡窗口 → 暂停建造去睡觉。
 
-        与补货同款往返：保存当前位置(/esethomes dth) → 寻路到任务配置的床睡觉 →
+        与补货同款往返：保存当前位置(/esethome dth) → 寻路到任务配置的床睡觉 →
         天亮醒来 → /ehomes dth 传回建造点 → 恢复建造。睡觉动作本身重置幻翼计时
         （即使服务器 doDaylightCycle=false 时间不跳，睡觉仍有效防幻翼）。
 
@@ -3468,15 +3536,12 @@ class BotRuntime:
         self._sleeping = True
         self._sleep_event.clear()
         try:
-            # 1. 保存当前位置（补货同款：/esethomes dth）
-            try:
-                r = await self.mcp.send_chat(self._supply_cfg.get("save", "/esethomes dth"))
-                if isinstance(r, dict) and r.get("success") is False:
-                    self._activity("warn", f"睡觉前保存位置失败：{r.get('error', '?')}")
-                else:
-                    await asyncio.sleep(1.5)
-            except Exception as e:
-                logger.warning("[%s] Sleep save position error: %s", self.bot_id, e)
+            # 1. 保存当前位置（补货同款：/esethome dth）
+            # 2026-12-13：用回显校验版发送；暂存失败则取消本次睡觉（避免睡醒 /ehomes dth 传回旧点）
+            if not await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
+                self._activity("warn", "睡觉前暂存位置失败，取消本次睡觉（继续建造，避免返程错位）")
+                return
+            await asyncio.sleep(1.5)
 
             # 2. 传送回初始点（用户需求：床在初始点附近，站初始点上面可直接点到；补货同款
             #    传送方式），再寻路到床睡觉（sleep_at 自带寻路保险：8 格内找床 → 寻路 → bot.sleep）
