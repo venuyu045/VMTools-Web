@@ -274,6 +274,45 @@ def patch_protocol():
     ]]
     print("  packet_world_particles -> 26.3 (particle-first, 3 speeds, varint count + randomization)")
 
+    # 7) 26.3 注册表排序对齐 UMPK —— 修复 2026-12-13 线上「异常掉线」根因：
+    #    build 以 26.1 为底时漏升级两张“注册表排序”，导致 26.3 的组件 id / 粒子 id
+    #    整体错位，解码时选错类型 → 读串/数组长度错乱 → 崩连接。
+    #    (a) SlotComponentType：26.1 的 110 项 -> 26.3 的 122 项（UMPK components.json）
+    #    (b) Particle：          26.1 的 117 项 -> 26.3 的 128 项（UMPK registries particle_type）
+    comp_doc = load(os.path.join(UMPK, "26.3", "components.json")) if os.path.exists(
+        os.path.join(UMPK, "26.3", "components.json")) else load(os.path.join(UMPK, "777", "components.json"))
+    comp_entries = comp_doc["entries"] if isinstance(comp_doc, dict) else comp_doc
+    comp_names = [norm_name(e["id"]) for e in sorted(comp_entries, key=lambda x: x["id_num"])]
+    proto["types"]["SlotComponentType"] = [
+        "mapper", {"type": "varint", "mappings": {str(i): n for i, n in enumerate(comp_names)}}]
+    print(f"  SlotComponentType -> 26.3 ({len(comp_names)} 项)")
+
+    # pot_decorations：26.3 由“计数 id 列表”改为“4 个可选模板栈(back/left/right/front)”
+    scf = proto["types"]["SlotComponent"][1][1]["type"][1]["fields"]
+    scf["pot_decorations"] = ["container", [
+        {"name": "back", "type": ["option", "ItemStackTemplate"]},
+        {"name": "left", "type": ["option", "ItemStackTemplate"]},
+        {"name": "right", "type": ["option", "ItemStackTemplate"]},
+        {"name": "front", "type": ["option", "ItemStackTemplate"]},
+    ]]
+    scf["sulfur_cube_content"] = "ItemStackTemplate"
+    print("  SlotComponent.pot_decorations -> 26.3 (4 optional ItemStackTemplate); +sulfur_cube_content")
+
+    reg = load(os.path.join(UMPK, "26.3", "registries.json")) if os.path.exists(
+        os.path.join(UMPK, "26.3", "registries.json")) else load(os.path.join(UMPK, "777", "registries.json"))
+    particle_list = reg["registries"]["minecraft:particle_type"]
+    part_names = [norm_name(p["name"] if isinstance(p, dict) else p) for p in particle_list]
+    proto["types"]["Particle"][1][0]["type"][1]["mappings"] = {
+        str(i): n for i, n in enumerate(part_names)}
+    pdf = proto["types"]["Particle"][1][1]["type"][1]
+    pdf["fields"]["geyser"] = "i32"
+    pdf["fields"]["geyser_base"] = ["container", [{"name": "color", "type": "i32"}, {"name": "power", "type": "f32"}]]
+    pdf["fields"]["geyser_poof"] = ["container", [{"name": "color", "type": "i32"}, {"name": "power", "type": "f32"}]]
+    pdf["fields"]["geyser_plume"] = "i32"
+    # 绝大多数粒子无 option 字节：补 default void，避免“简单粒子”无匹配 case 时报错崩连接
+    pdf.setdefault("default", "void")
+    print(f"  Particle -> 26.3 ({len(part_names)} 项) + geyser 家族 payload + default=void")
+
     dump(os.path.join(OUT, "protocol.json"), proto)
 
 
