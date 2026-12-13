@@ -55,7 +55,7 @@ const props = defineProps<{
   status?: string
 }>()
 
-const { on: sockOn, off: sockOff, isConnected: sockConnected } = useSocketIO()
+const { on: sockOn, off: sockOff, connected: sockConnected } = useSocketIO()
 
 type RGB = [number, number, number]
 

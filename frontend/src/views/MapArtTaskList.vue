@@ -183,7 +183,7 @@ function emptyForm() {
     origin_x: Number.isFinite(prefs?.origin_x) ? Number(prefs.origin_x) : 0,
     origin_y: Number.isFinite(prefs?.origin_y) ? Number(prefs.origin_y) : 64,
     origin_z: Number.isFinite(prefs?.origin_z) ? Number(prefs.origin_z) : 0,
-    bot_ids: Array.isArray(prefs?.bot_ids) ? prefs.bot_ids : ([] as string[]),
+    bot_ids: Array.isArray(prefs?.bot_ids) ? (prefs.bot_ids as string[]) : ([] as string[]),
     rotation: 0,
     build_mode: DEFAULT_BUILD_MODE as MapArtBuildMode,
   }

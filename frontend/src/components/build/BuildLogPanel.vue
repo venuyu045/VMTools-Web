@@ -47,7 +47,7 @@ import { ElMessage } from 'element-plus'
  * 寻路→开箱→取货→返回）、建造、食物、错误，颜色区分 info/warn/error。
  */
 const props = defineProps<{ taskId: string; status?: string }>()
-const { on: sockOn, off: sockOff, connect: sockConnect, isConnected: sockConnected } = useSocketIO()
+const { on: sockOn, off: sockOff, connect: sockConnect, connected: sockConnected } = useSocketIO()
 
 const logs = ref<any[]>([])
 const autoScroll = ref(true)
