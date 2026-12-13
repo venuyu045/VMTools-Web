@@ -208,6 +208,15 @@ class Plugin(IPlugin):
             return
         dim = st.get("dimension") or "unknown"
         is_sleeping = _truthy(st.get("is_sleeping"))
+        # 2026-12-13 修复：is_sleeping 假阳性防御。mineflayer 的 bot.isSleeping 仅由
+        # entitySleep/entityWake 维护，天亮/服务器跳夜后 entityWake 可能丢失 → is_sleeping
+        # 卡 true → 本方法在「已在睡→等天亮」处永远提前返回、永不自动睡觉。
+        # 只有「夜晚可睡窗口 12541~23458 或雷暴」才可能真在睡；否则（如白天非雷暴）视为已醒。
+        _thunder_now = _truthy(st.get("is_raining")) and int(st.get("thunder_state") or 0) > 0
+        _can_sleep_now = _thunder_now or (tod is not None and 12541 <= tod <= 23458)
+        if is_sleeping and not _can_sleep_now:
+            logger.debug("auto_sleep {} 校正 is_sleeping 假阳性（tod={} 不在可睡窗口）", bot_id, tod)
+            is_sleeping = False
 
         # 2. 睡醒回程：天亮后（不在睡觉窗口）且记录过 origin → 返回睡觉前位置
         # 注意：仅在实际回程（tod < night_start_tick）时才 pop，否则（仍是夜晚窗口，

@@ -122,7 +122,31 @@ function createSleepHandlers(bot, ctx = {}) {
     if (v < 0) v += 24000;
     return v;
   }
+
+  // 2026-12-13 修复：bot.isSleeping 假阳性。
+  // mineflayer 的 bot.isSleeping 仅由 entitySleep/entityWake 事件维护；天亮/服务器跳夜后
+  // entityWake 事件可能丢失 → bot.isSleeping 卡在 true。随后 get_time_status 报
+  // is_sleeping=true → auto_sleep 认为「已在睡」永远提前返回（且 sleep_at 直接 already_sleeping），
+  // 导致「没在睡却显示睡觉中、永不自动睡觉」。
+  // 交叉校验：只有「夜晚窗口内或雷暴」且「身边确实有床」才算真在睡；否则复位为 false。
+  function correctSleepingState() {
+    if (!bot.isSleeping) return false;
+    const tod = normalizeTimeOfDay(bot.time ? bot.time.timeOfDay : null);
+    const thunderstorm = bot.isRaining && (bot.thunderState > 0);
+    const nightOk = thunderstorm || (tod !== null && tod >= 12541 && tod <= 23458);
+    let bedNear = true;
+    try {
+      bedNear = !!bot.findBlock({ matching: (b) => bot.isABed(b), maxDistance: 4 });
+    } catch (e) { bedNear = true; }
+    if (!nightOk || !bedNear) {
+      bot.isSleeping = false;   // 判定为已醒（假阳性），复位
+      return true;
+    }
+    return false;
+  }
+
   function get_time_status({} = {}) {
+    correctSleepingState();  // 2026-12-13：返回前先校正 isSleeping 假阳性
     const t = bot.time || {};
     const tod = normalizeTimeOfDay(t.timeOfDay);
     return {
@@ -181,6 +205,7 @@ function createSleepHandlers(bot, ctx = {}) {
    */
   async function sleep_at({ x, y, z, timeout_ms = 30000 } = {}) {
     if (!bot.entity) return { success: false, reason: 'no_entity' };
+    correctSleepingState();  // 2026-12-13：先校正 isSleeping 假阳性，否则真入睡会被 already_sleeping 拦下
     if (bot.isSleeping) return { success: false, reason: 'already_sleeping' };
 
     // 1. 可睡条件预检（提前返回友好原因；bot.sleep 内部也会再查一次）

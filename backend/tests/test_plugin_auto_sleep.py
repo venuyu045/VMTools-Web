@@ -234,3 +234,53 @@ async def test_do_daylight_cycle_unknown_still_sleeps(monkeypatch):
     await plugin._tick(BOT_ID)
     assert len(client.sleep_calls) == 1
 
+
+# ── is_sleeping 假阳性回归（2026-12-13）：天亮后 bot.isSleeping 卡 true ──
+
+
+@pytest.mark.asyncio
+async def test_false_is_sleeping_daytime_corrected_and_returns_origin(monkeypatch):
+    """白天(is_sleeping 假阳性) + 有 origin → 视为已醒，触发回程（不再永远提前 return）。"""
+    client = FakeClient(
+        status={
+            "time_of_day": 2681,      # 白天、非可睡窗口
+            "is_sleeping": True,      # 假阳性：实际没在睡
+            "is_day": True,
+            "do_daylight_cycle": True,
+            "is_raining": True,
+            "thunder_state": 0,       # 非雷暴
+            "position": {"x": 5, "y": 64, "z": 5},
+        },
+    )
+    plugin = await _make_plugin(client, monkeypatch, busy=False)
+    plugin._origin[BOT_ID] = {"x": 10, "y": 64, "z": 10}
+
+    await plugin._tick(BOT_ID)
+
+    # 假阳性被纠正 → 走「睡醒回程」，baritone_move 被调用且 origin 清除
+    assert len(client.baritone_calls) == 1
+    assert BOT_ID not in plugin._origin
+
+
+@pytest.mark.asyncio
+async def test_true_sleeping_at_night_not_corrected(monkeypatch):
+    """夜晚窗口内 is_sleeping=True → 视为真在睡，不纠正、不重复睡、不回程。"""
+    client = FakeClient(
+        status={
+            "time_of_day": 18000,     # 夜晚可睡窗口
+            "is_sleeping": True,
+            "is_day": False,
+            "do_daylight_cycle": True,
+            "position": {"x": 5, "y": 64, "z": 5},
+        },
+    )
+    plugin = await _make_plugin(client, monkeypatch, busy=False)
+    plugin._origin[BOT_ID] = {"x": 10, "y": 64, "z": 10}
+
+    await plugin._tick(BOT_ID)
+
+    # 真在睡 → step3 提前返回，不睡也不回程
+    assert client.sleep_calls == []
+    assert client.baritone_calls == []
+    assert BOT_ID in plugin._origin
+
