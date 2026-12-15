@@ -1593,8 +1593,9 @@ class MapArtSweeperCoordinator:
         # 需求 1.1：构建 S 型扫描带（X/Z 水平面，奇带 +Z、偶带 -Z 往返）
         try:
             from vmtools_next.core.map_art.region_planner import plan_bands, bands_status
+            # 2026-12-15 轻-1：流式用 DB 包围盒极值（_band_plan_source），否则 targets=[] → 0 条带
             self._bands = plan_bands(
-                self.targets, radius=self._band_radius, step=self._band_step,
+                self._band_plan_source(), radius=self._band_radius, step=self._band_step,
                 margin=self._band_margin)
             if self._bands:
                 first, last = self._bands[0], self._bands[-1]
@@ -1651,6 +1652,25 @@ class MapArtSweeperCoordinator:
             return bands_status(self._bands)
         except Exception:
             return []
+
+    def _band_plan_source(self) -> list:
+        """给 ``plan_bands`` 的 x/z 极值样本。
+
+        流式下 ``self.targets`` 常驻为空（§4.10.7）→ 直接传 ``plan_bands(self.targets)`` 得 0 条带
+        → 2D 条带高亮为空（独立审核轻-1，2026-12-15 遗留清理）。流式改为用 DB 包围盒
+        ``self._bounds`` 的 x/z 极值构造两个角点样本：``plan_bands`` 只取 x/z 的 min/max，
+        与全量 targets 的带计划同口径，不物化任何 targets。
+        """
+        if getattr(self, "_streaming", False) and not self.targets:
+            b = self._bounds
+            if b is None:
+                return []
+            try:
+                return [{"x": int(b[0]), "z": int(b[4])},
+                        {"x": int(b[1]), "z": int(b[5])}]
+            except Exception:
+                return []
+        return self.targets
 
     def _bump_progress_version(self, done: int) -> int:
         """按 new done 增加版本号（每次新放置 +1）。"""

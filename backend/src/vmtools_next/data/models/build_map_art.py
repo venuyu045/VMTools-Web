@@ -325,6 +325,9 @@ class MapArtBlockState(Base):
 
     __table_args__ = (
         Index("idx_mapart_bs_task_coord", "task_id", "x", "z"),
+        # 2026-12-15 遗留清理：流式按区查询是 task_id + z 范围 + x 范围（x0..x1 全 y）；
+        # 原 (task_id, x, z) 索引对「按 z 过滤」不友好。补 (task_id, z, x) 复合索引（轻量迁移）。
+        Index("idx_mapart_bs_task_zx", "task_id", "z", "x"),
         {"sqlite_autoincrement": True},
     )
 

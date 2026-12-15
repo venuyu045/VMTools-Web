@@ -427,6 +427,9 @@ def _create_indexes(engine) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_mcc_instances_status ON mcc_instances (status)",
                 "CREATE INDEX IF NOT EXISTS idx_mcc_instances_account_profile ON mcc_instances (account_profile_id)",
                 "CREATE INDEX IF NOT EXISTS idx_mcc_terminal_logs_instance_seq ON mcc_terminal_logs (instance_id, seq)",
+                # 2026-12-15 地图画遗留清理：流式按区查询 task_id + z 范围 + x 范围 的复合索引
+                # （纯加索引无数据迁移；新库由模型 __table_args__ 建，老库靠本条幂等补）。
+                "CREATE INDEX IF NOT EXISTS idx_mapart_bs_task_zx ON map_art_block_states (task_id, z, x)",
             ):
                 conn.execute(text(sql))
             conn.commit()

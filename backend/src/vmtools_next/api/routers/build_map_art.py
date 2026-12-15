@@ -1924,6 +1924,60 @@ def _state_to_action(state: Optional[str]) -> str:
     return _STATE_TO_ACTION.get(str(state or "").lower(), str(state or ""))
 
 
+# ──────────────────────────────────────────────
+# 2026-12-15 地图画遗留清理：大图 /blocks 分页读（§10.2）+ DB 已放置快照共用（§10.3）
+# ──────────────────────────────────────────────
+MAPART_BLOCKS_PAGE_SIZE = 5000
+
+
+def _db_placed_snapshot(db: Session, task_id: str) -> tuple[set, dict]:
+    """DB 回退快照：已放置坐标集合 + 坐标→方块 映射（blocks/placed 与 progress 共用，配短 TTL 缓存）。
+
+    与原两处内联查询同口径：``placed IS TRUE`` 的行，方块展示取 ``actual_block or expected_block``。
+    """
+    rows = db.query(
+        MapArtBlockState.x, MapArtBlockState.y, MapArtBlockState.z,
+        MapArtBlockState.expected_block, MapArtBlockState.actual_block,
+    ).filter(
+        MapArtBlockState.task_id == task_id,
+        MapArtBlockState.placed.is_(True),
+    ).all()
+    block_map = {(r[0], r[1], r[2]): (r[4] or r[3]) for r in rows}
+    return set(block_map.keys()), block_map
+
+
+def _iter_mapart_block_rows(db: Session, task_id: str,
+                            batch_size: Optional[int] = None):
+    """大图 blocks 的 keyset 分页读取（§10.2）：按 (z, x, id) 升序，每批 ≤ batch_size 行。
+
+    为什么不用 OFFSET：大偏移会退化成反复全表重扫。
+    为什么带 id：同一 (z,x) 可能有多个 y 层，(z,x) 不唯一；加自增主键 id 作 tiebreaker
+    才能跨批稳定推进、不丢不重。
+    逐批只 yield 当前批的行 → 峰值内存与任务总行数解耦（runs 结果另计）。
+    """
+    from sqlalchemy import tuple_
+
+    bs = int(batch_size or MAPART_BLOCKS_PAGE_SIZE)
+    last = None
+    while True:
+        q = db.query(
+            MapArtBlockState.id, MapArtBlockState.x, MapArtBlockState.z,
+            MapArtBlockState.expected_block, MapArtBlockState.placed,
+        ).filter(MapArtBlockState.task_id == task_id)
+        if last is not None:
+            q = q.filter(tuple_(
+                MapArtBlockState.z, MapArtBlockState.x, MapArtBlockState.id
+            ) > last)
+        rows = q.order_by(
+            MapArtBlockState.z, MapArtBlockState.x, MapArtBlockState.id
+        ).limit(bs).all()
+        if not rows:
+            break
+        for r in rows:
+            yield r
+        last = (int(rows[-1][2]), int(rows[-1][1]), int(rows[-1][0]))
+
+
 @router.get("/tasks/{task_id}/blocks/placed")
 def get_task_placed_blocks(task_id: str, since: Optional[int] = None,
                            db: Session = Depends(get_db),
@@ -1958,18 +2012,8 @@ def get_task_placed_blocks(task_id: str, since: Optional[int] = None,
             raise HTTPException(status_code=404, detail="任务不存在")
         total = task.total_blocks or 0
 
-        def _refresh_db_placed():
-            rows = db.query(
-                MapArtBlockState.x, MapArtBlockState.y, MapArtBlockState.z,
-                MapArtBlockState.expected_block, MapArtBlockState.actual_block,
-            ).filter(
-                MapArtBlockState.task_id == task_id,
-                MapArtBlockState.placed.is_(True),
-            ).all()
-            _bm = {(r[0], r[1], r[2]): (r[4] or r[3]) for r in rows}
-            return set(_bm.keys()), _bm
-
-        coords, block_map = get_db_placed_cache(task_id, _refresh_db_placed)
+        coords, block_map = get_db_placed_cache(
+            task_id, lambda: _db_placed_snapshot(db, task_id))
 
     # 刷新版本并取增量
     update_progress(task_id, coords)
@@ -1998,7 +2042,7 @@ def get_task_progress(task_id: str, db: Session = Depends(get_db),
     ``current_band(bot_id)`` / ``progress_version``）——防御式 getattr，A 未就绪时
     回退 DB 聚合，绝不 500。
     """
-    from vmtools_next.core.dispatch_service import update_progress
+    from vmtools_next.core.dispatch_service import get_db_placed_cache, update_progress
 
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
@@ -2087,11 +2131,11 @@ def get_task_progress(task_id: str, db: Session = Depends(get_db),
     # ── version（与 blocks/placed 共用一个追踪器，保证单调一致）──
     coords = _coord_placed_coords(coord) if coord is not None else None
     if coords is None:
-        rows = db.query(MapArtBlockState.x, MapArtBlockState.y, MapArtBlockState.z).filter(
-            MapArtBlockState.task_id == task_id,
-            MapArtBlockState.placed.is_(True),
-        ).all()
-        coords = {(r[0], r[1], r[2]) for r in rows}
+        # §10.3（2026-12-15）：无协调器回退不再每次 `.all()` 全量读已放置坐标；
+        # 与 /blocks/placed 共用同一个 _db_placed_snapshot + 短 TTL 缓存（2.5s），
+        # 重复轮询直接命中缓存，首次仍只扫一次。
+        coords, _bm = get_db_placed_cache(
+            task_id, lambda: _db_placed_snapshot(db, task_id))
     version, _reset = update_progress(task_id, coords)
 
     return {
@@ -2166,15 +2210,15 @@ def get_task_blocks(task_id: str, db: Session = Depends(get_db), user=Depends(re
     ).all()
 
     if total > 50000:
-        # ── 大图：原生 SQL 读 (x,z,expected,placed)，内存按行合并 runs ──
-        from sqlalchemy import text as _sql
-        rows = db.execute(_sql(
-            "SELECT x, z, expected_block, placed FROM map_art_block_states "
-            "WHERE task_id = :t ORDER BY z, x"
-        ), {"t": task_id}).fetchall()
+        # ── 大图：keyset 分页读 (x,z,expected,placed)（§10.2，2026-12-15 遗留清理）──
+        # 原实现一次 `.fetchall()` 把 47 万行全读成元组 → 暂停态打开详情即内存/超时尖峰。
+        # 改 _iter_mapart_block_rows 按 (z,x,id) 每批 ≤ MAPART_BLOCKS_PAGE_SIZE 行流式读，
+        # 跨批延续 cur run 合并，峰值与总行数解耦（不再一次性物化）。
         runs: list[dict] = []
         cur: Optional[dict] = None
-        for _x, _z, _exp, _placed in rows:
+        row_count = 0
+        for _id, _x, _z, _exp, _placed in _iter_mapart_block_rows(db, task_id):
+            row_count += 1
             _p = bool(_placed)
             if cur and cur["z"] == _z and cur["block"] == _exp \
                     and cur["placed"] == _p and _x == cur["x_end"] + 1:
@@ -2188,7 +2232,7 @@ def get_task_blocks(task_id: str, db: Session = Depends(get_db), user=Depends(re
             "runs": runs,
             "is_runs": True,
             "coords": "world",
-            "total": len(rows),
+            "total": row_count,
             "placed": task.placed_blocks or 0,
             # 2026-10-28 B7：region 转世界坐标（与 get_task 一致）
             "bots": [
