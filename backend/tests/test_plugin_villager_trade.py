@@ -1,8 +1,8 @@
 """villager_trade 插件单元测试（2026-12-15）。
 
 用 FakeClient / FakePool 驱动 ``Plugin._tick``（不必跑真实 ``_loop``），覆盖：
-targets 过滤（去 minecraft: 前缀）、max_price、EMERALD_SHORT 算术、count_cap、
-auto_mount 调用、异常不崩、per-bot toggle 启停、正常 burst 流程的调用参数。
+targets 规整/透传（去 minecraft: 前缀）、max_price 透传、count_cap 透传（筛选与算术在 Node 侧）、
+config_schema、auto_mount 调用、异常不崩、per-bot toggle 启停、正常 burst 流程的调用参数。
 """
 from __future__ import annotations
 
@@ -13,11 +13,8 @@ import pytest
 from vmtools_next.plugins.base import PluginContext
 from vmtools_next.plugins.builtin.villager_trade import (
     Plugin,
-    _compute_buy_count,
     _is_burst_success,
-    _match_target,
     _normalize_targets,
-    _price_within_max,
 )
 
 BOT_ID = "bot-1"
@@ -118,7 +115,7 @@ def test_plugin_metadata_and_default_config():
     assert cfg["burst_timeout_ms"] == 1000
 
 
-# ── 2) targets 过滤匹配（去 minecraft: 前缀）───────────────
+# ── 2) targets 规整（去 minecraft: 前缀；筛选/算术在 Node 侧，Python 只透传）──
 
 
 def test_normalize_targets_strips_minecraft_prefix():
@@ -129,12 +126,6 @@ def test_normalize_targets_strips_minecraft_prefix():
     # 也支持纯字符串条目 + 大写/空白/命名空间杂写
     norm2 = _normalize_targets(["  Minecraft:LAPIS_LAZULI "])
     assert norm2 == [{"item": "lapis_lazuli", "max_price": None}]
-
-    # 匹配时两侧都去前缀：'lapis_lazuli' 与 'minecraft:lapis_lazuli' 都能命中
-    t = _match_target("lapis_lazuli", norm)
-    assert t is not None and t["item"] == "lapis_lazuli"
-    assert _match_target("minecraft:lapis_lazuli", norm) is t
-    assert _match_target("emerald", norm) is None
 
     # 空/非法 targets → 回退默认一条青金石
     assert _normalize_targets(None) == [{"item": "lapis_lazuli", "max_price": None}]
@@ -151,46 +142,36 @@ def test_normalize_targets_multi_item_interface():
         {"item": "lapis_lazuli", "max_price": 5.0},
         {"item": "diamond", "max_price": None},
     ]
-    assert _match_target("diamond", norm)["max_price"] is None
 
 
-# ── 3) max_price ──────────────────────────────────────────
+# ── 3) L-3：Python 不做本地筛选/算术，只把参数透传给 Node ───────
 
 
-def test_price_within_max():
-    assert _price_within_max(3, 3) is True
-    assert _price_within_max(3, 3.0) is True
-    assert _price_within_max(4, 3) is False
-    assert _price_within_max(999, None) is True   # 默认不设限
-    assert _price_within_max("abc", 3) is False    # 非法比较 → 视为超价
-
-
-# ── 4) EMERALD_SHORT 算术 / count_cap ────────────────────
-
-
-@pytest.mark.parametrize(
-    "emerald, price, uses_left, count_cap, expected",
-    [
-        # 绿宝石只够买 2 次（5//2=2）→ 按能买的买完，reason EMERALD_SHORT
-        (5, 2, 12, None, (2, "EMERALD_SHORT")),
-        # 连 1 次都买不起 → 0
-        (1, 2, 12, None, (0, "EMERALD_SHORT")),
-        # 够买满 12 次 → OK
-        (100, 1, 12, None, (12, "OK")),
-        (12, 1, 12, None, (12, "OK")),
-        # 卖空 → SOLD_OUT
-        (100, 1, 0, None, (0, "SOLD_OUT")),
-        # count_cap 生效：最多买 3 次
-        (100, 1, 12, 3, (3, "OK")),
-        # 绿宝石 20//3=6，仍少于剩余 12 → 6 + EMERALD_SHORT
-        (20, 3, 12, None, (6, "EMERALD_SHORT")),
-        # count_cap 比可买数量大 → 不生效
-        (100, 1, 12, 100, (12, "OK")),
-    ],
-)
-def test_compute_buy_count_emerald_short_and_count_cap(emerald, price, uses_left, count_cap, expected):
-    """n = min(uses_left, floor(emerald/price), count_cap) 的 Python 对齐实现。"""
-    assert _compute_buy_count(emerald, price, uses_left, count_cap) == expected
+@pytest.mark.asyncio
+async def test_tick_passes_targets_max_price_count_cap_to_node_without_local_filtering():
+    """L-3：_tick 只透传 targets/max_price/count_cap；筛选、价格比较、数量算术全在 Node。"""
+    client = FakeClient(
+        scan={"found": True, "villager": {"id": 42, "distance": 1.0, "position": {}}},
+        burst={"ok": False, "reason": "EMERALD_SHORT", "bought": 0},
+        in_vehicle=True,
+    )
+    plugin = await _make_plugin(
+        client,
+        targets=[{"item": "minecraft:lapis_lazuli", "max_price": 5},
+                 {"item": "minecraft:diamond", "max_price": None}],
+        max_price=9,
+        count_cap=3,
+        cooldown_ms=0,
+    )
+    assert await plugin._tick(BOT_ID) is True
+    call = client.burst_calls[0]
+    assert call["targets"] == [{"item": "lapis_lazuli", "max_price": 5.0},
+                                {"item": "diamond", "max_price": None}]
+    assert call["max_price"] == 9
+    assert call["count_cap"] == 3
+    # Node 返回的 reason/bought 原样记录（Python 不再自算）
+    lr = plugin.get_last_result(BOT_ID)
+    assert lr["reason"] == "EMERALD_SHORT" and lr["bought"] == 0
 
 
 # ── 5) 正常 burst 流程的调用参数 ──────────────────────────
@@ -429,8 +410,9 @@ async def test_on_bot_toggle_starts_and_stops_loop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_on_event_self_heal_and_disconnect(monkeypatch):
+    client = FakeClient(scan={"found": False}, in_vehicle=True)
     plugin = Plugin()
-    await plugin.load(PluginContext(task_engine=None, pool=None))
+    await plugin.load(PluginContext(task_engine=None, pool=FakePool(client)))
     calls: list = []
     monkeypatch.setattr(plugin, "_ensure_loop", lambda bid: calls.append(("ensure", bid)))
     monkeypatch.setattr(plugin, "_stop_loop", lambda bid: calls.append(("stop", bid)))
@@ -600,3 +582,151 @@ async def test_mineflayer_client_villager_wrappers():
     # 可选 kwargs 不传 → 不进 params（保持旧行为）
     await c.villager_trade_burst()
     assert calls[4][1] == {}
+
+
+# ── 12) L-5 日志 / L-6 config_schema ─────────────────────────
+
+
+def test_config_schema_covers_default_config_and_clamp_bounds():
+    """L-6：config_schema 覆盖 default_config 全部字段并带 clamp 边界。"""
+    schema = Plugin.config_schema
+    assert schema.get("type") == "object"
+    props = schema.get("properties", {})
+    assert set(props) == set(Plugin.default_config)
+    for key, prop in props.items():
+        assert prop.get("title"), f"{key} 缺 title"
+    assert (props["scan_radius"]["minimum"], props["scan_radius"]["maximum"]) == (0.5, 8.0)
+    assert (props["scan_interval_ms"]["minimum"], props["scan_interval_ms"]["maximum"]) == (10, 5000)
+    assert (props["mount_radius"]["minimum"], props["mount_radius"]["maximum"]) == (0.5, 8.0)
+    assert (props["cooldown_ms"]["minimum"], props["cooldown_ms"]["maximum"]) == (0, 60000)
+    assert (props["open_timeout_ms"]["minimum"], props["open_timeout_ms"]["maximum"]) == (100, 60000)
+    assert (props["burst_timeout_ms"]["minimum"], props["burst_timeout_ms"]["maximum"]) == (100, 60000)
+    assert props["auto_mount"]["type"] == "boolean"
+    assert props["daily_once"]["type"] == "boolean"
+    assert "targets" in props and props["targets"]["type"] == "array"
+
+
+def test_record_result_logs_error_text_at_info(monkeypatch):
+    """L-5：失败（含 error 文本）默认 INFO 打出来，不再只 debug。"""
+    import vmtools_next.plugins.builtin.villager_trade as vt_mod
+
+    calls = []
+
+    class _FakeLog:
+        def info(self, msg, *args):
+            calls.append(("info", str(msg).format(*args)))
+
+        def debug(self, msg, *args):
+            calls.append(("debug", str(msg).format(*args)))
+
+    monkeypatch.setattr(vt_mod, "logger", _FakeLog())
+    p = Plugin()
+    p._record_result("b1", {"ok": False, "reason": "EXCEPTION", "error": "boom-xyz"}, 1)
+    assert any(level == "info" and "boom-xyz" in text for level, text in calls), calls
+    assert any("EXCEPTION" in text for _, text in calls)
+    calls.clear()
+    p._record_result("b1", {"ok": False, "reason": "EMERALD_SHORT", "bought": 0}, 1)
+    assert any(level == "info" and "EMERALD_SHORT" in text for level, text in calls), calls
+
+
+# ── 13) 二次审查低 1–5（task-6）─────────────────────────────
+
+
+def test_config_parsers_reject_nan_inf_and_overflow():
+    """低-1：max_price/scan_interval_ms/count_cap 的 nan/inf 不能再进入配置或抛异常。"""
+    from vmtools_next.plugins.builtin.villager_trade import (
+        _as_int, _as_optional_float, _as_optional_int,
+    )
+
+    assert _as_optional_float("nan") is None
+    assert _as_optional_float("inf") is None
+    assert _as_optional_float("-inf") is None
+    assert _as_optional_float("2.5") == 2.5
+    assert _as_int("inf", 20, 10, 5000) == 20
+    assert _as_int("nan", 20, 10, 5000) == 20
+    assert _as_optional_int("inf") is None
+    assert _as_optional_int("nan") is None
+    assert _as_optional_int("5") == 5
+
+    p = Plugin()
+    p.apply_config({"max_price": "nan", "scan_interval_ms": "inf", "count_cap": "inf",
+                    "targets": [{"item": "minecraft:lapis_lazuli", "max_price": "inf"}]})
+    assert p._max_price is None
+    assert p._scan_interval_ms == 20
+    assert p._count_cap is None
+    assert p._targets[0]["max_price"] is None
+
+
+@pytest.mark.asyncio
+async def test_tick_non_terminal_reasons_do_not_overwrite_last_result():
+    """低-2：WINDOW_BUSY / NO_VILLAGER / DEDUP_SKIP 不写 last_result（不盖上一笔成功）。"""
+    client = FakeClient(
+        scan={"found": True, "villager": {"id": 42, "distance": 1.0, "position": {}}},
+        burst={"ok": True, "reason": "OK", "bought": 5, "trade_index": 0, "price": 1},
+        in_vehicle=True,
+    )
+    plugin = await _make_plugin(client, cooldown_ms=0)
+    await plugin._tick(BOT_ID)
+    ok = plugin.get_last_result(BOT_ID)
+    assert ok["reason"] == "OK" and ok["bought"] == 5
+
+    for reason in ("WINDOW_BUSY", "NO_VILLAGER", "DEDUP_SKIP"):
+        client._burst = {"ok": False, "reason": reason, "bought": 0}
+        await plugin._tick(BOT_ID)
+        lr = plugin.get_last_result(BOT_ID)
+        assert lr["reason"] == "OK" and lr["bought"] == 5, f"{reason} 不应覆盖 last_result"
+    assert plugin.get_total_bought(BOT_ID) == 5
+
+
+@pytest.mark.asyncio
+async def test_global_disable_does_not_kill_per_bot_loop():
+    """低-3：全局 disable 后 per-bot 仍启用的 bot 不能被 _enabled=False 卡死（空转即退）。"""
+    client = FakeClient(scan={"found": False}, in_vehicle=True)
+    plugin = await _make_plugin(client, scan_interval_ms=10, auto_mount=False)
+
+    await plugin.on_bot_toggle(BOT_ID, True)
+    await asyncio.sleep(0.03)
+    assert BOT_ID in plugin._tasks and not plugin._tasks[BOT_ID].done()
+
+    await plugin.stop()   # 模拟 manager.disable() -> plugin.stop()
+    assert plugin._enabled is False
+    assert BOT_ID not in plugin._tasks
+
+    # 全局 disable 后 per-bot 仍启用（manager is_enabled_for_bot=True） -> 事件仍派发 -> loop 应能跑
+    await plugin.on_event("status", {"bot_id": BOT_ID})
+    await asyncio.sleep(0.03)
+    assert BOT_ID in plugin._tasks and not plugin._tasks[BOT_ID].done()
+    assert len(client.scan_calls) >= 1
+    plugin._stop_loop(BOT_ID)
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_on_event_skips_ensure_loop_when_client_disconnected(monkeypatch):
+    """低-4：is_connected=False 时 on_event 不能 _ensure_loop（避免 disconnected 后 50Hz 空转）。"""
+    client = FakeClient(scan={"found": False}, in_vehicle=True)
+    client.is_connected = False
+    plugin = await _make_plugin(client)
+    calls = []
+    monkeypatch.setattr(plugin, "_ensure_loop", lambda bid: calls.append(bid))
+    await plugin.on_event("status", {"bot_id": BOT_ID})
+    await plugin.on_event("bot_spawned", {"bot_id": BOT_ID})
+    assert calls == []
+
+
+def test_daily_traded_set_uses_utc_date(monkeypatch):
+    """低-5：daily_once 的日期用 UTC，不用本地时区。"""
+    import vmtools_next.plugins.builtin.villager_trade as vt_mod
+    from datetime import datetime as _real_dt, timezone as _tz
+
+    class _FakeDT:
+        @staticmethod
+        def now(tz=None):
+            assert tz is _tz.utc
+            return _real_dt(2026, 12, 15, 23, 59, tzinfo=_tz.utc)
+
+    monkeypatch.setattr(vt_mod, "datetime", _FakeDT)
+    p = Plugin()
+    s = p._daily_traded_set("b1")
+    assert isinstance(s, set)
+    assert p._daily_day["b1"] == "2026-12-15"

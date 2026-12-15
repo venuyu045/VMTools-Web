@@ -40,7 +40,7 @@ per-bot 启停：``on_bot_toggle(bot_id, enabled)`` 启停该 bot 的 asyncio lo
 from __future__ import annotations
 
 import asyncio
-import time
+import math
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -52,6 +52,78 @@ logger = get_logger("plugins.villager_trade")
 # 默认 target 物品（去命名空间后的 item.name）；空 targets 时回退为这一条
 _DEFAULT_TARGET_ITEM = "lapis_lazuli"
 
+# 低-2：与 Node record() 同口径的「非终态」reason —— 不写 last_result（不能把上一笔成功记录盖掉）。
+_NON_TERMINAL_REASONS = ("WINDOW_BUSY", "NO_VILLAGER", "DEDUP_SKIP")
+
+# 插件配置结构声明（L-6）：供配置页渲染与边界提示；边界与 apply_config 的 clamp 一致。
+CONFIG_SCHEMA: dict = {
+    "type": "object",
+    "title": "村民自动交易配置",
+    "properties": {
+        "targets": {
+            "type": "array",
+            "title": "目标物品列表",
+            "description": "每条 {item, max_price}；item 去 minecraft: 前缀后与输出物品名比较；"
+                           "max_price 是该条目的单件价格上限（null=不限）。",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "item": {"type": "string", "title": "物品名", "description": "如 minecraft:lapis_lazuli"},
+                    "max_price": {"type": "number", "title": "单件价格上限（null=不限）"},
+                },
+            },
+        },
+        "scan_radius": {
+            "type": "number", "title": "村民扫描半径（格）",
+            "description": "clamp 0.5–8.0（默认 3.0；原版 entityInteractionRange=3.0，建议 ≤3）",
+            "default": 3.0, "minimum": 0.5, "maximum": 8.0,
+        },
+        "scan_interval_ms": {
+            "type": "integer", "title": "扫描间隔（毫秒）",
+            "description": "clamp 10–5000（默认 20；Phase0：≤20ms 才稳，50ms 会漏）",
+            "default": 20, "minimum": 10, "maximum": 5000,
+        },
+        "auto_mount": {
+            "type": "boolean", "title": "自动上矿车",
+            "description": "不在矿车里时自动上最近的矿车（默认开）", "default": True,
+        },
+        "mount_radius": {
+            "type": "number", "title": "找矿车半径（格）",
+            "description": "clamp 0.5–8.0（默认 3.0）",
+            "default": 3.0, "minimum": 0.5, "maximum": 8.0,
+        },
+        "cooldown_ms": {
+            "type": "integer", "title": "一次 burst 后冷却（毫秒）",
+            "description": "clamp 0–60000（默认 200）",
+            "default": 200, "minimum": 0, "maximum": 60000,
+        },
+        "count_cap": {
+            "type": ["integer", "null"], "title": "单次 burst 最多买几笔",
+            "description": "null=不限（默认）；≤0 会被 _as_optional_int 归为 None（不限）",
+            "default": None, "minimum": 1,
+        },
+        "daily_once": {
+            "type": "boolean", "title": "同一村民每天只交易一次", "default": False,
+        },
+        "max_price": {
+            "type": ["number", "null"], "title": "全局单件价格上限",
+            "description": "null=不限（默认）；targets 的 max_price 优先", "default": None,
+        },
+        "open_timeout_ms": {
+            "type": "integer", "title": "开窗超时（毫秒）",
+            "description": "clamp 100–60000（默认 2500）",
+            "default": 2500, "minimum": 100, "maximum": 60000,
+        },
+        "burst_timeout_ms": {
+            "type": "integer", "title": "交易阶段超时（毫秒）",
+            "description": "clamp 100–60000（默认 1000；Phase0 建议 800–1200）",
+            "default": 1000, "minimum": 100, "maximum": 60000,
+        },
+        "verbose": {
+            "type": "boolean", "title": "详细日志", "default": False,
+        },
+    },
+}
 
 # ── 纯函数（配置归一化 / 匹配 / 数量算术）——可单测 ──────────────────
 
@@ -70,7 +142,7 @@ def _as_float(value: Any, default: float, lo: float | None = None,
         out = float(value)
     except (TypeError, ValueError):
         return default
-    if out != out:  # NaN
+    if not math.isfinite(out):  # NaN / ±Inf
         return default
     if lo is not None and out < lo:
         out = lo
@@ -83,8 +155,11 @@ def _as_int(value: Any, default: int, lo: int | None = None,
             hi: int | None = None) -> int:
     """安全转 int：非法值回退 default，超界 clamp。"""
     try:
-        out = int(float(value))
-    except (TypeError, ValueError):
+        f = float(value)
+        if not math.isfinite(f):  # NaN / ±Inf（int(inf) 会 OverflowError）
+            return default
+        out = int(f)
+    except (TypeError, ValueError, OverflowError):
         return default
     if lo is not None and out < lo:
         out = lo
@@ -98,8 +173,11 @@ def _as_optional_int(value: Any) -> Optional[int]:
     if value is None or value == "":
         return None
     try:
-        out = int(float(value))
-    except (TypeError, ValueError):
+        f = float(value)
+        if not math.isfinite(f):  # NaN / ±Inf
+            return None
+        out = int(f)
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if out > 0 else None
 
@@ -109,9 +187,10 @@ def _as_optional_float(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         return None
+    return out if math.isfinite(out) else None
 
 
 def _strip_namespace(name: Any) -> str:
@@ -153,66 +232,6 @@ def _normalize_targets(raw_targets: Any) -> list[dict]:
     return out
 
 
-# ⚠️ 以下 _match_target / _price_within_max / _compute_buy_count 只是「数学口径参考」：
-# 生产路径的筛选/价格比较/数量算术全部在 Node 侧 villager_trade.js，Python 只透传参数、
-# 记录结果；这三函数仅供文档/单测对齐（不要在 _tick 里重复实现一套生产逻辑）。
-def _match_target(item_name: Any, targets: list[dict]) -> Optional[dict]:
-    """按去前缀后的 outputItem.name 在 targets 里找匹配条目（多物品接口）。"""
-    name = _strip_namespace(item_name)
-    if not name:
-        return None
-    for t in targets or []:
-        if _strip_namespace(t.get("item")) == name:
-            return t
-    return None
-
-
-def _price_within_max(price: Any, max_price: Any) -> bool:
-    """价格是否不超过上限：max_price=None 不限；非法比较 → False（PRICE_TOO_HIGH）。"""
-    if max_price is None:
-        return True
-    try:
-        return float(price) <= float(max_price)
-    except (TypeError, ValueError):
-        return False
-
-
-def _compute_buy_count(emerald_count: Any, price: Any, uses_left: Any,
-                       count_cap: Any = None) -> tuple[int, str]:
-    """对齐 Node 侧的数量算术（§4.2 第 5 步）::
-
-        n = min(maximumNbTradeUses - nbTradeUses, floor(emeraldCount / price), count_cap)
-
-    返回 ``(n, reason)``：
-      - uses_left <= 0 → (0, "SOLD_OUT")
-      - 绿宝石不够买 1 次 / 被绿宝石限住（n < cap）→ 按能买的买完，reason "EMERALD_SHORT"
-      - 买满（受助于 uses_left / count_cap）→ (n, "OK")
-    """
-    try:
-        uses = int(uses_left or 0)
-        em = int(emerald_count or 0)
-        price_f = float(price or 0)
-    except (TypeError, ValueError):
-        return 0, "SOLD_OUT"
-    if uses <= 0:
-        return 0, "SOLD_OUT"
-    if price_f <= 0:
-        return 0, "EMERALD_SHORT"
-    affordable = int(em // price_f)
-    cap = uses
-    if count_cap is not None:
-        try:
-            cap = min(cap, int(count_cap))
-        except (TypeError, ValueError):
-            pass
-    n = min(cap, affordable)
-    if n <= 0:
-        return 0, "EMERALD_SHORT"
-    if n < cap:  # 被绿宝石限住：按能买的买完再上报
-        return n, "EMERALD_SHORT"
-    return n, "OK"
-
-
 def _is_burst_success(result: dict) -> bool:
     """burst 是否算「成功」：ok=True 或 bought>0（M-1）。
 
@@ -239,6 +258,8 @@ class Plugin(IPlugin):
     # 部署安全：新插件首次加载默认全局关闭（PluginManager.load_builtin 读此属性），
     # 需在「功能」tab / API 显式启用后才开始 20ms 轮询 + auto_mount。
     default_enabled = False
+
+    config_schema = CONFIG_SCHEMA
 
     default_config = {
         # 多物品接口：每条 {item, max_price}；item 去 minecraft: 前缀后比较 item.name
@@ -329,12 +350,26 @@ class Plugin(IPlugin):
 
     # ── 事件 ──
 
+    def _is_client_connected(self, bot_id: str) -> bool:
+        """低-4：读该 bot 的 mineflayer client 是否已连接（无 context/pool 时 False）。"""
+        try:
+            pool = getattr(self._context, "pool", None)
+            client = pool.get_client(bot_id) if pool is not None else None
+            return bool(getattr(client, "is_connected", False))
+        except Exception:
+            return False
+
     async def on_event(self, event_type: str, payload: dict) -> None:
         bot_id = (payload or {}).get("bot_id") or ""
         if not bot_id:
             return
         if event_type == "bot_disconnected":
             self._stop_loop(bot_id)
+            return
+        # 低-4：bot_disconnected 之后，同一 WS 缓冲里排队的 status 事件可能随后到达 →
+        # 若无 is_connected 闸门，_ensure_loop 会重新拉起 loop，_tick 因 is_connected false
+        # 立刻返回 False → 20ms sleep → 50Hz 空转。连接断开时就不要再自愈建 loop。
+        if not self._is_client_connected(bot_id):
             return
         # 2026-12-15 自愈：任何事件（含每 5s 的 status）都确保该 bot 的轮询 loop 在跑，
         # 不再仅依赖 bot_spawned——「插件启用/服务重启时 bot 已在线」不会再有 bot_spawned，
@@ -369,7 +404,10 @@ class Plugin(IPlugin):
 
     async def _loop(self, bot_id: str) -> None:
         try:
-            while self._enabled:
+            # 低-3：loop 的退出只靠 task cancel（stop() 会 cancel）；不能看 self._enabled，
+            # 否则「全局 disable 但该 bot per-bot 仍启用」时 on_event→_ensure_loop 建出的 loop
+            # 第一行就退出（manager 的语义是 per-bot 显式启用 > 全局开关）。
+            while True:
                 did_burst = False
                 try:
                     did_burst = await self._tick(bot_id)
@@ -479,6 +517,9 @@ class Plugin(IPlugin):
 
     def _record_result(self, bot_id: str, result: dict, villager_id: Any = None) -> None:
         """写 last_result（§4.5 字段）并累计 total_bought。"""
+        # 低-2：与 Node record() 同口径，非终态不写 last_result（不能把上一笔成功记录盖掉）。
+        if isinstance(result, dict) and result.get("reason") in _NON_TERMINAL_REASONS:
+            return
         try:
             bought = int(result.get("bought") or 0)
         except (TypeError, ValueError):
@@ -503,15 +544,25 @@ class Plugin(IPlugin):
             self._total_bought[bot_id] = self._total_bought.get(bot_id, 0) + bought
         if self._verbose or bought > 0:
             logger.info(
-                "villager_trade {} 结果: reason={} bought={} total_bought={}",
-                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0),
+                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
+                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
+            )
+        elif rec.get("error") is not None or not rec["ok"]:
+            # L-5：失败（含异常文本）默认 INFO，不再只 debug 看不见
+            logger.info(
+                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
+                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
             )
         else:
-            logger.debug("villager_trade {} 结果: reason={}", bot_id, rec["reason"])
+            logger.debug(
+                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
+                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
+            )
 
     def _daily_traded_set(self, bot_id: str) -> set[str]:
         """取该 bot 当天已交易过的村民 id 集合（跨天自动清空）。"""
-        day = time.strftime("%Y-%m-%d")
+        # 低-5：统一用 UTC 日期（原 time.strftime 是本地时区，TZ=UTC+8 时 08:00 UTC 才换日）
+        day = datetime.now(timezone.utc).date().isoformat()
         if self._daily_day.get(bot_id) != day:
             self._daily_day[bot_id] = day
             self._daily_traded[bot_id] = set()

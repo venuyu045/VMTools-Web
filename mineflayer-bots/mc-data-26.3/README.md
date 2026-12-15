@@ -30,9 +30,10 @@ const bot = require('mineflayer').createBot({ host, port, username, auth:'offlin
 
 ## 目录
 
-- `scripts/build_263.py`：生成 `data/pc/26.3/*`（protocol/blocks/items/碰撞盒/version）。
+- `scripts/build_263.py`：生成 `data/pc/26.3/*`（protocol/blocks/items/碰撞盒/**entities**/version；entities 按 UMPK 777 id_num 重建全表）。
 - `scripts/install_263.py`：落库到 `node_modules` + 引擎补丁（数据目录、data.js、dataPaths、nmp supportedVersions、prismarine-chunk、mineflayer testedVersions、physics features、physics teleport_confirm、**physics 移动去重/提前 tick_end**、**entities swing→punch**、datatypes 自定义类型）。
 - `scripts/verify_ids_263.py`：与 UMPK `data/java/777/packets.json` 逐包比对 play/config 包 id 顺序（输出 PASS/错位清单）。
+- `scripts/verify_entities_263.py`：与 UMPK `data/java/777/entities.json` 比对 26.3 `entities.json` 全表实体 id（161/161）并校验 26.1 差异统计；`--diff` 生成全量差异清单（见 `entities_id_diff_263.md`）。
 - `shims/mc263-types.js`：26.3 专用 protodef 类型（bitset263 / steppedMovePos263 / steppedMovePosRot263 / positionSync263）。
 - `test/offline_types_263.js`：不依赖服务端的类型自测。
 - `test/connect_263.js`：真实直连验证（login/spawn/读块/setblock/tick_end）。
@@ -62,7 +63,7 @@ python3 scripts/install_263.py --restore    # 从最新备份还原全部原文�
 
 ## 幂等 / 可重入
 
-- 重复运行 `install_263.py`：检测到已安装则直接 `[skip]`，不改文件、不新增备份。
+- 重复运行 `install_263.py`：检测到已安装则重拷 `data/pc/26.3` 后 `[skip]`（不重复打补丁、不新增备份；数据重建后能复跑生效）。
 - 每个补丁点都带「已应用」标记判断（data.js 的 `'26.3':` 条目、datatypes 的 `mc263-types`、physics 的目标坐标回显等），
   不会重复插入。
 - 防污染：若目标文件已是补丁态却找不到原始备份，脚本拒绝把补丁态误存为原始态并中止。

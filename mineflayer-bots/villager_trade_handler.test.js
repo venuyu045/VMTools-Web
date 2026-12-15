@@ -211,6 +211,18 @@ function makeEnv(opts = {}) {
     assert.strictEqual(describeTrade(base({ name: 'emerald', count: 60 }, { specialPrice: 10 }), null).price, 64);
     // realPrice 有效时优先
     assert.strictEqual(describeTrade(base({ name: 'emerald', count: 5, stackSize: 64 }, { realPrice: 1, specialPrice: -2 }), null).price, 1);
+
+    // L-8：双输入 trade 暴露 hasItem2 / input2Name / input2Count
+    const two = describeTrade({
+      outputItem: { name: 'lapis_lazuli', count: 1 },
+      inputItem1: { name: 'emerald', count: 1 },
+      inputItem2: { name: 'diamond', count: 3 },
+      realPrice: 1,
+    }, null);
+    assert.strictEqual(two.hasItem2, true);
+    assert.strictEqual(two.input2Name, 'diamond');
+    assert.strictEqual(two.input2Count, 3);
+    assert.strictEqual(describeTrade(base({ name: 'emerald', count: 1 }, {}), null).hasItem2, false);
   });
 
   await scenario('纯函数：planBuyCount 算术', async () => {
@@ -221,6 +233,10 @@ function makeEnv(opts = {}) {
     assert.strictEqual(planBuyCount({ remaining: 12, price: 1, emeraldCount: 100, countCap: 4 }), 4);
     assert.strictEqual(planBuyCount({ remaining: 12, price: 1, emeraldCount: 0 }), 0);
     assert.strictEqual(planBuyCount({ remaining: 0, price: 1, emeraldCount: 100 }), 0);
+    // L-8：双输入按 inputItem2 库存 clamp
+    assert.strictEqual(planBuyCount({ remaining: 12, price: 1, emeraldCount: 100, hasItem2: true, input2Count: 5, input2PerTrade: 2 }), 2);
+    assert.strictEqual(planBuyCount({ remaining: 12, price: 1, emeraldCount: 100, hasItem2: true, input2Count: 0, input2PerTrade: 2 }), 0);
+    assert.strictEqual(planBuyCount({ remaining: 12, price: 1, emeraldCount: 100 }), 12);
   });
 
   await scenario('纯函数：computeBought 交叉核对（不单信本地 nbTradeUses）', async () => {
@@ -365,6 +381,38 @@ function makeEnv(opts = {}) {
     const r = await h.methods.villager_trade_burst({ count_cap: 5 });
     assert.strictEqual(r.ok, true); assert.strictEqual(r.bought, 5);
     assert.strictEqual(env.state.tradeCalls[0].n, 5);
+  });
+
+  await scenario('villager_trade_burst：L-8 双输入 trade 按 inputItem2 库存 clamp', async () => {
+    const env = makeEnv({ emerald: 64, trades: [mkTrade({ inputItem2: { name: 'diamond', count: 2 } })] });
+    env.bot.inventory.items = () => {
+      const list = [{ name: 'emerald', count: env.state.emerald }];
+      if (env.state.lapis > 0) list.push({ name: 'lapis_lazuli', count: env.state.lapis });
+      list.push({ name: 'diamond', count: 5 });
+      return list;
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({});
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(env.state.tradeCalls[0].n, 2, '5 钻石 / 每次 2 个 → 最多 2 次');
+    assert.strictEqual(r.bought, 2);
+
+    // 第二输入不够 → MISSING_INPUT2，不调 trade（不再 over-plan 后才知道）
+    const env2 = makeEnv({ emerald: 64, trades: [mkTrade({ inputItem2: { name: 'diamond', count: 2 } })] });
+    const h2 = createVillagerTradeHandlers(env2.bot, {});
+    const r2 = await h2.methods.villager_trade_burst({});
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(r2.reason, 'MISSING_INPUT2');
+    assert.strictEqual(env2.state.tradeCalls.length, 0, '第二输入不够时不应调 trade');
+  });
+
+  await scenario('villager_trade_burst：L-11 count_cap=0 报 COUNT_CAP 不是 SOLD_OUT', async () => {
+    const env = makeEnv({ emerald: 64 });
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ count_cap: 0 });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.reason, 'COUNT_CAP');
+    assert.strictEqual(env.state.tradeCalls.length, 0);
   });
 
   await scenario('villager_trade_burst：dry_run 只算不买', async () => {
@@ -803,6 +851,114 @@ function makeEnv(opts = {}) {
     assert.strictEqual(r0.reason, 'WINDOW_CLOSED_EARLY');
     assert.strictEqual(r0.bought, 0);
     assert.strictEqual(r0.ok, false, 'bought=0 的 WINDOW_CLOSED_EARLY 仍 ok:false');
+  });
+
+  await scenario('L-12：OPEN_TIMEOUT 摘 gotTrades 监听 + 清迟到残留 merchant 窗', async () => {
+    const env = makeEnv();
+    env.bot.openVillager = () => new Promise(() => {});
+    const gotTrades = function gotTrades() {};
+    const other = function other() {};
+    const bucket = { trade_list: [gotTrades, other], 'minecraft:trader_list': [], 'MC|TrList': [] };
+    env.bot._client = {
+      listeners: (evt) => (bucket[evt] || []).slice(),
+      removeListener: (evt, fn) => { bucket[evt] = (bucket[evt] || []).filter((x) => x !== fn); },
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ open_timeout_ms: 30 });
+    assert.strictEqual(r.reason, 'OPEN_TIMEOUT');
+    assert.ok(!bucket.trade_list.includes(gotTrades), 'gotTrades 监听应在 OPEN_TIMEOUT 后摘掉');
+    assert.ok(bucket.trade_list.includes(other), '不能误删别人的 trade_list 监听');
+
+    // 模拟 >1.5s 才迟到、armLateWindowClose 已摘监听的 merchant 窗落在 bot.currentWindow
+    let closed = 0;
+    env.bot.currentWindow = { type: 'minecraft:merchant', close() { closed++; env.bot.currentWindow = null; } };
+    await h.methods.villager_trade_scan({ radius: 3 });
+    assert.strictEqual(closed, 1, '下一次 scan 应清掉残留 merchant 窗');
+    assert.strictEqual(env.bot.currentWindow, null);
+    const r2 = await h.methods.villager_trade_burst({});
+    assert.notStrictEqual(r2.reason, 'WINDOW_BUSY', '清掉残留后不应再 WINDOW_BUSY');
+  });
+
+  await scenario('中-1：超时后底层 trade 的 putAway/clickWindow/transfer 被中止守卫拒绝（不碰玩家背包）', async () => {
+    const env = makeEnv({ emerald: 64 });
+    const calls = [];
+    env.bot.putAway = async (slot) => { calls.push(['putAway', slot]); };
+    env.bot.clickWindow = async (...args) => { calls.push(['clickWindow', ...args]); };
+    env.bot.transfer = async () => { calls.push(['transfer']); };
+    let abortHits = 0;
+    let abortedErr = '';
+    env.villager.trade = async () => {
+      await sleep(5);
+      await env.bot.transfer({}); // 超时前（窗口还开着）：守卫放行
+      await sleep(60);            // 超过 burst_timeout=30ms（race 已返回、aborted 已置 true）
+      for (const fn of [() => env.bot.transfer({}), () => env.bot.putAway(2), () => env.bot.clickWindow(2, 0, 1)]) {
+        try { await fn(); } catch (e) { abortHits++; if (!abortedErr) abortedErr = String(e && e.message); }
+      }
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ burst_timeout_ms: 30 });
+    assert.strictEqual(r.reason, 'BURST_TIMEOUT');
+    await sleep(120);
+    assert.deepStrictEqual(calls, [['transfer']], '超时后不能再打到 putAway/clickWindow/transfer 原函数');
+    assert.strictEqual(abortHits, 3, '超时后三个入口都应被守卫 reject');
+    assert.ok(abortedErr.includes('TRADE_ABORTED'), '应看到 TRADE_ABORTED: ' + abortedErr);
+
+    // 不在 trade 异步链里的其它调用不受守卫影响（getStore() 为空 → 原样放行）
+    calls.length = 0;
+    await env.bot.putAway(9);
+    assert.deepStrictEqual(calls, [['putAway', 9]], '其它业务调用 putAway 不受影响');
+  });
+
+  await scenario('中-1：WINDOW_CLOSED_EARLY 后底层 trade 也被 abort（不再发 window_click）', async () => {
+    const env = makeEnv({ emerald: 64 });
+    const calls = [];
+    env.bot.putAway = async (slot) => { calls.push(slot); };
+    let winCloseCb = null;
+    env.bot.once = (ev, fn) => { if (ev === 'windowClose') winCloseCb = fn; };
+    env.bot.removeListener = () => {};
+    let after = 0;
+    env.villager.trade = async () => {
+      await sleep(5);
+      await env.bot.putAway(2); // 窗口还在 → 放行
+      await sleep(20);
+      if (winCloseCb) winCloseCb(env.villager); // → race 返回 windowClosed → finally 置 aborted
+      await sleep(10);
+      after++;
+      await env.bot.putAway(2); // 应被守卫 reject
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ burst_timeout_ms: 1000 });
+    assert.strictEqual(r.reason, 'WINDOW_CLOSED_EARLY');
+    await sleep(60);
+    assert.strictEqual(after, 1);
+    assert.strictEqual(calls.length, 1, '只有窗口还开时 putAway 一次');
+  });
+
+  await scenario('QA Q-1：abort 后在途 transfer 内部 clickWindow 的 window_click 也被拦（_client.write 守卫）', async () => {
+    const env = makeEnv({ emerald: 64 });
+    const writes = [];
+    env.bot._client = { write: (...args) => { writes.push(args[0]); } };
+    env.bot.transfer = async () => {
+      await sleep(5);
+      env.bot._client.write('window_click', { slot: 0 });     // abort 前：照常
+      await sleep(60);                                         // 超过 burst_timeout=30ms → aborted=true
+      env.bot._client.write('window_click', { slot: 2 });     // abort 后：拦
+      env.bot._client.write('transaction', { windowId: 0 });  // abort 后：拦
+      env.bot._client.write('keep_alive', {});                 // 非窗口写包：仍放行
+    };
+    env.villager.trade = async () => { await env.bot.transfer({}); };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ burst_timeout_ms: 30 });
+    assert.strictEqual(r.reason, 'BURST_TIMEOUT');
+    await sleep(120);
+    assert.deepStrictEqual(writes, ['window_click', 'keep_alive'],
+      'abort 前 window_click 照常；abort 后 window_click/transaction 被 _client.write 守卫拦');
+    assert.strictEqual(env.bot._client.write.__vtTradeGuardWrapped, true, 'write wrapper 只装一次');
+
+    // 非 trade 上下文：_client.write 原样放行
+    writes.length = 0;
+    env.bot._client.write('window_click', { slot: 9 });
+    assert.deepStrictEqual(writes, ['window_click']);
   });
 
   const failed = results.filter((r) => !r.ok);

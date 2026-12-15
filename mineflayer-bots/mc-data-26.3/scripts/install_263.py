@@ -393,7 +393,9 @@ def cmd_apply(refresh=False):
     already = (all(is_patched(rel) for rel in TARGETS)
                and os.path.isdir(DATA_DST) and os.path.exists(SHIM_DST))
     if already and not refresh:
-        log("[skip] 已是安装后的完整状态（幂等，无改动）。用 --status 查看，--restore 还原。")
+        # 已打补丁时仍幂等重拷 data/pc/26.3：build_263.py 重建数据（如 entities.json 全表 id）后可直接复跑生效。
+        install_data_dir()
+        log("[skip] 引擎补丁已是安装态；已幂等重拷 data/pc/26.3。用 --status 查看，--restore 还原。")
         return
 
     # 先备份原始文件（在任何修改之前）

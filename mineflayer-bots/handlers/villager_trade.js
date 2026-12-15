@@ -1,4 +1,5 @@
 'use strict';
+const { AsyncLocalStorage } = require('async_hooks');
 /**
  * villager_trade.js — 村民自动交易（买青金石）的 WS 方法适配层
  *
@@ -130,6 +131,11 @@ function describeTrade(trade, bot) {
   const maxUses = toNum(t.maximumNbTradeUses, 0);
   const uses = toNum(t.nbTradeUses, 0);
   const disabled = !!(t.tradeDisabled === true || t.tradeDisabled === 1 || t.disabled === true);
+  // L-8：双输入 trade（inputItem2）也要暴露给 planBuyCount 做库存 clamp。
+  const input2 = t.inputItem2 || (Array.isArray(t.inputs) ? t.inputs[1] : null) || null;
+  const input2Name = itemNameOf(input2, bot);
+  const input2Count = itemCountOf(input2);
+  const hasItem2 = input2Count > 0 || t.hasItem2 === true;
   return {
     outputName,
     price,
@@ -137,6 +143,9 @@ function describeTrade(trade, bot) {
     uses,
     disabled,
     remaining: Math.max(0, maxUses - uses),
+    hasItem2,
+    input2Name,
+    input2Count,
   };
 }
 
@@ -180,9 +189,10 @@ function pickBestTrade(trades, specs, opts = {}) {
 /**
  * 计算本次最多能买多少次：
  *   n = min(maximumNbTradeUses - nbTradeUses, floor(emeraldCount / price), count_cap)
- * 已知限制（L-8）：只看 inputItem1（绿宝石）；双输入 trade（hasItem2）不纳入算术（本期 targets 仅青金石=单输入）。
+ * 双输入 trade（L-8）：hasItem2=true 时再加一条 clamp：
+ *   n = min(n, floor(input2Count / input2PerTrade))（单输入/不传与旧行为完全一致）。
  */
-function planBuyCount({ remaining, price, emeraldCount, countCap } = {}) {
+function planBuyCount({ remaining, price, emeraldCount, countCap, hasItem2, input2Count, input2PerTrade } = {}) {
   const p = Number(price);
   const em = Number(emeraldCount) || 0;
   const rem = Math.max(0, Number(remaining) || 0);
@@ -191,6 +201,11 @@ function planBuyCount({ remaining, price, emeraldCount, countCap } = {}) {
   if (countCap !== undefined && countCap !== null) {
     const cap = Math.floor(Number(countCap));
     if (Number.isFinite(cap)) n = Math.min(n, Math.max(0, cap));
+  }
+  if (hasItem2) {
+    const per = Number(input2PerTrade) || 0;
+    const have = Number(input2Count) || 0;
+    n = per > 0 ? Math.min(n, Math.floor(have / per)) : 0;
   }
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.floor(n);
@@ -276,12 +291,54 @@ function posDist(a, b) {
 function createVillagerTradeHandlers(bot, deps = {}) {
   const { broadcast, createEvent } = deps || {};
 
+  // ── 中-1：超时后底层 trade 异步循环的「中止守卫」 ──
+  // withTimeout 只是 Promise.race，不会取消 villager.trade() 的 async 循环。
+  // 超时/windowClose 后 handler 会 closeWindows() → bot.currentWindow=null → mineflayer 的
+  // putAway/clickWindow 用 `bot.currentWindow || bot.inventory` 退化成往玩家背包发 window_click。
+  // 用 AsyncLocalStorage 只给「本次 trade 的异步链」挂 abort 状态：getStore() 为空（其它业务/
+  // 其它 handler）时原样放行；aborted 或 bot.currentWindow !== 本次 villager 时返回 rejected
+  // promise → 底层循环在下一个 await 抛错退出（rejection 由 withTimeout 的 guarded promise 吞掉）。
+  const tradeGuardAls = new AsyncLocalStorage();
+  for (const name of ['putAway', 'clickWindow', 'transfer']) {
+    try {
+      const orig = bot && bot[name];
+      if (typeof orig !== 'function') continue;
+      bot[name] = function (...args) {
+        const st = tradeGuardAls.getStore();
+        if (st && (st.aborted || bot.currentWindow !== st.villager)) {
+          return Promise.reject(new Error('TRADE_ABORTED'));
+        }
+        return orig.apply(bot, args);
+      };
+    } catch (e) { /* ignore */ }
+  }
+
+  // ── QA Q-1 加固：abort 时若底层 trade 已进入在途的 `await bot.transfer(...)` / putAway 内部，
+  //    它用的是 mineflayer inventory.js 的闭包局部 clickWindow（不经过 bot.clickWindow 上层 wrapper）
+  //    → 仍可能向 bot.currentWindow||bot.inventory 发 window_click。再包一层 bot._client.write：
+  //    仅当本 AsyncLocalStorage 上下文存在且 st.aborted 时，拦 window_click / transaction 两种写包；
+  //    其它时间/其它上下文原样放行。只 install 一次（_client 不存在时安全跳过）。
+  try {
+    const client = bot && bot._client;
+    if (client && typeof client.write === 'function' && !client.write.__vtTradeGuardWrapped) {
+      const origWrite = client.write;
+      const guardedWrite = function (...args) {
+        const st = tradeGuardAls.getStore();
+        if (st && st.aborted && (args[0] === 'window_click' || args[0] === 'transaction')) return;
+        return origWrite.apply(this, args);
+      };
+      guardedWrite.__vtTradeGuardWrapped = true;
+      client.write = guardedWrite;
+    }
+  } catch (e) { /* ignore */ }
+
   // ── 状态 ──
   let lastResult = null;       // §4.5 最近一次结果
   let totalBought = 0;         // 累计买到（青金石）数量
   let lastVillagerId = null;   // 去重：上一个尝试过的村民 id
   let lastVillagerPos = null;  // 去重：上一个尝试过的村民位置
   let burstInFlight = false;   // 防重入（同一时刻只跑一个 burst）
+  let openTimeoutPending = false; // L-12：上次 OPEN_TIMEOUT 可能有迟到 merchant 窗残留
 
   // ── entityMoved 近距缓存（Phase0 §6.5 / QA M-3）──
   // 矿车位置包一步 2–5 格大跳，20ms sleep 轮询容易擦边；entityMoved 事件同步触发，
@@ -583,7 +640,9 @@ function createVillagerTradeHandlers(bot, deps = {}) {
     try {
       if (typeof bot.once !== 'function') return;
       const onWin = (win) => {
-        try { if (isMerchantWindow(win) && typeof win.close === 'function') win.close(); } catch (e) { /* ignore */ }
+        try {
+          if (isMerchantWindow(win) && typeof win.close === 'function') { win.close(); openTimeoutPending = false; }
+        } catch (e) { /* ignore */ }
       };
       bot.once('windowOpen', onWin);
       const t = setTimeout(() => {
@@ -591,6 +650,42 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       }, ms);
       if (t && typeof t.unref === 'function') t.unref();
     } catch (e) { /* ignore */ }
+  }
+
+  /** L-12：openVillager 里 `bot._client.on('trade_list', gotTrades)` 只在 villager close 时才摘；
+   *  OPEN_TIMEOUT 时 villager 还没返回 → 监听会一直留在 _client 上、反复超时累加。
+   *  只摘 mineflayer villager.js 的 gotTrades（按函数名），不动别的 listener。 */
+  function dropStaleTradeListListeners() {
+    try {
+      const c = bot && bot._client;
+      if (!c || typeof c.listeners !== 'function' || typeof c.removeListener !== 'function') return 0;
+      let removed = 0;
+      for (const evt of ['trade_list', 'minecraft:trader_list', 'MC|TrList']) {
+        let ls = [];
+        try { ls = c.listeners(evt) || []; } catch (e) { ls = []; }
+        for (const fn of ls) {
+          if (fn && fn.name === 'gotTrades') {
+            try { c.removeListener(evt, fn); removed++; } catch (e) { /* ignore */ }
+          }
+        }
+      }
+      return removed;
+    } catch (e) { return 0; }
+  }
+
+  /** L-12：OPEN_TIMEOUT 后迟到的 merchant 窗若落在 armLateWindowClose 的 1.5s 之外，
+   *  会留在 bot.currentWindow → 之后永远 WINDOW_BUSY。scan/burst 入口把它清掉。 */
+  function closeStaleMerchantWindow() {
+    if (!openTimeoutPending) return false;
+    try {
+      const w = bot && bot.currentWindow;
+      if (w && isMerchantWindow(w) && typeof w.close === 'function') {
+        w.close();
+        openTimeoutPending = false;
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
   }
 
   /**
@@ -619,6 +714,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
   async function villager_trade_scan(params = {}) {
     try {
       const radius = toPositive(params.radius, DEFAULT_RADIUS);
+      closeStaleMerchantWindow(); // L-12: 清上一次 OPEN_TIMEOUT 迟到的残留 merchant 窗
       const prevLastVillagerId = lastVillagerId; // clearDedupe 可能先把 lastVillagerId 清掉 → sighting 判定 already_tried 要留底
       clearDedupeIfOutOfRange(radius);
       let hit = findNearestEntity('villager', radius);
@@ -731,6 +827,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
 
     try {
       if (burstInFlight) return record(emptyResult('WINDOW_BUSY'));
+      closeStaleMerchantWindow(); // L-12: 清上一次 OPEN_TIMEOUT 迟到的残留 merchant 窗（否则永远 WINDOW_BUSY）
       if (bot.currentWindow) return record(emptyResult('WINDOW_BUSY'));
       burstInFlight = true;
       acquiredBurst = true;
@@ -768,23 +865,29 @@ function createVillagerTradeHandlers(bot, deps = {}) {
         openOut = await withTimeout(openPromise, openTimeoutMs);
       } catch (e) {
         closeCurrentWindowOnly(); // 已发起 openVillager 才走到这（调用前 currentWindow 为空）
+        dropStaleTradeListListeners(); // L-12: openVillager 中途抛错也会留下 gotTrades 监听
         return record(emptyResult('OPEN_FAILED', { villager_id: vid, emerald_before: emeraldBefore, error: errStr(e) }));
       }
       if (openOut && openOut.timedOut) {
         // 超时：可能窗口晚到 → 尽力关掉，并挂一次性监听
         closeCurrentWindowOnly();
         armLateWindowClose(1500);
+        openTimeoutPending = true;        // L-12: 下一次 scan/burst 入口清残留（晚于 1.5s 的迟到窗）
+        dropStaleTradeListListeners();    // L-12: 摘掉 mineflayer 的 gotTrades 监听，避免反复超时累加
         return record(emptyResult('OPEN_TIMEOUT', { villager_id: vid, emerald_before: emeraldBefore }));
       }
       if (openOut && openOut.error) {
         closeCurrentWindowOnly();
+        dropStaleTradeListListeners(); // L-12
         return record(emptyResult('OPEN_FAILED', { villager_id: vid, emerald_before: emeraldBefore, error: errStr(openOut.error) }));
       }
       villager = openOut && openOut.value;
       if (!villager) {
+        dropStaleTradeListListeners(); // L-12
         return record(emptyResult('OPEN_FAILED', { villager_id: vid, emerald_before: emeraldBefore, error: 'openVillager 返回空' }));
       }
       openedByUs = true;
+      openTimeoutPending = false; // L-12: 正常拿到窗 → 清掉上次超时的残留标记
 
       // ── 读 trades 并筛出最优候选 ──
       const trades = Array.isArray(villager.trades) ? villager.trades : [];
@@ -814,10 +917,26 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       const remaining = pick.remaining;
 
       // ── 算能买多少 ──
-      const n = planBuyCount({ remaining, price, emeraldCount: emeraldBefore, countCap });
+      const hasItem2 = !!(pick.info && pick.info.hasItem2);
+      let input2Count = 0;
+      let input2PerTrade = 0;
+      if (hasItem2) {
+        input2PerTrade = Number(pick.info.input2Count) || 0;
+        const input2Name = pick.info.input2Name || '';
+        const input2Win = input2Name ? countWindowItem(villager, input2Name) : null;
+        input2Count = input2Win !== null ? input2Win
+          : (input2Name ? countInventoryItemByName(input2Name) : 0);
+      }
+      const n = planBuyCount({
+        remaining, price, emeraldCount: emeraldBefore, countCap,
+        hasItem2, input2Count, input2PerTrade,
+      });
       if (n <= 0) {
         const affordable = price > 0 ? Math.floor(emeraldBefore / price) : 0;
-        const reason = affordable < 1 ? 'EMERALD_SHORT' : 'SOLD_OUT';
+        // L-11：count_cap=0 不能再报 SOLD_OUT（那是「卖完」）；L-8：双输入不够要报 MISSING_INPUT2
+        let reason = affordable < 1 ? 'EMERALD_SHORT' : 'SOLD_OUT';
+        if (countCap !== null && countCap <= 0) reason = 'COUNT_CAP';
+        else if (hasItem2 && input2PerTrade > 0 && input2Count < input2PerTrade) reason = 'MISSING_INPUT2';
         return record(emptyResult(reason, {
           villager_id: vid, trade_index: tradeIndex, price,
           emerald_before: emeraldBefore, uses_before: usesBefore,
@@ -843,8 +962,10 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       // ── 真买：villager.trade(index, n) + 超时 + windowClose 提前 break ──
       let tradeOut;
       let closeWatch = null;
+      const tradeGuardState = { aborted: false, villager };
       try {
-        const tradePromise = Promise.resolve().then(() => villager.trade(tradeIndex, n));
+        const tradePromise = tradeGuardAls.run(tradeGuardState, () =>
+          Promise.resolve().then(() => villager.trade(tradeIndex, n)));
         closeWatch = armWindowCloseWatch(villager);
         tradeOut = await Promise.race([
           withTimeout(tradePromise, burstTimeoutMs),
@@ -853,6 +974,9 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       } catch (e) {
         tradeOut = { timedOut: false, error: e };
       } finally {
+        // 中-1：Promise.race 一返回（超时/windowClose/正常）就置 abort —— 底层 trade 循环
+        // 下一次调 putAway/clickWindow/transfer 会被守卫 reject，不会再打到玩家背包。
+        tradeGuardState.aborted = true;
         if (closeWatch) { try { closeWatch.cancel(); } catch (e) { /* ignore */ } }
       }
 
@@ -944,6 +1068,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
     lastVillagerId = null;
     lastVillagerPos = null;
     burstInFlight = false;
+    openTimeoutPending = false;
     recentSighting = null;
     scanSighting = null;
     try {

@@ -13,7 +13,11 @@ minecraft-data 可用的 pc/26.3 数据集。
 - blocks.json / items.json / blockCollisionShapes.json：UMPK 777 为权威
   （26.3 相比 26.1 新增约 118 个方块、约 5851 个 blockstate，编号整体位移，
   因此必须用 777 的 state 区间，不能沿用 26.1）。
-- 其余文件（biomes/entities/effects/recipes/...）从 26.1 直接复制。
+- entities.json：用 UMPK 777 entities.json 的 id_num 重建实体 id 全表
+  （26.1 拷贝的 157 条有 124/161 条 id 错位：villager 139→143、minecart 85→86；
+   26.3 共 161 条、新增 cushion/poplar_boat/poplar_chest_boat/sulfur_cube 4 个）。
+  同名字段沿用 26.1；26.3 新增的 4 个实体给最小字段。
+- 其余文件（biomes/effects/recipes/...）从 26.1 直接复制。
 
 用法：
     python3 build_263.py            # 生成 data/pc/26.3/*
@@ -376,6 +380,69 @@ def build_items():
     dump(os.path.join(OUT, "items.json"), out)
 
 
+# ---------------------------------------------------------------- entities
+# 26.1 entities.json 的字段全集/顺序（26.3 输出保持同名同结构）
+ENTITY_FIELDS = ["id", "internalId", "name", "displayName", "width", "height",
+                 "type", "category", "metadataKeys"]
+
+# 26.3 新增、26.1 没有同名字段的 4 个实体：
+#   - poplar_boat / poplar_chest_boat：同族（船）新增 → 借用 26.1 同族代表 oak_boat / oak_chest_boat 的非 id 字段
+#   - cushion / sulfur_cube：没有同族/尺寸证据（UMPK entities.json 的 width/height 全是 null）→ 给最小中性字段
+ENTITY_NEW_FAMILY = {
+    "poplar_boat": "oak_boat",
+    "poplar_chest_boat": "oak_chest_boat",
+}
+ENTITY_NEW_DISPLAY = {
+    "cushion": "Cushion",
+    "poplar_boat": "Poplar Boat",
+    "poplar_chest_boat": "Poplar Boat with Chest",
+    "sulfur_cube": "Sulfur Cube",
+}
+
+
+def build_entities():
+    """按 UMPK 777 entities.json 的 id_num 重建 pc/26.3/entities.json 实体 id 全表。
+
+    根因：以前 entities.json 走 copy_rest() 原样复制 26.1（157 条，id 是 26.1 注册表）；
+    26.3（协议 777）实体注册表已重排并新增 4 个实体（161 条）→ 124/161 条 id 错位：
+      villager 139→143、minecart 85→86（旧 139 在 777 是 trident，旧 85 是 marker）。
+    修法：UMPK 777 entries.id_num 为 id/internalId 权威；displayName/width/height/type/
+    category/metadataKeys 按 name 沿用 26.1；26.3 新增 4 个见 ENTITY_NEW_* 兜底。
+    """
+    print("[entities] 用 UMPK 777 entities.json 重建 pc/26.3/entities.json")
+    base = {e["name"]: e for e in load(os.path.join(MD_BASE, "entities.json"))}
+    ump = load(os.path.join(UMPK, "777", "entities.json"))["entries"]
+    out = []
+    new_names = set()
+    for e in sorted(ump, key=lambda x: x["id_num"]):
+        name = norm_name(e["id"])
+        src = base.get(name)
+        fam = ENTITY_NEW_FAMILY.get(name)
+        if src is None and fam is not None:
+            src = base.get(fam)
+        if src is None:
+            new_names.add(name)
+            row = {
+                "id": e["id_num"], "internalId": e["id_num"], "name": name,
+                "displayName": ENTITY_NEW_DISPLAY.get(name, name.replace("_", " ").title()),
+                "width": 0.0, "height": 0.0,
+                "type": "other", "category": "UNKNOWN", "metadataKeys": [],
+            }
+        else:
+            row = {
+                "id": e["id_num"], "internalId": e["id_num"], "name": name,
+                "displayName": ENTITY_NEW_DISPLAY.get(name, src["displayName"]),
+                "width": src["width"], "height": src["height"],
+                "type": src["type"], "category": src["category"],
+                "metadataKeys": list(src["metadataKeys"]),
+            }
+        assert list(row) == ENTITY_FIELDS, "entities 字段结构须与 26.1 同名同序"
+        out.append(row)
+    dump(os.path.join(OUT, "entities.json"), out)
+    print(f"  entities: UMPK777={len(ump)} out={len(out)} 新增无 26.1 同名源={sorted(new_names)}")
+    return out
+
+
 def _shape_ref_value(src_out, rep_name, n, stone_val):
     """按代表方块 shapes_ref 生成目标方块的 shapes_ref（number 或 array），按状态数 n 补齐/截断。"""
     val = src_out.get(rep_name)
@@ -485,7 +552,7 @@ def build_collision_shapes(blocks_by_name):
 
 COPY_FILES = [
     "attributes.json", "biomes.json", "commands.json", "effects.json",
-    "enchantments.json", "entities.json", "foods.json", "instruments.json",
+    "enchantments.json", "foods.json", "instruments.json",
     "language.json", "loginPacket.json", "materials.json", "particles.json",
     "recipes.json", "sounds.json", "tints.json",
 ]
@@ -509,6 +576,7 @@ def main():
     blocks_by_name = build_blocks()
     build_items()
     build_collision_shapes(blocks_by_name)
+    build_entities()
     copy_rest()
     dump(os.path.join(OUT, "version.json"),
          {"version": 777, "minecraftVersion": "26.3",
