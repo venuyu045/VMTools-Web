@@ -168,21 +168,10 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     if not task:
         return False, "任务不存在"
 
-    # P2-7：投影解析结果在 create_task 时已写入 MapArtBlockState（DB 即解析缓存），
-    # 启动时直接从 DB 重建 layers，避免对大投影重复 parse_file（512×512+ 耗时/IO）。
-    # 2026-08-16 P0-5/B4：DB 统一存【世界坐标】（create 落库已转 origin+相对），
-    # 此处重建回【相对坐标】供 coordinator（build_2d_matrix / _place_row 均用相对）。
-    from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
-    _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
-    _layers: dict[int, list[tuple[int, int, int, str]]] = {}
-    _ox, _oy, _oz = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
-    for _r in _rows:
-        _layers.setdefault(_r.y - _oy, []).append(
-            (_r.x - _ox, _r.y - _oy, _r.z - _oz, _r.expected_block))
-    if not _layers:
-        return False, "任务无方块数据（投影解析结果缺失），无法启动"
-
     # 2026-08-19：按 build_mode 选择协调器（column=列式协作 / strip=旧分区独立）
+    # ⚠️ 流式改造（2026-12-14）：原此处会 db.query(...).all() 一次性读全表约 47 万行重建 _layers，
+    #   对 printer 模式既无必要、又会在「启动/恢复」瞬间把整表读入内存（真实恢复 OOM 复发根因之一）。
+    #   现已下沉到「非 printer」分支（见下方），printer 走 start_map_art_task 的分区懒加载。
     # 2026-12-09 方案B：新增 printer=打印机引擎承接（core/map_art_printer_bridge）。
     #   API 手动启动 / TaskScheduler 队列 / 定时任务三路共用本函数 → 完全同源。
     build_mode = resolve_build_mode(task)
@@ -220,6 +209,17 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
             logger.exception("[%s] printer 承接启动失败", task_id)
             return False, f"启动失败：{e}"
         return ok, msg
+
+    # 非 printer 模式（column/strip）仍需全量 layers 重建供旧协调器使用；仅在此时才读全表。
+    from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
+    _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
+    _layers: dict[int, list[tuple[int, int, int, str]]] = {}
+    _ox, _oy, _oz = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
+    for _r in _rows:
+        _layers.setdefault(_r.y - _oy, []).append(
+            (_r.x - _ox, _r.y - _oy, _r.z - _oz, _r.expected_block))
+    if not _layers:
+        return False, "任务无方块数据（投影解析结果缺失），无法启动"
 
     coord = create_coordinator(
         task_id=task_id,

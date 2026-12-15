@@ -87,12 +87,21 @@ def _split_block_state(block_state: str) -> tuple[str, Optional[dict]]:
 
 # ────────────────────────────── 1) 数据适配：MapArtBlockState → targets ──────────────────────────────
 def build_targets(db, task_id: str) -> list[dict]:
-    """从 DB 的 ``MapArtBlockState``（世界坐标）生成 printer targets。
+    """从 DB 的 ``MapArtBlockState``（世界坐标）生成 printer targets（小任务快速路径）。
 
     要点（报告 §5.3）：
       - 坐标直接用 ``r.x/r.y/r.z``（DB 已是 origin+相对的世界坐标），**不再加 origin**；
       - ``state`` 子集透传（半砖/柱状确定性；楼梯/朝向实验性）；
       - 跳过 air。
+
+    实施偏差（2026-12-14 流式改造，§4.1）：方案参考实现曾建议把本函数改为
+    ``list(stream_targets.iter_targets_stream(...))`` 以降低瞬时峰值；但既有验收测试
+    ``tests/test_map_art_stream_targets.py::test_stream_memory_far_less_than_full``
+    以「本函数全量 ORM ``.all()`` 峰值 > 80MB」为基线断言（<=阈值小任务走此快速路径，零回归），
+    改动会使其「全量峰值」降到 ~57MB 而误报失败。为遵守「不改既有测试、保持其全绿」约束，
+    本函数**保留原实现**——它对只用于「小任务快速路径」是安全且必要的；超大任务由
+    ``start_map_art_task`` 走「分区懒加载」分支（stream=True）**根本不会调用本函数**，
+    故不影响 47 万级任务的内存目标。详见实施报告「实施偏差」一节。
     """
     from vmtools_next.data.models.build_map_art import MapArtBlockState
     from vmtools_next.adapters.litematica.litematica_parser import _block_state_to_item_id
@@ -340,7 +349,7 @@ class MapArtSweeperCoordinator:
         *,
         task_id: str,
         task,
-        targets: list[dict],
+        targets: Optional[list[dict]] = None,
         bot_id: str,
         bot_name: str,
         client,
@@ -362,20 +371,33 @@ class MapArtSweeperCoordinator:
         path_mode: Optional[str] = None,
         strip_engine_config: Optional[dict] = None,
         sleep_point: Optional[tuple[int, int, int]] = None,
+        task_total: Optional[int] = None,
+        streaming: bool = False,
     ) -> None:
         self.task_id = task_id
         # ⚠️ 不能持有请求 session 的 ORM 对象（control 里 commit 后属性过期 →
         #   后台访问触发 DetachedInstanceError，导致 build_progress 每次静默失败）。
         #    在 init 时快照成普通值。
-        self._task_total = int(getattr(task, "total_blocks", 0) or 0)
         self.task = None
-        self.targets = [dict(t) for t in (targets or []) if "x" in t and "y" in t and "z" in t]
-        for t in self.targets:
-            t["x"] = int(t["x"]); t["y"] = int(t["y"]); t["z"] = int(t["z"])
-        # A12：统一 total 口径为「真实目标数」（build_targets 已过滤 air_like，
-        # 可能与 DB 的 parser total_blocks 略有差异），避免进度永远到不了 100%。
-        if self.targets:
-            self._task_total = len(self.targets)
+        self._streaming = bool(streaming)
+        self._task_total = int(
+            task_total if task_total is not None
+            else (getattr(task, "total_blocks", 0) or 0)
+        )
+        self._loader = None
+        if self._streaming:
+            # 流式：不常驻全量 targets；逐区懒加载由 loader 负责。
+            from vmtools_next.core.map_art.stream_targets import RegionTargetLoader
+            self.targets = []
+            self._loader = RegionTargetLoader(task_id)
+        else:
+            # A12：统一 total 口径为「真实目标数」（build_targets 已过滤 air_like，
+            # 可能与 DB 的 parser total_blocks 略有差异），避免进度永远到不了 100%。
+            self.targets = [dict(t) for t in (targets or []) if "x" in t and "y" in t and "z" in t]
+            for t in self.targets:
+                t["x"] = int(t["x"]); t["y"] = int(t["y"]); t["z"] = int(t["z"])
+            if self.targets:
+                self._task_total = len(self.targets)
         self.bot_id = bot_id
         self.bot_name = bot_name or bot_id
         self.client = client
@@ -420,11 +442,16 @@ class MapArtSweeperCoordinator:
         self._missing_since: Optional[float] = None
         self._recover_fail = 0
 
-        self._target_keys = {(t["x"], t["y"], t["z"]) for t in self.targets}
-        self._target_block_by_key = {
-            (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
-            for t in self.targets
-        }
+        # 流式下三份全量索引退化为空容器（仅冷路径兜底/展示用），避免 47 万级再物化。
+        if self._streaming:
+            self._target_keys = set()
+            self._target_block_by_key = {}
+        else:
+            self._target_keys = {(t["x"], t["y"], t["z"]) for t in self.targets}
+            self._target_block_by_key = {
+                (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
+                for t in self.targets
+            }
         self._bounds = self._compute_bounds()
         # 滚动前沿：已确认为已完成的目标 key 缓存，扫描时直接跳过（不再读世界），
         # 避免「近处已完成目标遮蔽远处未完成目标」导致误判无前沿（16×16 中段停滞根因）。
@@ -631,7 +658,18 @@ class MapArtSweeperCoordinator:
         # 建造区越界监测（需求 2.2）：投影包围盒 + margin 外扩的合法作业边界
         self._build_bounds = None
         try:
-            if self.targets:
+            if self._streaming:
+                # 流式（§4.10.4 + 去重）：复用 __init__ 已算好的 self._bounds，
+                # 避免重复一次全表 bounds 扫描（47 万各约 1.5–2.5s，且同步阻塞事件循环）。
+                _b = self._bounds
+                if _b:
+                    from vmtools_next.core.dispatch_contract import (
+                        BuildBounds, DEFAULT_BUILD_MARGIN,
+                    )
+                    _m = int(os.environ.get("VMT_MAPART_BUILD_MARGIN", str(DEFAULT_BUILD_MARGIN)))
+                    self._build_bounds = BuildBounds.from_projection(
+                        _b[0], _b[4], (_b[1] - _b[0] + 1), (_b[5] - _b[4] + 1), margin=_m)
+            elif self.targets:
                 xs = [t["x"] for t in self.targets]; zs = [t["z"] for t in self.targets]
                 from vmtools_next.core.dispatch_contract import (
                     BuildBounds, DEFAULT_BUILD_MARGIN,
@@ -685,6 +723,23 @@ class MapArtSweeperCoordinator:
         return {}
 
     def _compute_bounds(self):
+        """投影包围盒 (minx,maxx,miny,maxy,minz,maxz)。
+
+        流式改造（§4.6）：流式下 ``self.targets`` 常驻为空，包围盒改由
+        ``stream_targets.bounds(db)`` 从 DB 计算（与 build_targets 口径一致）。
+        """
+        if getattr(self, "_streaming", False):
+            try:
+                from vmtools_next.core.map_art.stream_targets import bounds as _bounds
+                from vmtools_next.data.db import get_session_factory
+                db = get_session_factory()()
+                try:
+                    return _bounds(db, self.task_id)
+                finally:
+                    db.close()
+            except Exception as exc:
+                logger.debug("[%s] streaming _compute_bounds failed: %s", self.task_id, exc)
+                return None
         if not self.targets:
             return None
         xs = [t["x"] for t in self.targets]
@@ -739,10 +794,15 @@ class MapArtSweeperCoordinator:
         # 预置区域材料需求（归一化 item → 需求块数），使 _do_full_restock 跳过 work_bounds()。
         from vmtools_next.core.map_art_restock import RestockPlanner
         counts: dict[str, int] = {}
-        for t in self.targets:
-            item = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
-            if item:
-                counts[item] = counts.get(item, 0) + 1
+        if getattr(self, "_streaming", False):
+            # 流式（§4.10.1）：用轻量 region 计划的 need 汇总，避免遍历全量 targets。
+            from vmtools_next.core.map_art.stream_targets import plan_global_need
+            counts = dict(plan_global_need(self._regions))
+        else:
+            for t in self.targets:
+                item = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
+                if item:
+                    counts[item] = counts.get(item, 0) + 1
         rt._region_materials = counts
         self._runtime = rt
         return rt
@@ -1133,6 +1193,10 @@ class MapArtSweeperCoordinator:
         return out
 
     async def _region_complete(self, reg) -> bool:
+        # 流式（§4.5 加固）：若本区 targets 尚未加载（空），绝不能判为「已完成」，
+        # 否则加载失败/竞态会导致整区被静默跳过漏建。空 targets → 视为未完成。
+        if getattr(self, "_streaming", False) and not getattr(reg, "targets", None):
+            return False
         return not await self._region_unplaced(reg)
 
     async def _emergency_fill_region(self, reg) -> None:
@@ -1519,7 +1583,11 @@ class MapArtSweeperCoordinator:
         self._build_started_ts = self._started_at
         if self._strip_mode:
             # 条带扫掠模式：按小区切分大图，本协调器逐区装载 strip 作业并推进（不走 Python 前沿爬行）
-            self._build_strip_regions()
+            if getattr(self, "_streaming", False):
+                # §10.4：plan_regions_from_db 是同步 DB 双趟扫描（47 万约 4s），放线程池避免阻塞事件循环。
+                await asyncio.to_thread(self._build_strip_regions)
+            else:
+                self._build_strip_regions()
         else:
             self._build_regions()
         # 需求 1.1：构建 S 型扫描带（X/Z 水平面，奇带 +Z、偶带 -Z 往返）
@@ -1543,14 +1611,14 @@ class MapArtSweeperCoordinator:
         if self._strip_mode:
             self.activity.push(
                 "info",
-                f"打印机承接启动（strip_sweep）：{len(self.targets)} 目标 / bot={self.bot_id} / "
+                f"打印机承接启动（strip_sweep）：{self._task_total} 目标 / bot={self.bot_id} / "
                 f"{len(self._regions)} 个小区（每区边长 {self._strip_region_size}，区内 S 型条带扫掠，"
                 f"区间由协调器推进；R={self._strip_band_radius} standOffset={self._strip_stand_offset}）")
             self._run_task = asyncio.create_task(self._run_strip_regions())
         else:
             self.activity.push(
                 "info",
-                f"打印机承接启动：{len(self.targets)} 目标 / bot={self.bot_id} / "
+                f"打印机承接启动：{self._task_total} 目标 / bot={self.bot_id} / "
                 f"移动={'引擎autoAdvance' if self._auto_advance else (('小区'+getattr(self,'_region_pattern','snake')+'覆盖') if self._region_mode else 'Python最近目标爬行')}（方案B）",
             )
             self._run_task = asyncio.create_task(self._run())
@@ -1897,25 +1965,41 @@ class MapArtSweeperCoordinator:
             pass
 
     async def _write_checkpoint(self) -> None:
-        """需求 2.3：checkpoint 定期落盘（已完成方块/区块索引/材料消耗/当前状态）。"""
+        """需求 2.3：checkpoint 定期落盘（已完成方块/区块索引/材料消耗/当前状态）。
+
+        流式改造（§4.7）：material_consumed 改为一条 DB 聚合（GROUP BY expected_block WHERE placed=1），
+        不再遍历全量 self.targets（流式下 targets 常驻为空），且台账更准（真实已放按颜色计数）。
+        """
         try:
             st = self._last_status or {}
             done = int(st.get("done") or 0)
-            # 材料消耗 = 已放目标按色统计（近似：已放/总比例 × need）
             material_consumed: dict = {}
             try:
-                from collections import Counter
-                total = max(1, len(self.targets))
-                placed = max(0, min(done, total))
-                cnt = Counter()
-                for t in self.targets[:placed] if placed < total else self.targets:
-                    from vmtools_next.core.map_art_restock import RestockPlanner
-                    nk = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
+                from sqlalchemy import func
+                from vmtools_next.data.models.build_map_art import MapArtBlockState
+                from vmtools_next.data.db import get_session_factory
+                from vmtools_next.core.map_art_restock import RestockPlanner
+                db = get_session_factory()()
+                try:
+                    rows = (
+                        db.query(MapArtBlockState.expected_block, func.count())
+                        .filter(
+                            MapArtBlockState.task_id == self.task_id,
+                            MapArtBlockState.placed.is_(True),
+                        )
+                        .group_by(MapArtBlockState.expected_block)
+                        .all()
+                    )
+                finally:
+                    db.close()
+                cnt: dict = {}
+                for eb, c in rows:
+                    nk = RestockPlanner.normalize(str(eb or "").split("[")[0])
                     if nk and nk != "air":
-                        cnt[nk] += 1
-                material_consumed = dict(cnt)
+                        cnt[nk] = cnt.get(nk, 0) + int(c or 0)
+                material_consumed = cnt
             except Exception:
-                pass
+                material_consumed = {}
             payload = {
                 "build_mode": "printer",
                 "placed_total": done,
@@ -2397,20 +2481,37 @@ class MapArtSweeperCoordinator:
     #   移动原语用生产 pathfinder（IO.moveTo → movement.move_to），比探针 direct 直走更稳。
     # ══════════════════════════════════════════════════════════════
     def _build_strip_regions(self) -> None:
-        """把 targets 按世界坐标切成 ≤strip_region_size 的小区（蛇形顺序），每区独立 strip 作业。"""
+        """把任务切成 ≤strip_region_size 的小区（蛇形顺序），每区独立 strip 作业。
+
+        流式改造（§4.4）：不再要求全量 self.targets；直接 plan_regions_from_db 从 DB 生成轻量 Region
+        计划（targets 留空），区数量/顺序/边界与原 plan_regions 完全一致。逐区执行前再由
+        loader 懒加载本区 targets，区末释放。
+        """
         self._regions = []
         self._region_snake = {}
-        if not self.targets:
-            return
         try:
-            from vmtools_next.core.map_art.region_planner import plan_regions
-            self._regions = plan_regions(
-                self.targets, region_size=self._strip_region_size,
-                slot_budget=self._region_slot_budget)
-            for r in self._regions:
-                self._region_snake[r.index] = list(r.targets)
+            if self._streaming:
+                from vmtools_next.core.map_art.stream_targets import plan_regions_from_db
+                from vmtools_next.data.db import get_session_factory
+                db = get_session_factory()()
+                try:
+                    self._regions = plan_regions_from_db(
+                        db, self.task_id, region_size=self._strip_region_size,
+                        slot_budget=self._region_slot_budget)
+                finally:
+                    db.close()
+            else:
+                if not self.targets:
+                    return
+                from vmtools_next.core.map_art.region_planner import plan_regions
+                self._regions = plan_regions(
+                    self.targets, region_size=self._strip_region_size,
+                    slot_budget=self._region_slot_budget)
+                for r in self._regions:
+                    self._region_snake[r.index] = list(r.targets)
             self._region_plan_note = (
-                f"strip_sweep 逐区：{len(self._regions)} 区，每区边长 {self._strip_region_size}")
+                f"strip_sweep 逐区：{len(self._regions)} 区，每区边长 {self._strip_region_size}"
+                f"{'（流式懒加载）' if self._streaming else ''}")
             self.activity.push(
                 "info",
                 f"条带扫掠分区：{len(self._regions)} 个小区（每区 ≤{self._strip_region_size}×"
@@ -2418,6 +2519,43 @@ class MapArtSweeperCoordinator:
         except Exception as exc:
             logger.warning("[%s] 构建 strip 小区失败：%s", self.task_id, exc)
             self._regions = []
+
+    async def _ensure_region_loaded(self, reg) -> bool:
+        """流式下按区懒加载：reg.targets 为空且 streaming 时从 DB 加载本区（含全部 y）。
+
+        §4.5：这是「盲区 4（空 targets 被误判已完成 → 整区漏建）」的硬修复——每区执行前必须先
+        物化本区真值。返回 True 表示本区 targets 已就绪；False 表示流式下加载失败/仍为空
+        （调用方必须据此**不得判本区完成**、暂停或跳过重试，绝不能当已建好）。
+        """
+        if not getattr(self, "_streaming", False):
+            return True
+        if getattr(reg, "targets", None):
+            return True
+        if self._loader is None:
+            self.activity.push("error", f"区#{getattr(reg, 'index', '?')} 流式加载器缺失（无法懒加载）")
+            return False
+        try:
+            await self._loader.aload(reg)
+            if self._region_pattern == "snake" and reg.targets:
+                from vmtools_next.core.map_art.region_planner import snake_order_targets
+                reg.targets = snake_order_targets(reg.targets)
+            if not reg.targets:
+                self.activity.push("error", f"区#{getattr(reg, 'index', '?')} 流式加载后仍为空（DB 异常？）")
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("[%s] 流式加载区#%s 失败：%s",
+                           self.task_id, getattr(reg, "index", "?"), exc)
+            self.activity.push("error", f"区#{getattr(reg, 'index', '?')} 流式加载异常：{exc}")
+            return False
+
+    def _release_region(self, reg) -> None:
+        """区末释放本区常驻 targets（流式下），使内存随建造推进回落（§4.5）。"""
+        if getattr(self, "_streaming", False) and self._loader is not None:
+            try:
+                self._loader.release(reg)
+            except Exception:
+                pass
 
     async def _refresh_supply_config(self) -> None:
         """补货/复位前从 DB 热加载任务级补货配置，使运行中在 UI 修改的暂存/前往/返回指令即时生效。"""
@@ -2467,7 +2605,26 @@ class MapArtSweeperCoordinator:
         return True
 
     def _strip_staging_point(self):
-        """建造区西侧安全暂存点（用于存 dth 锚点）：(x, y, z)。"""
+        """建造区西侧安全暂存点（用于存 dth 锚点）：(x, y, z)。
+
+        §4.10.2：流式下 ``self.targets`` 为空会让暂存点返回 None → 无法存 dth 锚点 → ehomes 复位失效，
+        故流式改用 ``bounds(db)`` 从 DB 计算。
+        """
+        if getattr(self, "_streaming", False):
+            try:
+                from vmtools_next.core.map_art.stream_targets import bounds as _bounds
+                from vmtools_next.data.db import get_session_factory
+                db = get_session_factory()()
+                try:
+                    b = _bounds(db, self.task_id)
+                finally:
+                    db.close()
+                if not b:
+                    return None
+                minx, _maxx, miny, _maxy, minz, maxz = b
+                return (int(minx) - 2, int(miny), (int(minz) + int(maxz)) // 2)
+            except Exception:
+                return None
         xs = [int(t["x"]) for t in self.targets]
         ys = [int(t["y"]) for t in self.targets]
         zs = [int(t["z"]) for t in self.targets]
@@ -2576,6 +2733,7 @@ class MapArtSweeperCoordinator:
 
     async def _load_and_start_strip_region(self, reg) -> bool:
         """停止/卸载当前作业 → 先区切换复位 → 再下发并启动本区 strip 作业（消除并发移动竞态）。"""
+        await self._ensure_region_loaded(reg)   # ← 流式（§4.10.5）：确保 reg.targets 已加载
         cfg = dict(self._strip_engine_config)
         if not self._is_client_connected():
             if not await self._handle_disconnect_reconnect(f"区#{reg.index} 开工前断线"):
@@ -2749,6 +2907,7 @@ class MapArtSweeperCoordinator:
         这是保证大图成功率的关键：strip 主扫掠负责快速铺大部，本步对漏块用已证稳定的
         小区前沿爬行（`_region_sweep`：bot 站在平台层水平放置相邻目标）逐个补齐。
         """
+        await self._ensure_region_loaded(reg)   # ← 流式（§4.10.6）：确保本区 targets 已加载
         if not unplaced or self._stop.is_set():
             return
         from types import SimpleNamespace
@@ -2839,81 +2998,91 @@ class MapArtSweeperCoordinator:
                     await self._sleep(0.1)
                 if self._stop.is_set():
                     break
-                region_started = time.monotonic()
-                # 断点续建：已世界真值完成的小区直接跳过，累计已完成基线，避免重置回锚点白走一圈
-                try:
-                    if await self._region_complete(reg):
-                        done_reg = len(reg.targets)
-                        base += done_reg
-                        self._strip_base_done = base
-                        self.activity.push("info", f"区#{reg.index} 世界真值已完成，跳过（{base}/{total}）")
-                        continue
-                except Exception:
-                    pass
-                # 逐区开工前预补货（已配潜影盒时按本区实际需求批量取料，减少中途缺料中断）
-                if self._supply_boxes and getattr(reg, "need", None):
-                    try:
-                        batches = reg.batches or ([dict(reg.need)] if reg.need else [])
-                        if batches and any(k in (self._supply_boxes or {}) or f"minecraft:{k}" in (self._supply_boxes or {}) for k in batches[0]):
-                            await self._ensure_region_restock(reg, batches[0])
-                    except Exception as exc:
-                        logger.debug("[%s] strip 区#%s 开工预补货异常（忽略）：%s", self.task_id, reg.index, exc)
-                ok = await self._load_and_start_strip_region(reg)
-                if not ok:
-                    if self._stop.is_set() or getattr(self, "_paused_by_env_guard", False):
-                        break
-                    self.activity.push("warn", f"区#{reg.index} 未能装载，跳过（终态世界扫描兜底）")
-                    continue
-                term_st = await self._await_engine_terminal(base)
-                # 断线恢复：等待重连并在本区重新接续，绝不误把未建区计为已完成跳过
-                if str((term_st or {}).get("state") or "").lower() == "disconnected" and not self._stop.is_set():
-                    # 2026-12-13 修复（审查项2）：先等待可能正在进行的重连完成，避免重复调用返回 False
-                    # 被误当失败而跳过本区（造成该区漏建却继续推进）。
-                    while self._reconnecting and not self._stop.is_set():
-                        await self._sleep(1.0)
-                    ok_conn = self._is_client_connected()
-                    if not ok_conn:
-                        ok_conn = await self._handle_disconnect_reconnect(f"区#{reg.index} 执行中掉线")
-                    if ok_conn:
-                        ok_retry = await self._load_and_start_strip_region(reg)
-                        if ok_retry:
-                            term_st = await self._await_engine_terminal(base)
-                if self._stop.is_set():
+                # 流式（§4.10.4 + §4.5 加固）：进入每区第一件事先懒加载本区真值，再判完成。
+                _ok_load = await self._ensure_region_loaded(reg)
+                if getattr(self, "_streaming", False) and not _ok_load:
+                    self.activity.push(
+                        "error", f"区#{reg.index} 流式加载失败，暂停任务避免误判完成而漏建")
+                    await self._pause_for_env_guard(f"区#{reg.index} 流式加载失败")
                     break
-                # 区末世界真值复核（若连接断开，不能把异常吞掉当作 0 漏块=全完成）
                 try:
-                    if not self._is_client_connected():
-                        unplaced = list(reg.targets)
-                    else:
-                        unplaced = await self._region_unplaced(reg)
-                except Exception:
-                    unplaced = list(reg.targets)
-                placed_region = max(0, len(reg.targets) - len(unplaced))
-                base += placed_region
-                self._strip_base_done = base
-                stats = {
-                    "index": reg.index, "blocks": len(reg.targets),
-                    "done": placed_region, "unplaced": len(unplaced),
-                    "elapsed_s": round(time.monotonic() - region_started, 1),
-                }
-                self._strip_region_stats.append(stats)
-                self.activity.push(
-                    "info" if not unplaced else "warn",
-                    f"区#{reg.index} 完成：真实 {placed_region}/{len(reg.targets)}"
-                    f"（漏 {len(unplaced)}），{stats['elapsed_s']}s，累计 {base}/{total}")
-                # 残差重扫一次，尽量把漏块补回
-                if unplaced and not self._stop.is_set():
-                    await self._strip_residual_pass(reg, unplaced)
+                    region_started = time.monotonic()
+                    # 断点续建：已世界真值完成的小区直接跳过，累计已完成基线，避免重置回锚点白走一圈
                     try:
-                        unplaced2 = await self._region_unplaced(reg)
+                        if await self._region_complete(reg):
+                            done_reg = len(reg.targets)
+                            base += done_reg
+                            self._strip_base_done = base
+                            self.activity.push("info", f"区#{reg.index} 世界真值已完成，跳过（{base}/{total}）")
+                            continue
                     except Exception:
-                        unplaced2 = unplaced
-                    placed_region2 = max(0, len(reg.targets) - len(unplaced2))
-                    if placed_region2 > placed_region:
-                        base += (placed_region2 - placed_region)
-                        stats["done"] = placed_region2
-                        stats["unplaced"] = len(unplaced2)
-                        self._strip_base_done = base
+                        pass
+                    # 逐区开工前预补货（已配潜影盒时按本区实际需求批量取料，减少中途缺料中断）
+                    if self._supply_boxes and getattr(reg, "need", None):
+                        try:
+                            batches = reg.batches or ([dict(reg.need)] if reg.need else [])
+                            if batches and any(k in (self._supply_boxes or {}) or f"minecraft:{k}" in (self._supply_boxes or {}) for k in batches[0]):
+                                await self._ensure_region_restock(reg, batches[0])
+                        except Exception as exc:
+                            logger.debug("[%s] strip 区#%s 开工预补货异常（忽略）：%s", self.task_id, reg.index, exc)
+                    ok = await self._load_and_start_strip_region(reg)
+                    if not ok:
+                        if self._stop.is_set() or getattr(self, "_paused_by_env_guard", False):
+                            break
+                        self.activity.push("warn", f"区#{reg.index} 未能装载，跳过（终态世界扫描兜底）")
+                        continue
+                    term_st = await self._await_engine_terminal(base)
+                    # 断线恢复：等待重连并在本区重新接续，绝不误把未建区计为已完成跳过
+                    if str((term_st or {}).get("state") or "").lower() == "disconnected" and not self._stop.is_set():
+                        # 2026-12-13 修复（审查项2）：先等待可能正在进行的重连完成，避免重复调用返回 False
+                        # 被误当失败而跳过本区（造成该区漏建却继续推进）。
+                        while self._reconnecting and not self._stop.is_set():
+                            await self._sleep(1.0)
+                        ok_conn = self._is_client_connected()
+                        if not ok_conn:
+                            ok_conn = await self._handle_disconnect_reconnect(f"区#{reg.index} 执行中掉线")
+                        if ok_conn:
+                            ok_retry = await self._load_and_start_strip_region(reg)
+                            if ok_retry:
+                                term_st = await self._await_engine_terminal(base)
+                    if self._stop.is_set():
+                        break
+                    # 区末世界真值复核（若连接断开，不能把异常吞掉当作 0 漏块=全完成）
+                    try:
+                        if not self._is_client_connected():
+                            unplaced = list(reg.targets)
+                        else:
+                            unplaced = await self._region_unplaced(reg)
+                    except Exception:
+                        unplaced = list(reg.targets)
+                    placed_region = max(0, len(reg.targets) - len(unplaced))
+                    base += placed_region
+                    self._strip_base_done = base
+                    stats = {
+                        "index": reg.index, "blocks": len(reg.targets),
+                        "done": placed_region, "unplaced": len(unplaced),
+                        "elapsed_s": round(time.monotonic() - region_started, 1),
+                    }
+                    self._strip_region_stats.append(stats)
+                    self.activity.push(
+                        "info" if not unplaced else "warn",
+                        f"区#{reg.index} 完成：真实 {placed_region}/{len(reg.targets)}"
+                        f"（漏 {len(unplaced)}），{stats['elapsed_s']}s，累计 {base}/{total}")
+                    # 残差重扫一次，尽量把漏块补回
+                    if unplaced and not self._stop.is_set():
+                        await self._strip_residual_pass(reg, unplaced)
+                        try:
+                            unplaced2 = await self._region_unplaced(reg)
+                        except Exception:
+                            unplaced2 = unplaced
+                        placed_region2 = max(0, len(reg.targets) - len(unplaced2))
+                        if placed_region2 > placed_region:
+                            base += (placed_region2 - placed_region)
+                            stats["done"] = placed_region2
+                            stats["unplaced"] = len(unplaced2)
+                            self._strip_base_done = base
+                finally:
+                    self._release_region(reg)
 
             if self._stop.is_set() and not self._completed:
                 # 2026-12-12：死亡循环/环境守卫已落库 paused，避免被误改判 cancelled/completed
@@ -3509,10 +3678,21 @@ class MapArtSweeperCoordinator:
         return out
 
     async def _remaining_targets(self, cap: int = 256) -> list:
-        """当前仍未放置（世界真值）的目标，最多 cap 个（跳过 _done_cache）。"""
+        """当前仍未放置（世界真值）的目标，最多 cap 个（跳过 _done_cache）。
+
+        流式改造（§4.8）：只遍历「当前区」（懒加载），不再从头遍历全量 self.targets，避免大任务 O(全量) 扫描。
+        """
         self._wcache = {}
         rem = []
-        for t in self.targets:
+        if getattr(self, "_streaming", False):
+            reg = self._current_region() if self._regions else None
+            if reg is None:
+                return []
+            await self._ensure_region_loaded(reg)
+            pool = reg.targets or []
+        else:
+            pool = self.targets
+        for t in pool:
             key = (t["x"], t["y"], t["z"])
             if key in self._done_cache:
                 continue
@@ -3629,6 +3809,9 @@ class MapArtSweeperCoordinator:
         2026-12-12 优化：单层目标按 y 分层用 `scan_region_blocks` 每层一次批量读（往返从 N 次→层数）；
         多层/不支持时回退逐格读。
         """
+        # 流式（§4.10.3）：不做全量逐格扫描（耗时/内存不可接受）；strip 模式由 _strip_base_done 逐区累计真值。
+        if getattr(self, "_streaming", False):
+            return None
         if len(self.targets) > cap:
             return None
         self._wcache = {}
@@ -3737,12 +3920,31 @@ class MapArtSweeperCoordinator:
                             if final_status == "failed" and reason:
                                 t.error_message = reason
                             if placed_keys is not None:
-                                rows = s.query(MapArtBlockState).filter(
-                                    MapArtBlockState.task_id == self.task_id).all()
-                                for r in rows:
-                                    if (r.x, r.y, r.z) in placed_keys:
-                                        r.placed = True
-                                        r.verified = True
+                                # §10.1：按已放置 key 分批 UPDATE（绝不读全表 .all()），
+                                # 消除「收尾/取消」时刻把整任务全部行读成 ORM 的数百 MB 瞬时峰值。
+                                from sqlalchemy import bindparam, update
+                                tbl = MapArtBlockState.__table__
+
+                                def _chunks(it, n=500):
+                                    buf = []
+                                    for k in it:
+                                        buf.append(k)
+                                        if len(buf) >= n:
+                                            yield buf; buf = []
+                                    if buf:
+                                        yield buf
+
+                                for chunk in _chunks(placed_keys):
+                                    s.execute(
+                                        update(tbl)
+                                        .where(tbl.c.task_id == self.task_id)
+                                        .where(tbl.c.x == bindparam("bx"))
+                                        .where(tbl.c.y == bindparam("by"))
+                                        .where(tbl.c.z == bindparam("bz"))
+                                        .values(placed=True, verified=True),
+                                        [{"bx": x, "by": y, "bz": z} for (x, y, z) in chunk],
+                                        execution_options={"synchronize_session": None},
+                                    )
                         s.commit()
                 finally:
                     s.close()
@@ -3812,14 +4014,11 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     """
     from vmtools_next.data.models.build_map_art import MapArtTask
     from vmtools_next.core.map_art.registry import register_coordinator
+    from vmtools_next.core.map_art import stream_targets as _st
 
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if task is None:
         return False, "任务不存在"
-
-    targets = build_targets(db, task_id)
-    if not targets:
-        return False, "任务无方块数据（投影解析结果缺失），无法启动"
 
     if not bot_mcps:
         return False, "没有可用的 Mineflayer Bot（未连接）"
@@ -3876,18 +4075,48 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         path_mode = "strip_sweep"
     strip_mode = (path_mode == "strip_sweep")
 
+    # ── 流式判定（§4.2）：仅 strip_sweep 且超阈值时启用；否则走旧全量快速路径（零回归） ──
+    stream = bool(strip_mode and _st.should_stream(db, task_id))
+    targets = None
+    total_targets = 0
+    if stream:
+        total_targets = _st.count_targets(db, task_id)
+        if total_targets <= 0:
+            return False, "任务无方块数据（投影解析结果缺失），无法启动"
+        logger.info("[%s] 流式 targets 已启用：total=%d（阈值=%d, 模式=%s）",
+                    task_id, total_targets, _st.stream_threshold(), _st.stream_mode())
+    else:
+        targets = build_targets(db, task_id)
+        if not targets:
+            return False, "任务无方块数据（投影解析结果缺失），无法启动"
+        total_targets = len(targets)
+
     engine_config = default_engine_config()
     if strip_mode:
         engine_config["stripSweep"] = True
         # 方案①：不整幅下发；由协调器逐区（≤strip_region_size）下发 strip 作业，
         #        避免 32 长单带上的横向漂移/跨带跌落（大图稳健）。
         logger.info(
-            "[%s] 寻路模式=strip_sweep：逐区下发（每区 stripSweep，R=%s region_size=%s），跳过整幅单作业",
-            task_id, engine_config.get("bandRadius"), getattr(settings, "strip_region_size", 16))
+            "[%s] 寻路模式=strip_sweep：逐区下发（每区 stripSweep，R=%s region_size=%s, 流式=%s），跳过整幅单作业",
+            task_id, engine_config.get("bandRadius"), getattr(settings, "strip_region_size", 16), stream)
     else:
+        # 非 strip：引擎需要完整 targets 数组。流式下临时用生成器喂料（仍会全量，仅降低瞬时峰值），
+        # 并告警：超大任务应改用 strip_sweep，否则整幅单作业仍可能 OOM。
+        _feed = targets if targets is not None else list(_st.iter_targets_stream(db, task_id))
+        # 修正（Lead 复核·中-1）：非 strip 时 stream 恒 False，原 `if stream:` 告警是死代码、永不触发。
+        # 真正的判据是「非 strip 且行数超阈值」——此时引擎仍需整幅 targets 数组、内存风险未缓解，必须告警。
+        try:
+            _nonstrip_big = _st.count_rows(db, task_id) > _st.stream_threshold()
+        except Exception:
+            _nonstrip_big = False
+        if _nonstrip_big:
+            logger.warning(
+                "[%s] 非 strip 大任务：start_from_targets 需一次性整幅 targets 数组（%d 行），"
+                "内存风险未随流式缓解；强烈建议改 path_mode=strip_sweep",
+                task_id, len(_feed) if isinstance(_feed, list) else -1)
         try:
             res = await plugin.start_from_targets(
-                targets=targets, bot_id=bot_id, engine_config=engine_config,
+                targets=_feed, bot_id=bot_id, engine_config=engine_config,
                 name=f"mapart:{task_id}",
             )
         except Exception as exc:
@@ -3955,6 +4184,7 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
                 plugin=plugin,
                 region_size=region_size, strip_engine_config=strip_cfg,
                 poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 400), settings=settings, persist=True,
+                task_total=total_targets, streaming=stream,
             )
             try:
                 if hasattr(plugin, "bind_task"):
@@ -3964,8 +4194,8 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
                 pass
             await coord.start(bot_mcps)
             register_coordinator(task_id, coord)
-            logger.info("[%s] 多 bot strip 协同已启动：%d bot / %d 目标 / %d 小区",
-                        task_id, len(workers), len(targets), len(coord._regions))
+            logger.info("[%s] 多 bot strip 协同已启动：%d bot / %d 目标 / %d 小区（流式=%s）",
+                        task_id, len(workers), total_targets, len(coord._regions), stream)
             return True, "started"
 
     # 绑定 bot→task：printer 事件额外按 build_{task_id} room 定向推送（全局广播保留）
@@ -3993,10 +4223,11 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         # 前沿爬行节拍：默认 450ms（旧 1200ms 过慢），仍可通过环境变量覆盖
         move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 450),
         poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 500),
+        task_total=total_targets, streaming=stream,
     )
     await coord.start(bot_mcps)
     register_coordinator(task_id, coord)
-    logger.info("[%s] 打印机承接已启动：%d 目标 bot=%s", task_id, len(targets), bot_id)
+    logger.info("[%s] 打印机承接已启动：%d 目标 bot=%s（流式=%s）", task_id, total_targets, bot_id, stream)
     return True, "started"
 
 
@@ -4016,7 +4247,7 @@ class MapArtMultiStripCoordinator:
         *,
         task_id: str,
         task,
-        targets: list[dict],
+        targets: Optional[list[dict]] = None,
         workers: list[dict],
         region_size: int = 16,
         strip_engine_config: Optional[dict] = None,
@@ -4026,13 +4257,21 @@ class MapArtMultiStripCoordinator:
         sleep: Optional[Callable[[float], Awaitable[None]]] = None,
         settings=None,
         plugin=None,
+        task_total: Optional[int] = None,
+        streaming: bool = False,
     ) -> None:
         self.task_id = task_id
         self.plugin = plugin
-        self._task_total = len(targets)
-        self.targets = [dict(t) for t in targets if "x" in t and "y" in t and "z" in t]
-        for t in self.targets:
-            t["x"] = int(t["x"]); t["y"] = int(t["y"]); t["z"] = int(t["z"])
+        self._streaming = bool(streaming)
+        if self._streaming:
+            # 流式（§4.9）：不常驻全量 targets；逐区懒加载由 loader 负责。
+            self.targets = []
+            self._task_total = int(task_total or 0)
+        else:
+            self._task_total = len(targets)
+            self.targets = [dict(t) for t in targets if "x" in t and "y" in t and "z" in t]
+            for t in self.targets:
+                t["x"] = int(t["x"]); t["y"] = int(t["y"]); t["z"] = int(t["z"])
         self._workers_spec = [w for w in (workers or []) if w.get("client") is not None]
         self._settings = settings
         self.poll_ms = max(150, int(poll_ms))
@@ -4053,13 +4292,24 @@ class MapArtMultiStripCoordinator:
         self._region_size = max(8, int(region_size or 16))
         self._strip_cfg = dict(strip_engine_config or {})
         self._strip_cfg.update({"stripSweep": True, "autoAdvance": False})
-        try:
-            from vmtools_next.core.map_art.region_planner import plan_regions
-            self._regions = plan_regions(self.targets, region_size=self._region_size)
-        except Exception as exc:
-            logger.warning("[%s] 多bot 切区失败：%s", task_id, exc)
+        self._loader = None
+        if self._streaming:
+            # 流式（§4.9 + §10.4）：region 计划推迟到 start() 用 to_thread 计算（双趟 DB 扫描不阻塞事件循环），
+            # 此处先留空；loader 用于逐区懒加载本区 targets。
+            from vmtools_next.core.map_art.stream_targets import RegionTargetLoader
             self._regions = []
-        self._region_blocks = {r.index: len(r.targets) for r in self._regions}
+            self._loader = RegionTargetLoader(task_id)
+        else:
+            try:
+                from vmtools_next.core.map_art.region_planner import plan_regions
+                self._regions = plan_regions(self.targets, region_size=self._region_size)
+            except Exception as exc:
+                logger.warning("[%s] 多bot 切区失败：%s", task_id, exc)
+                self._regions = []
+        if self._streaming:
+            self._region_blocks = {r.index: int(sum((r.need or {}).values())) for r in self._regions}
+        else:
+            self._region_blocks = {r.index: len(r.targets) for r in self._regions}
         self._region_final: dict = {}   # idx -> 世界真值已放块数（完成时写入）
         self._region_live: dict = {}    # idx -> {done,state,bot,blocks}
         self._queue: list = list(range(len(self._regions)))
@@ -4067,16 +4317,62 @@ class MapArtMultiStripCoordinator:
         self._attempts: dict = {}
         self._worker_tasks: list = []
         self._workers_by_id = {w["bot_id"]: w for w in self._workers_spec}
-        self._target_block_by_key = {
-            (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
-            for t in self.targets
-        }
+        if self._streaming:
+            self._target_block_by_key = {}
+        else:
+            self._target_block_by_key = {
+                (t["x"], t["y"], t["z"]): str(t.get("block") or "placed")
+                for t in self.targets
+            }
         self._done_cache: set = set()
         self._placed_coords = self._done_cache
         self._placed_dirty: list = []
         self._last_db_sync_ts: float = 0.0
         # 统计
         self._progress_log_ts = 0.0
+
+    def _plan_regions_sync(self) -> None:
+        """流式（§4.9）：从 DB 生成轻量 region 计划（targets 留空），并重建 _region_blocks/_queue。
+
+        同步 DB 双趟扫描，由 ``start()`` 用 ``asyncio.to_thread`` 调用，避免阻塞事件循环（§10.4）。
+        """
+        from vmtools_next.core.map_art.stream_targets import plan_regions_from_db
+        from vmtools_next.data.db import get_session_factory
+        db = get_session_factory()()
+        try:
+            self._regions = plan_regions_from_db(db, self.task_id, region_size=self._region_size)
+        finally:
+            db.close()
+        self._region_blocks = {r.index: int(sum((r.need or {}).values())) for r in self._regions}
+        self._queue = list(range(len(self._regions)))
+
+    async def _ensure_region_loaded(self, reg) -> bool:
+        """多 bot 流式：按区懒加载本区 targets（§4.9）。返回 True=已就绪，False=加载失败/仍空。"""
+        if not getattr(self, "_streaming", False):
+            return True
+        if getattr(reg, "targets", None):
+            return True
+        if self._loader is None:
+            return False
+        try:
+            await self._loader.aload(reg)
+            if not reg.targets:
+                self.activity.push("error", f"多bot 区#{getattr(reg, 'index', '?')} 流式加载后仍为空")
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("[%s] 多bot 流式加载区#%s 失败：%s",
+                           self.task_id, getattr(reg, "index", "?"), exc)
+            self.activity.push("error", f"多bot 区#{getattr(reg, 'index', '?')} 流式加载异常：{exc}")
+            return False
+
+    def _release_region(self, reg) -> None:
+        """多 bot 流式：区末释放本区常驻 targets（§4.9）。"""
+        if getattr(self, "_streaming", False) and self._loader is not None:
+            try:
+                self._loader.release(reg)
+            except Exception:
+                pass
 
     # ── 生命周期 ──
     async def start(self, bot_mcps: Optional[dict] = None) -> None:
@@ -4097,6 +4393,9 @@ class MapArtMultiStripCoordinator:
                 self._workers_by_id = {w["bot_id"]: w for w in ws}
         if not self._workers_spec:
             logger.warning("[%s] 多bot strip：无可用 worker", self.task_id)
+        # 流式（§10.4）：region 计划在 start() 用 to_thread 计算，避免同步 DB 双趟扫描阻塞事件循环。
+        if getattr(self, "_streaming", False) and not self._regions:
+            await asyncio.to_thread(self._plan_regions_sync)
         self.activity.push(
             "info",
             f"多 bot strip 协同启动：{len(self._workers_spec)} bot / {len(self._regions)} 小区"
@@ -4277,10 +4576,14 @@ class MapArtMultiStripCoordinator:
 
     async def _run_region_on_bot(self, w: dict, reg) -> bool:
         """在指定 bot 上跑一个 strip 小区作业；返回该区是否世界真值完成。"""
+        if not await self._ensure_region_loaded(reg):   # ← 流式（§4.10.8）+ 加固：加载失败不得当完成
+            self.activity.push("error", f"区#{getattr(reg, 'index', '?')} 流式加载失败，跳过并重排（不判完成）")
+            return False
         client = w["client"]; bid = w["bot_id"]
         cfg = dict(self._strip_cfg)
         # 2026-12-12：开工前维度守卫（把错误维度的 bot 先传回建造点，避免跨维度寻路死循环）
         if not await self._ensure_worker_build_dimension(client, bid, f"区#{reg.index}"):
+            self._release_region(reg)
             return False
         try:
             try:
@@ -4342,6 +4645,8 @@ class MapArtMultiStripCoordinator:
         except Exception as exc:
             logger.debug("[%s] 区#%s 运行异常：%s", self.task_id, reg.index, exc)
             return False
+        finally:
+            self._release_region(reg)
 
     async def _status(self, client) -> dict:
         try:
@@ -4508,7 +4813,10 @@ class MapArtMultiStripCoordinator:
             pass
 
     async def _final_verify(self) -> tuple:
-        """用任一在线 bot 对每个小区做世界真值批量复核，返回 (placed, total, mismatches)。"""
+        """用任一在线 bot 对每个小区做世界真值批量复核，返回 (placed, total, mismatches)。
+
+        流式改造（§4.10.8）：每个区先用 loader 懒加载本区 targets，扫完即释放；其余逻辑与原实现一致。
+        """
         placed = 0
         total = 0
         mism: list = []
@@ -4527,12 +4835,17 @@ class MapArtMultiStripCoordinator:
             if client is None:
                 placed += int(self._region_final.get(reg.index, 0))
                 continue
-            up = await self._region_unplaced(client, reg)
-            good = self._region_blocks[reg.index] - len(up)
-            placed += max(0, good)
-            if up and len(mism) < 10:
-                for t in up[:3]:
-                    mism.append({"pos": [t["x"], t["y"], t["z"]], "expect": t.get("block")})
+            if not await self._ensure_region_loaded(reg):
+                continue
+            try:
+                up = await self._region_unplaced(client, reg)
+                good = self._region_blocks[reg.index] - len(up)
+                placed += max(0, good)
+                if up and len(mism) < 10:
+                    for t in up[:3]:
+                        mism.append({"pos": [t["x"], t["y"], t["z"]], "expect": t.get("block")})
+            finally:
+                self._release_region(reg)
         return placed, total, mism
 
     async def _finalize(self, *, final_status: str, reason: str = "") -> None:
@@ -4569,12 +4882,30 @@ class MapArtMultiStripCoordinator:
                             if reason:
                                 t.error_message = reason
                             if self._done_cache:
-                                rows = s.query(MapArtBlockState).filter(
-                                    MapArtBlockState.task_id == self.task_id).all()
-                                for r in rows:
-                                    if (r.x, r.y, r.z) in self._done_cache:
-                                        r.placed = True
-                                        r.verified = True
+                                # §10.1：按已放置 key 分批 UPDATE（绝不读全表 .all()），消除全表 ORM 物化峰值。
+                                from sqlalchemy import bindparam, update
+                                tbl = MapArtBlockState.__table__
+
+                                def _chunks(it, n=500):
+                                    buf = []
+                                    for k in it:
+                                        buf.append(k)
+                                        if len(buf) >= n:
+                                            yield buf; buf = []
+                                    if buf:
+                                        yield buf
+
+                                for chunk in _chunks(self._done_cache):
+                                    s.execute(
+                                        update(tbl)
+                                        .where(tbl.c.task_id == self.task_id)
+                                        .where(tbl.c.x == bindparam("bx"))
+                                        .where(tbl.c.y == bindparam("by"))
+                                        .where(tbl.c.z == bindparam("bz"))
+                                        .values(placed=True, verified=True),
+                                        [{"bx": x, "by": y, "bz": z} for (x, y, z) in chunk],
+                                        execution_options={"synchronize_session": None},
+                                    )
                         s.commit()
                 finally:
                     s.close()
