@@ -99,6 +99,14 @@ METHOD_PRINTER_STATUS = "printer_status"       # 查询进度/状态
 METHOD_PRINTER_CONFIG = "printer_config"       # 运行时更新配置
 METHOD_PRINTER_UNLOAD = "printer_unload"       # 卸载任务
 
+# ── 村民自动交易（villager_trade，2026-12-15）────────────────────────
+# 由 mf bot 进程内 handlers/villager_trade.js 提供：
+#   扫描附近村民 → 上最近矿车 → 窗口内批量交易 → 查询最近状态
+METHOD_VILLAGER_TRADE_SCAN = "villager_trade_scan"
+METHOD_VILLAGER_MOUNT_NEAREST_MINECART = "villager_mount_nearest_minecart"
+METHOD_VILLAGER_TRADE_BURST = "villager_trade_burst"
+METHOD_VILLAGER_TRADE_STATE = "villager_trade_state"
+
 # ── Event names pushed by the bot process ──
 EVENT_BOT_READY = "bot_ready"
 EVENT_BOT_SPAWNED = "bot_spawned"

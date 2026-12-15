@@ -147,9 +147,14 @@ class PluginManager:
                     plugin.apply_config(merged)
                 except Exception as e:
                     logger.warning("Plugin {} apply_config failed: {}", plugin.name, e)
-                # 启用状态持久化：DB 中已禁用则保持禁用（重启不自动恢复启用）
+                # 启用状态持久化：DB 中已禁用则保持禁用（重启不自动恢复启用）。
+                # 未持久化时用插件声明的 default_enabled（缺省 True，既有插件行为不变；
+                # 如 villager_trade 设 default_enabled=False → 首次加载默认全局关闭，部署安全）。
                 persisted_enabled = _load_persisted_enabled(plugin.name)
-                enabled = persisted_enabled if persisted_enabled is not None else True
+                if persisted_enabled is not None:
+                    enabled = persisted_enabled
+                else:
+                    enabled = getattr(plugin, "default_enabled", True)
                 _persist_plugin_state(plugin.name, plugin.version, enabled, merged)
                 self._plugins[plugin.name] = plugin
                 self._enabled[plugin.name] = enabled

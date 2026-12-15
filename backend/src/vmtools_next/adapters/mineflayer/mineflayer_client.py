@@ -84,6 +84,11 @@ METHOD_MOVE_TO,
     METHOD_PRINTER_STATUS,
     METHOD_PRINTER_CONFIG,
     METHOD_PRINTER_UNLOAD,
+    # 2026-12-15 村民自动交易（villager_trade 插件）
+    METHOD_VILLAGER_TRADE_SCAN,
+    METHOD_VILLAGER_MOUNT_NEAREST_MINECART,
+    METHOD_VILLAGER_TRADE_BURST,
+    METHOD_VILLAGER_TRADE_STATE,
     DEFAULT_CMD_TIMEOUT,
     MOVE_TIMEOUT,
     CONTAINER_TIMEOUT,
@@ -672,6 +677,72 @@ class MineflayerBridgeClient(AbstractBotAgent):
             "x": x, "y": y, "z": z,
             "timeout_ms": timeout_ms,
         }, timeout=timeout_ms / 1000 + 10.0)
+
+    # ── 村民自动交易（villager_trade 插件，2026-12-15）──────────────────
+
+    async def villager_trade_scan(self, radius: float = 3.0,
+                                   timeout: float = DEFAULT_CMD_TIMEOUT) -> dict:
+        """扫描 radius 内最近的村民 → {found, villager:{id,distance,position}|null}。
+
+        Node 侧 26.3 下同时会带 in_vehicle（bot.vehicle != null，供 auto_mount 判断）。
+        """
+        return await self._send_request(METHOD_VILLAGER_TRADE_SCAN, {
+            "radius": radius,
+        }, timeout=timeout)
+
+    async def villager_mount_nearest_minecart(self, radius: float = 3.0,
+                                                timeout: float = DEFAULT_CMD_TIMEOUT) -> dict:
+        """上 radius 内最近的矿车（bot.mount）。返回 {ok, vehicle_id?, reason?}。
+
+        Node 侧：已在 bot.vehicle 时直接 {ok:true, vehicle_id} 幂等返回；
+        找不到矿车 → reason=NO_MINECART，超时 → MOUNT_TIMEOUT。
+        """
+        return await self._send_request(METHOD_VILLAGER_MOUNT_NEAREST_MINECART, {
+            "radius": radius,
+        }, timeout=timeout)
+
+    async def villager_trade_burst(self, targets: list | None = None,
+                                    max_price: float | None = None,
+                                    count_cap: int | None = None,
+                                    dry_run: bool = False,
+                                    radius: float | None = None,
+                                    open_timeout_ms: int | None = None,
+                                    burst_timeout_ms: int | None = None,
+                                    timeout: float = 20.0) -> dict:
+        """一次性村民交易突发（窗口内尽量多买）。
+
+        targets：多物品接口，如 [{"item": "minecraft:lapis_lazuli", "max_price": None}]
+        （item 可带/不带 minecraft: 前缀，Node 侧会归一化；每条可带自己的 max_price）。
+        max_price：顶层价格上限（None=不限）；count_cap：本轮最多买几次（None=不限）；
+        dry_run：true 时只算不买（返回 would_buy）。
+        radius：找村民的半径（应与 scan 的 scan_radius 一致，否则扫描到但 burst 找不到）；
+        open_timeout_ms：Node 端 openVillager 开窗超时；burst_timeout_ms：Node 端 trade 阶段超时；
+        timeout：Python 侧等待本次 WS 响应的超时（秒）。
+        返回 {ok, reason, trade_index, price, bought, emerald_before, emerald_after,
+              uses_before, uses_after}（失败早退也会给同 shape，bought=0）。
+        """
+        params: dict[str, Any] = {}
+        if targets is not None:
+            params["targets"] = targets
+        if max_price is not None:
+            params["max_price"] = max_price
+        if count_cap is not None:
+            params["count_cap"] = int(count_cap)
+        if dry_run:
+            params["dry_run"] = True
+        if radius is not None:
+            params["radius"] = radius
+        if open_timeout_ms is not None:
+            params["open_timeout_ms"] = int(open_timeout_ms)
+        if burst_timeout_ms is not None:
+            params["burst_timeout_ms"] = int(burst_timeout_ms)
+        return await self._send_request(METHOD_VILLAGER_TRADE_BURST, params,
+                                        timeout=timeout)
+
+    async def villager_trade_state(self) -> dict:
+        """查询村民交易最近状态 → {ok, last_result, total_bought, last_villager_id, in_vehicle}。"""
+        return await self._send_request(METHOD_VILLAGER_TRADE_STATE, {},
+                                        timeout=DEFAULT_CMD_TIMEOUT)
 
     # ── 玩家操控（背包页移动控制台：前后左右/跳跃/蹲下/视角） ──
 

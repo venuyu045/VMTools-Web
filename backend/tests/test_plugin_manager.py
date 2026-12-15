@@ -176,3 +176,39 @@ class TestPluginManager:
         assert len(plugin1.events) == 1
         assert plugin1.events[0] == ("test_event", {"key": "value"})
         assert len(plugin2.events) == 0
+
+
+# ── default_enabled：插件可声明首次加载默认关闭（2026-12-15 villager_trade）──
+
+
+@pytest.mark.asyncio
+async def test_load_builtin_respects_default_enabled(plugin_manager, monkeypatch):
+    """villager_trade 设 default_enabled=False → 首次加载默认关；其他插件默认不变。"""
+    from vmtools_next.plugins import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "_load_persisted_config", lambda name: None)
+    monkeypatch.setattr(manager_mod, "_load_persisted_enabled", lambda name: None)
+    monkeypatch.setattr(manager_mod, "_persist_plugin_state", lambda *a, **k: None)
+
+    await plugin_manager.load_builtin()
+
+    assert "villager_trade" in plugin_manager.plugins
+    assert plugin_manager.is_enabled("villager_trade") is False   # 默认关（部署安全）
+    assert plugin_manager.is_enabled("auto_sleep") is True        # 没声明 default_enabled → 行为不变
+
+
+@pytest.mark.asyncio
+async def test_load_builtin_persisted_enabled_overrides_default_enabled(plugin_manager, monkeypatch):
+    """DB 里已持久化 enabled=True → 覆盖 default_enabled=False。"""
+    from vmtools_next.plugins import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "_load_persisted_config", lambda name: None)
+    monkeypatch.setattr(
+        manager_mod, "_load_persisted_enabled",
+        lambda name: True if name == "villager_trade" else None,
+    )
+    monkeypatch.setattr(manager_mod, "_persist_plugin_state", lambda *a, **k: None)
+
+    await plugin_manager.load_builtin()
+
+    assert plugin_manager.is_enabled("villager_trade") is True

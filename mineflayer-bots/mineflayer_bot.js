@@ -23,6 +23,8 @@ const { createCombatHandlers } = require('./handlers/combat');
 const { createSleepHandlers } = require('./handlers/sleep');
 // 打印机插件模块（2026-12-08）：投影驱动的自动建造，逻辑移植自 litematica-printer(Hana)
 const { createPrinterHandlers } = require('./handlers/printer');
+// 村民自动交易（2026-12-15）：坐矿车经过村民时自动买青金石
+const { createVillagerTradeHandlers } = require('./handlers/villager_trade');
 const {
   createSuccessResponse,
   createErrorResponse,
@@ -150,6 +152,8 @@ async function createBotProcess(options) {
   let isStopping = false;
   // 打印机引擎清理回调（断线/停止时停掉打印循环，防后台悬挂）
   let printerCleanup = null;
+  // 村民自动交易清理回调（断线/停止时关窗、清去重状态）
+  let villagerTradeCleanup = null;
 
   // ── 核心函数: 处理 WS 消息 ──
   function handleWsMessage(ws, raw) {
@@ -309,6 +313,7 @@ async function createBotProcess(options) {
       broadcast(createEvent('bot_disconnected', { reason: String(rs) }));
       // 断线时停掉打印机循环，避免后台继续对已失效的 bot 操作
       if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
+      if (villagerTradeCleanup) { try { villagerTradeCleanup(); } catch (e) { /* ignore */ } }
       // 游戏连接已断开：进程不退出会导致 Python 端 _watch_exit_loop 永远等不到
       // 退出码而无法自动重启（历史 bug：bot 卡在"假在线"状态）。这里延迟退出，
       // 让 Python 端进程管理器检测到退出后按 desired_state 自动重启（含退避）。
@@ -386,6 +391,9 @@ async function createBotProcess(options) {
         createEvent,
       });
       printerCleanup = printerHandlers.cleanup;
+      // 村民自动交易 handler（villager_trade_*；只需要 broadcast/createEvent）
+      const villagerTradeHandlers = createVillagerTradeHandlers(bot, { broadcast, createEvent });
+      villagerTradeCleanup = villagerTradeHandlers.cleanup;
       handlers = {
         ...movementHandlers,
         ...blockHandlers,
@@ -400,6 +408,8 @@ async function createBotProcess(options) {
         ...createSleepHandlers(bot, { broadcast, createEvent }),
         // 打印机插件方法（printer_*）
         ...printerHandlers.methods,
+        // 村民自动交易方法（villager_trade_*）
+        ...villagerTradeHandlers.methods,
       };
 
       // 注册所有方法
@@ -430,6 +440,7 @@ async function createBotProcess(options) {
         stop: () => {
           isStopping = true;
           if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
+          if (villagerTradeCleanup) { try { villagerTradeCleanup(); } catch (e) { /* ignore */ } }
           return stopBotProcess(bot, wss, statusTimer);
         },
         onEvent: (cb) => eventListeners.add(cb),
