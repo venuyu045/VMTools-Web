@@ -1,7 +1,9 @@
 """Plugin management API routes."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from vmtools_next.api.deps import require_admin
@@ -69,6 +71,50 @@ def get_bot_plugin_status(bot_id: str, user=Depends(require_admin)):
     """
     pm = _pm_or_503()
     return {"bot_id": bot_id, "plugins": pm.get_bot_status(bot_id)}
+
+
+def _list_villager_trade_bot_ids(pm, plugin) -> list[str]:
+    """枚举 villager_trade 状态接口要返回的 bot id。
+
+    = 全部 mineflayer bot（``PluginManager._list_mf_bot_ids``）∪ 插件运行态里已有
+    记录的 bot（``_tasks`` / ``_last_result`` / ``_total_bought`` 的 key）。
+    """
+    ids: set[str] = set()
+    try:
+        lister = getattr(pm, "_list_mf_bot_ids", None)
+        if callable(lister):
+            ids.update(str(b) for b in (lister() or []) if b)
+    except Exception:
+        pass
+    for attr in ("_tasks", "_last_result", "_total_bought"):
+        state = getattr(plugin, attr, None)
+        if isinstance(state, dict):
+            ids.update(str(k) for k in state.keys() if k)
+    return sorted(ids)
+
+
+@router.get("/villager_trade/status")
+def get_villager_trade_status(
+    bot_id: str | None = None,
+    all_bots: Annotated[bool, Query(alias="all")] = False,
+    user=Depends(require_admin),
+):
+    """村民自动交易（villager_trade）运行状态，只读（2026-12-15）。
+
+    - ``?bot_id=xxx`` → 返回该 bot 的 ``{bot_id, running, last_result, total_bought}``
+      （即插件 ``get_state(bot_id)`` 的返回值）；
+    - 不带 ``bot_id``（或 ``?all=true``）→ 返回 ``{bot_id: state}`` 字典（全部 MF bot）。
+    """
+    pm = _pm_or_503()
+    plugin = pm.plugins.get("villager_trade")
+    if plugin is None:
+        raise HTTPException(status_code=404, detail="Plugin not found: villager_trade")
+    get_state = getattr(plugin, "get_state", None)
+    if not callable(get_state):
+        raise HTTPException(status_code=500, detail="Plugin villager_trade does not support state query")
+    if bot_id and not all_bots:
+        return get_state(bot_id)
+    return {bid: get_state(bid) for bid in _list_villager_trade_bot_ids(pm, plugin)}
 
 
 @router.post("/{name}/enable")

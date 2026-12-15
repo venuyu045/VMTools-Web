@@ -87,6 +87,8 @@ const routes = [
       { path: 'warehouses/:id', name: 'WarehouseDetail', component: () => import('@/views/WarehouseDetailView.vue'), meta: { title: '仓库详情', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'map-art/:taskId', name: 'MapArtBuild', component: () => import('@/views/MapArtBuildView.vue'), meta: { title: '地图画建造', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'map-art-tasks', name: 'MapArtTasks', component: () => import('@/views/MapArtTaskList.vue'), meta: { title: '地图画任务', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
+      // 自动交易（村民自动交易 villager_trade 插件，2026-12-15）：管理员及以上可见
+      { path: 'auto-trade', name: 'AutoTrade', component: () => import('@/views/AutoTradeView.vue'), meta: { title: '自动交易', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 打印任务（投影自动建造，2026-12-08）：指定 .litematic，单/多 bot 打印
       { path: 'printer', name: 'Printer', component: () => import('@/views/PrinterView.vue'), meta: { title: '打印任务', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 旧建造任务入口 → 合并到地图画建造

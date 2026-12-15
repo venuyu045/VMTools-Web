@@ -31,4 +31,12 @@ export const pluginApi = {
   savePluginConfig(name: string, config: Record<string, any>) {
     return client.put(`/plugins/${name}/config`, { config })
   },
+  /** 村民自动交易（villager_trade）运行状态 — 单个 bot（2026-12-15） */
+  getVillagerTradeStatus(botId: string) {
+    return client.get('/plugins/villager_trade/status', { params: { bot_id: botId } })
+  },
+  /** 村民自动交易（villager_trade）运行状态 — 全部 bot（dict: bot_id -> state） */
+  getVillagerTradeStatusAll() {
+    return client.get('/plugins/villager_trade/status')
+  },
 }
