@@ -161,16 +161,18 @@ function isFenceGateBlock(name) {
 }
 
 /**
- * 水平朝向（facing）→ mineflayer bot.look 的 yaw（弧度）。
- * MC 约定：yaw=0 朝 +Z(south)，yaw=+90° 朝 -X(west)，yaw=180° 朝 -Z(north)，yaw=-90° 朝 +X(east)。
- * 楼梯的 FACING 属性与玩家 yaw 的关系经测试服校准后在此映射；见 docs/dev/printer优化-2026-12-09.md。
+ * 水平朝向（facing）→ mineflayer `bot.look(yaw)` 的 yaw（弧度）。
+ * ⚠️ 2026-12-16 修 K1：mineflayer 的 bot.entity.yaw = π − 原版 yaw（见 mineflayer/lib/conversions.js
+ *    toNotchianYaw = deg(π − yaw)），所以与原版 yaw 的 north/south 正好相反：
+ *    mineflayer yaw 0 → 朝 north；π → 朝 south；π/2 → west；−π/2 → east。
+ *    （经 2026-12-16 测试服实测：站目标南侧 lookAt→yaw 0 → 放置楼梯 facing=north。）
  * @param {string} facing 'north'|'south'|'east'|'west'|'up'|'down'
  * @returns {number|null} 弧度，未知返回 null
  */
 const FACING_TO_YAW = {
-  south: 0,
+  north: 0,
+  south: Math.PI,
   west: Math.PI / 2,
-  north: Math.PI,
   east: -Math.PI / 2,
 };
 function directionYaw(facing) {

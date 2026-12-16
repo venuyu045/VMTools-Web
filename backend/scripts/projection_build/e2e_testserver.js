@@ -74,7 +74,10 @@ function groupByY(targets) {
   return [...m.entries()].sort((a, b) => a[0] - b[0]);
 }
 
+let _spawnHandled = false;
 bot.on('spawn', async () => {
+  if (_spawnHandled) { log('extra spawn（忽略，不再重跑 setup）'); return; }
+  _spawnHandled = true;
   let result = { ok: false };
   try {
     await wait(1800);
@@ -128,7 +131,7 @@ bot.on('spawn', async () => {
       range: 64, blocksPerTick: 2, tickIntervalMs: 150, verify: true, reconcileOnStart: false,
       controlFacing: true, stairFacingMode: 'stand', verifyPollMs: 8, verifyTimeoutMs: 1000,
       stairMoveTimeoutMs: 5000, stairSettleMs: 150, failCooldownMs: 300, stateMismatchMax: 3,
-      batchVerify: true, safeMode: false, referenceAware: true, stallTimeoutMs: 8000,
+      batchVerify: false, safeMode: false, referenceAware: true, stallTimeoutMs: 8000, placeInAir: false,
       assumeMoveAvailable: true,
     };
 
@@ -161,8 +164,10 @@ bot.on('spawn', async () => {
     for (const [y, layer] of layers) {
       let st = await attempt(layer, 'pb3d-layer-' + y);
       let matched = layer.map((t) => check(t)).filter((c) => c.ok).length;
+      log('initial', matched, '/', layer.length, JSON.stringify(layer.map((t,i)=>({i, ok:check(t).ok, got:check(t).got, want:t.block, st:t.state}))))
       let tries = 0;
-      while (matched < layer.length && tries < 8) {
+      const _maxRetry = Number(process.env.PB3D_MAX_RETRY || 8);
+      while (matched < layer.length && tries < _maxRetry) {
         tries++;
         const missing = layer.filter((t) => !check(t).ok);
         const a = anchorFor(missing[0]);
@@ -171,6 +176,7 @@ bot.on('spawn', async () => {
         await wait(700);
         await attempt(missing, 'pb3d-layer-' + y + '-retry' + tries);
         matched = layer.map((t) => check(t)).filter((c) => c.ok).length;
+        log('after retry', tries, matched, '/', layer.length, 'missingBefore', missing.length, 'anchor', JSON.stringify(a));
       }
       layerReports.push({ y, count: layer.length, matched, state: st && st.state, done: st && st.done, failed: st && st.failed });
       log('layer', y, 'matched', matched, '/', layer.length, 'state', st && st.state);

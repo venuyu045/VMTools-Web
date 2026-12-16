@@ -95,7 +95,10 @@ t('isSlabBlock / isStairBlock / directionYaw', () => {
   assert.strictEqual(isSlabBlock('stone'), false);
   assert.strictEqual(isStairBlock('oak_stairs'), true);
   assert.strictEqual(isStairBlock('oak_slab'), false);
-  assert.strictEqual(directionYaw('south'), 0);
+  // 2026-12-16 修 K1：mineflayer yaw = π − 原版 yaw → north/south 与原版相反
+  assert.strictEqual(directionYaw('north'), 0);
+  assert.strictEqual(directionYaw('south'), Math.PI);
+  assert.strictEqual(directionYaw('west'), Math.PI / 2);
   assert.strictEqual(directionYaw('east'), -Math.PI / 2);
   assert.strictEqual(directionYaw('unknown'), null);
 });

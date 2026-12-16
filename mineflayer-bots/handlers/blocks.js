@@ -134,7 +134,7 @@ function createBlockHandlers(bot) {
   //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
   //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
   //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true } = {}) {
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true, lookYaw = null, lookPitch = null } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
@@ -142,22 +142,45 @@ function createBlockHandlers(bot) {
       let refPos = pos.minus(faceVec);
       let refBlock = bot.blockAt(refPos);
 
+      // 0) 朝向控制（2026-12-16 修 K1）：printer_engine 的 resolvePlacement 会给朝向类方块
+      //    算 lookYaw（如 trapdoor/fence_gate 的 facing）。以前它把 lookYaw 传进来但本函数
+      //    不认这个参数 → _genericPlace 内部又 lookAt 目标点把它盖掉 → facing 必错。
+      //    这里按 lookYaw 转头并让 _genericPlace 的 lookAt 别覆盖（force_look_ignore=true）。
+      if (lookYaw !== null && lookYaw !== undefined) {
+        const _yb = bot.entity ? bot.entity.yaw : null;
+        try {
+          if (typeof bot.look === 'function') await bot.look(lookYaw, lookPitch === null || lookPitch === undefined ? 0 : lookPitch, true);
+        } catch (e) { /* ignore */ }
+        // 等一个 physics tick：bot.look(force=true) 只设 lastSentYaw，下一 tick 的移动包才把新 yaw 告诉
+        // 服务端；立刻发包的话服务端仍按旧朝向判定 facing（实测 trapdoor 必 south）。
+        await new Promise((r) => setTimeout(r, 250));
+        force_look_ignore = true;
+        if (process.env.VMT_PLACE_DIAG === '1') console.log(`[place-diag] lookYaw=${lookYaw} yawBefore=${_yb} yawAfter=${bot.entity && bot.entity.yaw}`);
+      }
+
       // 0. FALLING_CHECK（2026-08-15 第二批，对齐 litematica-printer）：
       //    下落方块（沙/砾石/混凝土粉末）下方无支撑时放置后立即下落错位 → 跳过并提示。
+      //    ⚠️ 2026-12-16 修 K1：原来用 targetName = 目标格「当前」方块（通常是 air）判，
+      //    永远判不出是下落方块。应看「要放的方块」= 手里的物品名。
       const targetBlock = bot.blockAt(pos);
       const targetName = (targetBlock && targetBlock.name) || '';
-      if (isFallingBlockName(targetName)) {
+      const placeName = ((bot.heldItem && bot.heldItem.name) || targetName || '').replace(/^minecraft:/, '');
+      if (isFallingBlockName(placeName)) {
         const below = bot.blockAt(pos.offset(0, -1, 0));
         const belowName = (below && below.name) || 'air';
         if (isAirLikeName(belowName) || isLiquidBlock(below)) {
-          return { success: false, error: `下落方块无支撑（${targetName} 下方为 ${belowName}），跳过` };
+          return { success: false, error: `下落方块无支撑（${placeName} 下方为 ${belowName}），跳过` };
         }
       }
 
-      // 0.5) 凭空放置（可选，默认关闭）：直接把 use_item_on 包的 location 指向目标格本身，
+      // 0.5) 凭空放置（可选）：直接把 use_item_on 包的 location 指向目标格本身，
       //     不找参考面、不垫块、不转头。仅对「普通整块」启用（下落块/楼梯/半砖等走普通路径）。
       //     服务器按自身规则判定是否落位；引擎仍会在之后 verify 读真实状态，避免假成功。
-      if (place_in_air && _isAirPlaceableSimpleBlock(targetName)) {
+      //    ⚠️ 2026-12-16 修 K1：原判 `_isAirPlaceableSimpleBlock(targetName)` 用的是目标格
+      //    「当前」方块（通常是 air）→ 永远 true → 楼梯/半砖/门 也走 AIR 路径（不看 face/
+      //    lookYaw → 朝 random）→ 12-13 起 placeInAir 默认开后楼梯精控全废（K1 根因）。
+      //    改成判「要放的方块」placeName（手里的物品名）。
+      if (place_in_air && _isAirPlaceableSimpleBlock(placeName)) {
         if (!bot.heldItem) return { success: false, error: 'No item in hand' };
         const airFaceVec = _chooseAirPlaceFace(pos);
         try {
