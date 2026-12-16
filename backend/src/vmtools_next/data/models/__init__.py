@@ -46,6 +46,8 @@ from vmtools_next.data.models.dispatch import (  # noqa: F401
     DispatchServerStatus, DispatchProbeHistory, DispatchBotAfk,
     DispatchTaskQueue, BotStatusSnapshot,
 )
+# 投影建造 2.0（2026-12-16）：3D 多层 + blockstate 投影建造任务
+from vmtools_next.data.models.projection_build import ProjectionBuildTask  # noqa: F401
 
 __all__ = [
     # warehouse
@@ -84,4 +86,6 @@ __all__ = [
     # dispatch（调度中心）
     "DispatchServerStatus", "DispatchProbeHistory", "DispatchBotAfk",
     "DispatchTaskQueue", "BotStatusSnapshot",
+    # projection_build（投影建造 2.0）
+    "ProjectionBuildTask",
 ]

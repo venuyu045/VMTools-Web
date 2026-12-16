@@ -4,7 +4,7 @@
  * 运行：node printer/schematic.test.js
  */
 const assert = require('assert');
-const { PrinterJob, normId, positionKey, isFallingBlockName, isSlabBlock, isStairBlock, directionYaw, resolvePlacement } = require('./schematic');
+const { PrinterJob, normId, positionKey, isFallingBlockName, isSlabBlock, isStairBlock, isTrapdoorBlock, isFenceGateBlock, directionYaw, resolvePlacement } = require('./schematic');
 
 const results = [];
 function t(name, fn) {
@@ -103,6 +103,65 @@ t('resolvePlacement 普通方块→AUTO 非实验', () => {
   const r = resolvePlacement('stone', null);
   assert.strictEqual(r.face, 'AUTO');
   assert.strictEqual(r.experimental, false);
+});
+
+// ── 活板门 / 栅栏门（§3.6 状态放置增强）──
+t('resolvePlacement 活板门 bottom+facing → face UP + yaw', () => {
+  const r = resolvePlacement('minecraft:oak_trapdoor', { facing: 'east', half: 'bottom' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.experimental, false);
+  assert.strictEqual(r.lookYaw, directionYaw('east'));
+  assert.strictEqual(r.lookPitch, 0);
+});
+t('resolvePlacement 活板门 top+facing → face DOWN + yaw', () => {
+  const r = resolvePlacement('oak_trapdoor', { facing: 'north', half: 'top' });
+  assert.strictEqual(r.face, 'DOWN');
+  assert.strictEqual(r.lookYaw, directionYaw('north'));
+});
+t('resolvePlacement 活板门 四向 facing → 各自 yaw', () => {
+  for (const f of ['north', 'east', 'south', 'west']) {
+    const r = resolvePlacement('oak_trapdoor', { facing: f, half: 'bottom' });
+    assert.strictEqual(r.face, 'UP');
+    assert.strictEqual(r.lookYaw, directionYaw(f));
+    assert.strictEqual(r.experimental, false);
+  }
+});
+t('resolvePlacement 活板门 无 facing → experimental', () => {
+  const r = resolvePlacement('oak_trapdoor', { half: 'bottom' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.lookYaw, null);
+  assert.strictEqual(r.experimental, true);
+});
+t('resolvePlacement 栅栏门 facing → lookYaw（无 half 时 face 仍 AUTO）', () => {
+  const r = resolvePlacement('minecraft:oak_fence_gate', { facing: 'south' });
+  assert.strictEqual(r.lookYaw, directionYaw('south'));
+  assert.strictEqual(r.experimental, false);
+  assert.strictEqual(r.face, 'AUTO');
+});
+t('resolvePlacement 栅栏门 half top/bottom → face DOWN/UP + yaw', () => {
+  const r1 = resolvePlacement('oak_fence_gate', { facing: 'west', half: 'top' });
+  assert.strictEqual(r1.face, 'DOWN');
+  assert.strictEqual(r1.lookYaw, directionYaw('west'));
+  const r2 = resolvePlacement('oak_fence_gate', { facing: 'west', half: 'bottom' });
+  assert.strictEqual(r2.face, 'UP');
+  assert.strictEqual(r2.lookYaw, directionYaw('west'));
+});
+t('resolvePlacement 栅栏门 无 facing → experimental', () => {
+  const r = resolvePlacement('oak_fence_gate', { half: 'bottom' });
+  assert.strictEqual(r.face, 'UP');
+  assert.strictEqual(r.experimental, true);
+});
+t('isTrapdoorBlock / isFenceGateBlock 判定', () => {
+  assert.strictEqual(isTrapdoorBlock('minecraft:oak_trapdoor'), true);
+  assert.strictEqual(isTrapdoorBlock('oak_door'), false);
+  assert.strictEqual(isFenceGateBlock('oak_fence_gate'), true);
+  assert.strictEqual(isFenceGateBlock('oak_fence'), false);
+});
+t('resolvePlacement 门类不误判为 trapdoor/fence_gate（保持旧行为）', () => {
+  const r = resolvePlacement('oak_door', { facing: 'north', half: 'bottom' });
+  assert.strictEqual(r.face, 'AUTO');
+  assert.strictEqual(r.lookYaw, null);
+  assert.strictEqual(r.experimental, true);
 });
 
 const failed = results.filter((x) => !x).length;

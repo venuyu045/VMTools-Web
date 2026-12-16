@@ -150,6 +150,16 @@ function isStairBlock(name) {
   return n.endsWith('_stairs');
 }
 
+/** 方块名是否活板门（*_trapdoor，如 oak_trapdoor / iron_trapdoor） */
+function isTrapdoorBlock(name) {
+  return normId(name).endsWith('_trapdoor');
+}
+
+/** 方块名是否栅栏门（*_fence_gate，如 oak_fence_gate） */
+function isFenceGateBlock(name) {
+  return normId(name).endsWith('_fence_gate');
+}
+
 /**
  * 水平朝向（facing）→ mineflayer bot.look 的 yaw（弧度）。
  * MC 约定：yaw=0 朝 +Z(south)，yaw=+90° 朝 -X(west)，yaw=180° 朝 -Z(north)，yaw=-90° 朝 +X(east)。
@@ -175,6 +185,8 @@ module.exports = {
   isFallingBlockName,
   isSlabBlock,
   isStairBlock,
+  isTrapdoorBlock,
+  isFenceGateBlock,
   directionYaw,
   resolvePlacement,
 };
@@ -187,6 +199,8 @@ module.exports = {
  *   - 柱状 axis: y→UP；x→EAST（点西邻东面）；z→SOUTH（点北邻南面）
  *   - 楼梯 *_stairs: half=bottom→UP / half=top→DOWN，并按 facing 设置 bot.look 的 yaw，
  *     使放置时玩家朝向决定楼梯 FACING（对齐 mod StairGuide 的 setSides + setLookDirection）。
+ *   - 活板门 *_trapdoor / 栅栏门 *_fence_gate: half=bottom→UP / half=top→DOWN，
+ *     且水平 facing → 设置 bot.look 的 yaw（facing 缺 → experimental=true）。
  *
  * 对其余朝向类（告示/方向方块 facing/rotation 等）仍**不假装能精确控制**：
  *   返回 face='AUTO' + experimental=true + note，引擎按 AUTO 放，若状态一直不符会按
@@ -226,6 +240,26 @@ function resolvePlacement(blockName, state) {
       res.experimental = true;
       res.note = `楼梯 half=${st.half}，facing 未给/yaw 未知，仅按点击面放置`;
     }
+    return res;
+  }
+
+  // 活板门 / 栅栏门：half 决定点击面（top→DOWN / bottom→UP），水平 facing 决定玩家朝向（yaw）
+  if (isTrapdoorBlock(n) || isFenceGateBlock(n)) {
+    if (st.half === 'top') res.face = 'DOWN';
+    else if (st.half === 'bottom') res.face = 'UP';
+    if (st.facing !== undefined && st.facing !== null) {
+      const yaw = directionYaw(st.facing);
+      if (yaw !== null) {
+        res.lookYaw = yaw;
+        res.lookPitch = 0;
+        res.experimental = false;
+        res.note = `活板门/栅栏门 half=${st.half || '?'} facing=${st.facing}：点击面 ${res.face} + bot.look(${yaw.toFixed(3)})`;
+        return res;
+      }
+    }
+    // facing 未给（或非水平朝向）：点击面可定、朝向交给当前 yaw → 标实验性
+    res.experimental = true;
+    res.note = `活板门/栅栏门 half=${st.half || '?'}，facing 未给/yaw 未知，仅按点击面放置`;
     return res;
   }
 
