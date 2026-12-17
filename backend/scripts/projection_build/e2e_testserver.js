@@ -37,7 +37,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const bot = mineflayer.createBot({
   host: '127.0.0.1', port: 25565, username: botName, auth: 'offline', version: '26.3',
 });
+const MSGS = []; bot.on('message', (m) => { try { MSGS.push(m.toString()); } catch(e){} });
 bot.on('kicked', (r) => log('KICKED', JSON.stringify(r)));
+bot.on('death', () => { try { log('DEATH pos', bot.entity.position.x.toFixed(1), bot.entity.position.y.toFixed(1), bot.entity.position.z.toFixed(1), 'health', bot.health, 'inv', (bot.inventory.items()||[]).length, 'msgs', JSON.stringify(MSGS.slice(-6))); } catch(e){} });
 bot.on('error', (e) => log('ERR', e.message));
 
 /** "minecraft:oak_stairs[facing=north,half=bottom]" → {block,state} */
@@ -76,12 +78,14 @@ function groupByY(targets) {
 
 let _spawnHandled = false;
 bot.on('spawn', async () => {
-  if (_spawnHandled) { log('extra spawn（忽略，不再重跑 setup）'); return; }
+  if (_spawnHandled) { try { log('extra spawn（忽略，不再重跑 setup）', 'health', bot.health, 'food', bot.food, 'pos', bot.entity.position.x.toFixed(1), bot.entity.position.y.toFixed(1), bot.entity.position.z.toFixed(1), 'inv', (bot.inventory.items()||[]).length); } catch(e){} return; }
   _spawnHandled = true;
   let result = { ok: false };
   try {
     await wait(1800);
     bot.chat('/op ' + botName); await wait(1200); bot.chat('/op ' + botName); await wait(800);
+    bot.chat('/gamemode creative ' + botName); await wait(500);  // 防女巫/怪打死亡丢背包（本轮实测死因：Witch using magic）
+    bot.chat('/difficulty peaceful'); await wait(300);
     const p = bot.entity.position;
     const sx = Math.floor(p.x) + 22, sy = 96, sz = Math.floor(p.z) + 22;
     log('spawn', p.x.toFixed(1), p.y.toFixed(1), p.z.toFixed(1), 'SITE', sx, sy, sz);
@@ -93,6 +97,12 @@ bot.on('spawn', async () => {
     await wait(1000);
     bot.chat(`/tp ${botName} ${sx - 1} ${sy} ${sz - 1}`);
     await wait(3000);
+
+    // 预放「支撑块」：RAW 里的 stone 目标先 setblock 好（否则按 item 分组排序会晚于 oak_log，log axis=x 取不到侧面参考）
+    for (const [rx, ry, rz, bs] of RAW) {
+      if (splitState(bs).block.replace(/^minecraft:/, '') === 'stone') bot.chat(`/setblock ${sx + rx} ${sy + ry} ${sz + rz} minecraft:stone`);
+    }
+    await wait(500);
 
     // 发料（去重）
     const items = [...new Set(RAW.map((e) => norm(splitState(e[3]).block)))];
@@ -121,11 +131,14 @@ bot.on('spawn', async () => {
     const { createPrinterHandlers } = require('../../../mineflayer-bots/handlers/printer');
     const blockHandlers = createBlockHandlers(bot);
     const inventoryHandlers = createInventoryHandlers(bot, { broadcast: () => {}, createEvent: (e, d) => ({ e, d }) });
+    const _origSel = inventoryHandlers.select_hotbar_item;
+    inventoryHandlers.select_hotbar_item = async (p) => { const r = await _origSel(p); if (!r || !r.success) log('SELFAIL', JSON.stringify(p), JSON.stringify(r)); return r; };
     // 与 printer_stairs_bench 同款：用 op /tp 作为「站位策略」的移动原语（本脚本无 pathfinder）
     let moveCount = 0;
     const mvProxy = { move_to: async ({ x, y, z }) => { moveCount++; bot.chat(`/tp ${botName} ${x + 0.5} ${y} ${z + 0.5}`); await wait(700); return { success: true }; } };
+    const EVENTS = [];
     const handlers = createPrinterHandlers(bot, { blockHandlers, inventoryHandlers, movementHandlers: mvProxy,
-      broadcast: () => {}, createEvent: (e, d) => ({ e, d }) });
+      broadcast: (ev) => { EVENTS.push(ev); }, createEvent: (e, d) => ({ e, d }) });
 
     const cfg = {
       range: 64, blocksPerTick: 2, tickIntervalMs: 150, verify: true, reconcileOnStart: false,
@@ -165,6 +178,8 @@ bot.on('spawn', async () => {
       let st = await attempt(layer, 'pb3d-layer-' + y);
       let matched = layer.map((t) => check(t)).filter((c) => c.ok).length;
       log('initial', matched, '/', layer.length, JSON.stringify(layer.map((t,i)=>({i, ok:check(t).ok, got:check(t).got, want:t.block, st:t.state}))))
+      const evcount = {}; for (const ev of EVENTS) evcount[ev.e] = (evcount[ev.e]||0)+1; log('events', JSON.stringify(evcount));
+      for (const ev of EVENTS.filter(x => /mismatch|blocked|failed|warn|missing|stalled/.test(x.e)).slice(-20)) log('EV', JSON.stringify(ev).slice(0,400));
       let tries = 0;
       const _maxRetry = Number(process.env.PB3D_MAX_RETRY || 8);
       while (matched < layer.length && tries < _maxRetry) {

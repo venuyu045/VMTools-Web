@@ -134,13 +134,20 @@ function createBlockHandlers(bot) {
   //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
   //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
   //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true, lookYaw = null, lookPitch = null } = {}) {
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true, lookYaw = null, lookPitch = null, ref_self = false } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
       let faceVec = FACE_VECTORS[face] || FACE_VECTORS.UP;
       let refPos = pos.minus(faceVec);
       let refBlock = bot.blockAt(refPos);
+      // ref_self：双半砖合并的第 2 次（2026-12-17 修 AC-02）→ 要点击「目标格里的已有半砖」的顶面。
+      //   点下方石头（原来的 refPos）不会合并，只会一直是 bottom。参考块 = 目标格自身，face=UP。
+      if (ref_self) {
+        faceVec = FACE_VECTORS.UP;
+        refPos = pos;
+        refBlock = bot.blockAt(pos);
+      }
 
       // 0) 朝向控制（2026-12-16 修 K1）：printer_engine 的 resolvePlacement 会给朝向类方块
       //    算 lookYaw（如 trapdoor/fence_gate 的 facing）。以前它把 lookYaw 传进来但本函数
@@ -199,7 +206,7 @@ function createBlockHandlers(bot) {
       //    - 参考必须「非空气非液体且不可替换」（isUsableReference，半砖/楼梯/按钮不再误当参考）
       //    - 优先「非交互方块」面（北面是箱子/工作台时不再误开 GUI，自动跳到其他面）
       const CANDIDATE_FACES = ['SOUTH', 'DOWN', 'NORTH', 'WEST', 'EAST', 'UP'];
-      if (face === 'AUTO' || !isUsableReference(refBlock)) {
+      if (!ref_self && (face === 'AUTO' || !isUsableReference(refBlock))) {
         let chosen = null;    // 首选：非交互方块面
         let fallback = null;  // 兜底：第一个可用面（可能是交互方块）
         for (const f of CANDIDATE_FACES) {
@@ -221,7 +228,7 @@ function createBlockHandlers(bot) {
         }
       }
 
-      if (!isUsableReference(refBlock)) {
+      if (!ref_self && !isUsableReference(refBlock)) {
         // 2026-08-15 修复：参考全失效可能是 chunk 未加载（传送后/跨 chunk 边界）。
         // 2026-12-13 优化：若目标所在 chunk 已加载且调用方指定 retry_wait_ms <= 0，
         // 立即跳过 1.5s 睡眠（打印机高频流水线不能为已加载区块的空参考白等 1.5s）。
@@ -235,7 +242,7 @@ function createBlockHandlers(bot) {
         if (effectiveWait > 0 && !(refChunkLoaded && retry_wait_ms === 0)) {
           await new Promise(r => setTimeout(r, effectiveWait));
           refBlock = bot.blockAt(refPos);
-          if (!isUsableReference(refBlock)) {
+          if (!ref_self && !isUsableReference(refBlock)) {
             let chosen = null;
             let fallback = null;
             for (const f of CANDIDATE_FACES) {
@@ -256,7 +263,7 @@ function createBlockHandlers(bot) {
         }
       }
 
-      if (!isUsableReference(refBlock)) {
+      if (!ref_self && !isUsableReference(refBlock)) {
         // 2026-08-15 P3 关键：地图画场景 trust_down=true —— 目标正下方是平台
         // （服务器端真实存在），但客户端 blockAt 可能读到旧 air（重连后 Via chunk
         // 数据过期）→ 参考检测误判失效。信任服务器：直接以目标下方为参考发送
@@ -292,7 +299,7 @@ function createBlockHandlers(bot) {
           refPos = new Vec3(pos.x, pos.y - 1, pos.z);
           refBlock = bot.blockAt(refPos);
           faceVec = FACE_VECTORS.UP;
-          if (!isUsableReference(refBlock)) {
+          if (!ref_self && !isUsableReference(refBlock)) {
             return { success: false, error: `垫块后仍无参考（${pos}）` };
           }
         } else {
@@ -312,7 +319,7 @@ function createBlockHandlers(bot) {
           refPos = new Vec3(pos.x, pos.y - 1, pos.z);
           refBlock = bot.blockAt(refPos);
           faceVec = FACE_VECTORS.UP;
-          if (!isUsableReference(refBlock)) {
+          if (!ref_self && !isUsableReference(refBlock)) {
             return { success: false, error: `垫块后仍无参考（${pos}）` };
           }
         }

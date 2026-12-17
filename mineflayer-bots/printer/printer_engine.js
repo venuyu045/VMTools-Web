@@ -1410,7 +1410,7 @@ class PrinterEngine {
       // 安全限速：真实服按每秒包数节流（safeMode 关闭时不生效，跑高速档）
       await this._awaitPacketSlot();
       const res = this.io.placeBlock
-        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook, place_in_air: !!this.opts.placeInAir })
+        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook, place_in_air: !!this.opts.placeInAir, ref_self: (plan.passes === 2 && pass > 0) })
         : { success: false, error: 'no placeBlock' };
       this._stats.packetsSent++;
 
