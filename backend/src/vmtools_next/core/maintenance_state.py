@@ -637,22 +637,32 @@ class MaintenanceStateMachine:
 
     async def _bg_tick(self) -> None:
         """维护期到点自动探测。"""
-        db = _session()
-        try:
-            row = self._ensure_row(db)
-            if row.state != ServerState.MAINTENANCE:
-                return
-            if row.next_probe_at is None:
-                row.next_probe_at = _now() + timedelta(seconds=int(row.probe_interval_s or DEFAULT_PROBE_INTERVAL_S))
-                db.commit()
-                return
-            nxt = row.next_probe_at
-            if nxt.tzinfo is None:
-                nxt = nxt.replace(tzinfo=timezone.utc)
-            if _now() >= nxt and not self._probing:
-                await self.probe(db=db, manual=False)
-        finally:
-            db.close()
+
+        def _load_due():
+            """同步 DB 段：读状态行并判断是否到点（由 asyncio.to_thread 调用）。"""
+            db = _session()
+            try:
+                row = self._ensure_row(db)
+                if row.state != ServerState.MAINTENANCE:
+                    return None
+                if row.next_probe_at is None:
+                    row.next_probe_at = _now() + timedelta(
+                        seconds=int(row.probe_interval_s or DEFAULT_PROBE_INTERVAL_S))
+                    db.commit()
+                    return None
+                nxt = row.next_probe_at
+                if nxt.tzinfo is None:
+                    nxt = nxt.replace(tzinfo=timezone.utc)
+                return nxt
+            finally:
+                db.close()
+
+        # 2026-12-17：同步 DB 段放线程池 + Session 读完即关，不跨 await 长期持有。
+        nxt = await asyncio.to_thread(_load_due)
+        if nxt is None:
+            return
+        if _now() >= nxt and not self._probing:
+            await self.probe(manual=False)
 
 
 # ──────────────────────────────────────────────

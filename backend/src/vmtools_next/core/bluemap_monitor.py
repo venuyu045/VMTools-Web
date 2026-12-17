@@ -475,7 +475,8 @@ class BlueMapMonitor:
         )
 
         # Save to DB for persistence across restarts
-        self._save_cache_to_db()
+        # 2026-12-17：同步 DB 写放线程池，避免事件循环线程直接查库。
+        await asyncio.to_thread(self._save_cache_to_db)
 
         # Push to clients
         await sio.emit("regions_update", {"regions": regions, "timestamp": time.time()})

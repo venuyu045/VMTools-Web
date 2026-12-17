@@ -136,33 +136,58 @@ class MineflayerSessionPool:
                 logger.error("Health check error: %s", e)
 
     @staticmethod
+    def _sync_bot_status_sync(bot_id: str, status: str) -> None:
+        """同步 DB 段：更新 mcc_bots.status（由 asyncio.to_thread 调用）。"""
+        from vmtools_next.data.db import get_session_factory
+        from vmtools_next.data.models.logistics import MccBotModel
+
+        Session = get_session_factory()
+        db = Session()
+        try:
+            bot = db.query(MccBotModel).filter(
+                MccBotModel.bot_id == bot_id).first()
+            if bot:
+                bot.status = status
+                db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
     async def _sync_bot_status(bot_id: str, status: str) -> None:
         """Sync a bot's status to the mcc_bots row + broadcast Socket.IO event."""
         try:
-            from vmtools_next.data.db import get_session_factory, sio
-            from vmtools_next.data.models.logistics import MccBotModel
-            Session = get_session_factory()
-            db = Session()
-            try:
-                bot = db.query(MccBotModel).filter(
-                    MccBotModel.bot_id == bot_id).first()
-                if bot:
-                    bot.status = status
-                    db.commit()
-            finally:
-                db.close()
+            from vmtools_next.data.db import sio
+
+            # 2026-12-17：同步 DB 段放进线程池，避免 async 函数在事件循环线程里直接查库。
+            await asyncio.to_thread(
+                MineflayerSessionPool._sync_bot_status_sync, bot_id, status)
             await sio.emit("bot_status_update", {"bot_id": bot_id, "status": status})
             # 2026-12-11：离线/错误 → 同步 bot_status_snapshot（避免快照 online 长期陈旧）
             if status != "online":
                 try:
                     from vmtools_next.core import bot_status_store
 
-                    p = bot_status_store.record_status(bot_id, {"connected": False})
+                    p = await asyncio.to_thread(
+                        bot_status_store.record_status, bot_id, {"connected": False})
                     await bot_status_store.emit_bot_status(p)
                 except Exception as _e:
                     logger.debug("record offline snapshot failed for %s: %s", bot_id, _e)
         except Exception as e:
             logger.warning("Failed to sync bot status for %s: %s", bot_id, e)
+
+    @staticmethod
+    def _load_combat_config_sync(bot_id: str):
+        """同步 DB 段：读 mcc_bots.combat_config（由 asyncio.to_thread 调用）。"""
+        from vmtools_next.data.db import get_session_factory
+        from vmtools_next.data.models.logistics import MccBotModel
+
+        with get_session_factory()() as db:
+            row = db.query(MccBotModel).filter(
+                MccBotModel.bot_id == bot_id,
+            ).first()
+            if not row or not row.combat_config:
+                return None
+            return row.combat_config
 
     @staticmethod
     async def _restore_combat_config(bot_id: str) -> None:
@@ -176,15 +201,13 @@ class MineflayerSessionPool:
         try:
             # 从当前会话池取 client（本方法挂在池内，直接拿）
             import json as _json
-            from vmtools_next.data.db import get_session_factory
-            from vmtools_next.data.models.logistics import MccBotModel
-            with get_session_factory()() as db:
-                row = db.query(MccBotModel).filter(
-                    MccBotModel.bot_id == bot_id,
-                ).first()
-                if not row or not row.combat_config:
-                    return
-                cfg = _json.loads(row.combat_config)
+
+            # 2026-12-17：同步 DB 段放进线程池，避免 async 函数在事件循环线程里直接查库。
+            combat_config = await asyncio.to_thread(
+                MineflayerSessionPool._load_combat_config_sync, bot_id)
+            if not combat_config:
+                return
+            cfg = _json.loads(combat_config)
             if not isinstance(cfg, dict) or not cfg.get("enabled"):
                 return
             mode = cfg.get("mode")
@@ -234,6 +257,33 @@ class MineflayerSessionPool:
             logger.warning("Restore combat config failed for %s: %s", bot_id, e)
 
     @staticmethod
+    def _persist_bot_state_sync(
+        bot_id: str, health: float | None, food: int | None, location: dict | None,
+    ) -> None:
+        """同步 DB 段：写 mcc_bots 实时状态（由 asyncio.to_thread 调用）。"""
+        import json as _json
+        from vmtools_next.data.db import get_session_factory
+        from vmtools_next.data.models.logistics import MccBotModel
+
+        Session = get_session_factory()
+        db = Session()
+        try:
+            bot = db.query(MccBotModel).filter(MccBotModel.bot_id == bot_id).first()
+            if bot:
+                bot.status = "online"
+                if health is not None:
+                    bot.current_health = health
+                if food is not None:
+                    bot.current_food = food
+                if location is not None:
+                    bot.current_location = _json.dumps(location, ensure_ascii=False)
+                db.commit()
+        except Exception as e:
+            logger.warning("Persist MF bot state failed for %s: %s", bot_id, e)
+        finally:
+            db.close()
+
+    @staticmethod
     async def _persist_bot_state(bot_id: str, status: dict) -> None:
         """把 mineflayer status 推送（坐标/血量/饱食度）写入 DB 并广播 Socket.IO。
 
@@ -242,7 +292,6 @@ class MineflayerSessionPool:
         """
         if not isinstance(status, dict) or not status.get("connected"):
             return
-        import json as _json
 
         health: float | None = None
         food: int | None = None
@@ -271,26 +320,11 @@ class MineflayerSessionPool:
             except (TypeError, ValueError):
                 location = None
 
-        from vmtools_next.data.db import get_session_factory, sio
-        from vmtools_next.data.models.logistics import MccBotModel
-
-        Session = get_session_factory()
-        db = Session()
-        try:
-            bot = db.query(MccBotModel).filter(MccBotModel.bot_id == bot_id).first()
-            if bot:
-                bot.status = "online"
-                if health is not None:
-                    bot.current_health = health
-                if food is not None:
-                    bot.current_food = food
-                if location is not None:
-                    bot.current_location = _json.dumps(location, ensure_ascii=False)
-                db.commit()
-        except Exception as e:
-            logger.warning("Persist MF bot state failed for %s: %s", bot_id, e)
-        finally:
-            db.close()
+        # 2026-12-17：同步 DB 段放进线程池，避免 async 函数在事件循环线程里直接查库。
+        await asyncio.to_thread(
+            MineflayerSessionPool._persist_bot_state_sync,
+            bot_id, health, food, location,
+        )
 
         # 2026-12-11 契约二.5 / 四.1：落 bot_status_snapshot 并 emit 统一 bot_status_update
         # （载荷含 region_label/action/inventory，并追加旧字段保持状态页兼容）。

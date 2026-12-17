@@ -84,6 +84,32 @@ class MccSessionPool:
     def get_bot_status(self, bot_id: str) -> dict:
         return self._bot_status.get(bot_id, {"status": "offline"})
 
+    @staticmethod
+    def _persist_bot_state_sync(
+        bot_id: str, status: str, health, food, location,
+    ) -> None:
+        """同步 DB 段：写 mcc_bots 实时状态（由 asyncio.to_thread 调用）。"""
+        from vmtools_next.data.db import get_session_factory
+        from vmtools_next.data.models.logistics import MccBotModel
+
+        Session = get_session_factory()
+        db = Session()
+        try:
+            bot = db.query(MccBotModel).filter(MccBotModel.bot_id == bot_id).first()
+            if bot:
+                bot.status = status
+                if health is not None:
+                    bot.current_health = float(health)
+                if food is not None:
+                    bot.current_food = int(food)
+                if location is not None:
+                    bot.current_location = json.dumps(location, ensure_ascii=False)
+                db.commit()
+        except Exception as e:
+            logger.warning("Persist bot state failed for %s: %s", bot_id, e)
+        finally:
+            db.close()
+
     async def _persist_bot_state(self, bot_id: str, status: str, pstate: dict | None = None) -> None:
         """Write bot realtime state (status/health/food/position) to DB and push to clients."""
         health: float | None = None
@@ -107,26 +133,13 @@ class MccSessionPool:
                 except (TypeError, ValueError):
                     location = None
 
-        from vmtools_next.data.db import get_session_factory, sio
-        from vmtools_next.data.models.logistics import MccBotModel
+        from vmtools_next.data.db import sio
 
-        Session = get_session_factory()
-        db = Session()
-        try:
-            bot = db.query(MccBotModel).filter(MccBotModel.bot_id == bot_id).first()
-            if bot:
-                bot.status = status
-                if health is not None:
-                    bot.current_health = float(health)
-                if food is not None:
-                    bot.current_food = int(food)
-                if location is not None:
-                    bot.current_location = json.dumps(location, ensure_ascii=False)
-                db.commit()
-        except Exception as e:
-            logger.warning("Persist bot state failed for %s: %s", bot_id, e)
-        finally:
-            db.close()
+        # 2026-12-17：同步 DB 段放进线程池，避免 async 函数在事件循环线程里直接查库。
+        await asyncio.to_thread(
+            MccSessionPool._persist_bot_state_sync,
+            bot_id, status, health, food, location,
+        )
 
         payload: dict = {"bot_id": bot_id, "status": status}
         if health is not None:

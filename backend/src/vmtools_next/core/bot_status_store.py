@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -307,7 +308,18 @@ async def emit_bot_status(payload: dict) -> None:
 
 
 async def record_and_emit(bot_id: str, status: dict, db=None) -> dict:
-    """record_status + emit（WS 接收侧调用入口）。"""
-    payload = record_status(bot_id, status, db=db)
+    """record_status + emit（WS 接收侧调用入口）。
+
+    ``record_status`` 是同步 DB 调用，放进线程池执行，避免在事件循环线程
+    里直接查库（连接池耗尽时 checkout() 会把整个事件循环钉死）。
+
+    调用方传入的 ``db`` Session 属于调用线程的会话，不能跨线程复用；此时
+    沿原同步路径执行（该调用方通常已在同一事务上下文内），否则 db=None
+    让 record_status 自取自关。
+    """
+    if db is None:
+        payload = await asyncio.to_thread(record_status, bot_id, status)
+    else:
+        payload = record_status(bot_id, status, db=db)
     await emit_bot_status(payload)
     return payload
