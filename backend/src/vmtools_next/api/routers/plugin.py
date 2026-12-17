@@ -77,7 +77,7 @@ def _list_villager_trade_bot_ids(pm, plugin) -> list[str]:
     """枚举 villager_trade 状态接口要返回的 bot id。
 
     = 全部 mineflayer bot（``PluginManager._list_mf_bot_ids``）∪ 插件运行态里已有
-    记录的 bot（``_tasks`` / ``_last_result`` / ``_total_bought`` 的 key）。
+    记录的 bot（``_tasks`` / ``_last_result`` / ``_total_bought`` / ``_total_dropped`` 的 key）。
     """
     ids: set[str] = set()
     try:
@@ -86,7 +86,7 @@ def _list_villager_trade_bot_ids(pm, plugin) -> list[str]:
             ids.update(str(b) for b in (lister() or []) if b)
     except Exception:
         pass
-    for attr in ("_tasks", "_last_result", "_total_bought"):
+    for attr in ("_tasks", "_last_result", "_total_bought", "_total_dropped"):
         state = getattr(plugin, attr, None)
         if isinstance(state, dict):
             ids.update(str(k) for k in state.keys() if k)
@@ -101,7 +101,7 @@ def get_villager_trade_status(
 ):
     """村民自动交易（villager_trade）运行状态，只读（2026-12-15）。
 
-    - ``?bot_id=xxx`` → 返回该 bot 的 ``{bot_id, running, last_result, total_bought}``
+    - ``?bot_id=xxx`` → 返回该 bot 的 ``{bot_id, running, last_result, total_bought, total_dropped}``
       （即插件 ``get_state(bot_id)`` 的返回值）；
     - 不带 ``bot_id``（或 ``?all=true``）→ 返回 ``{bot_id: state}`` 字典（全部 MF bot）。
     """

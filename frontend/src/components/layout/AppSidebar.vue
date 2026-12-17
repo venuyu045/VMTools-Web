@@ -44,6 +44,33 @@
                 <span class="nav-dot"></span>
                 <span class="nav-label">{{ item.label }}</span>
               </router-link>
+
+              <!-- 二级子抽屉：点击标题开合（▸/▾，aria-expanded），默认折叠 -->
+              <div v-for="sg in group.subGroups" :key="sg.key" class="nav-subgroup">
+                <button
+                  class="nav-subgroup-title-btn"
+                  :aria-expanded="subExpanded[sg.key] === true"
+                  @click="toggleSubGroup(sg)"
+                >
+                  <span class="subgroup-arrow">{{ subExpanded[sg.key] ? '▾' : '▸' }}</span>
+                  <span class="subgroup-title">{{ sg.title }}</span>
+                </button>
+                <div v-show="subExpanded[sg.key]" class="subgroup-items">
+                  <router-link
+                    v-for="item in sg.items"
+                    :key="item.path"
+                    :to="item.path"
+                    class="nav-item nav-subitem"
+                    :class="{ active: isActive(item) }"
+                    :title="item.label"
+                    :aria-current="isActive(item) ? 'page' : undefined"
+                    @click="onNavClick"
+                  >
+                    <span class="nav-dot"></span>
+                    <span class="nav-label">{{ item.label }}</span>
+                  </router-link>
+                </div>
+              </div>
             </div>
           </template>
           <template v-else>
@@ -59,6 +86,21 @@
             >
               <span class="nav-dot"></span>
             </router-link>
+            <!-- 窄栏（collapsed）时子抽屉压平为圆点入口，不丢这 5 个入口 -->
+            <template v-for="sg in group.subGroups" :key="sg.key">
+              <router-link
+                v-for="item in sg.items"
+                :key="item.path"
+                :to="item.path"
+                class="nav-item"
+                :class="{ active: isActive(item) }"
+                :title="item.label"
+                :aria-current="isActive(item) ? 'page' : undefined"
+                @click="onNavClick"
+              >
+                <span class="nav-dot"></span>
+              </router-link>
+            </template>
           </template>
         </div>
       </template>
@@ -72,7 +114,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useBotStore } from '@/stores/bot'
@@ -89,9 +131,19 @@ interface NavItem {
   guestHidden?: boolean
 }
 
+/** 分组内的二级子抽屉（如「管理」分组里的「建造与物流」），默认折叠、可点击开合 */
+interface NavSubGroup {
+  /** 唯一标识，同时作为子抽屉展开状态在 localStorage 中的字段名 */
+  key: string
+  title: string
+  items: NavItem[]
+}
+
 interface NavGroup {
   title: string
   items: NavItem[]
+  /** 可选：分组内的二级子抽屉（渲染在该分组顶层 items 之后） */
+  subGroups?: NavSubGroup[]
   /** 登录用户可展开该分组所需的最低权限等级（等级 ≥ 该值才可展开） */
   expandMinRank: MinRole
   /** 访客（未登录）是否显示该分组 */
@@ -104,6 +156,8 @@ interface NavGroup {
 interface VisibleGroup extends NavGroup {
   visible: boolean
   expandable: boolean
+  /** 已按权限/访客规则过滤过的二级子抽屉 */
+  subGroups: NavSubGroup[]
 }
 
 /** 锁定分组点击提示语（未解锁区域） */
@@ -111,6 +165,9 @@ const LOCKED_HINT = '前面的区域以后再来探索吧'
 
 /** localStorage key：分组折叠状态 */
 const GROUP_STATE_KEY = 'vmtools-sidebar-group-collapsed'
+
+/** localStorage key：二级子抽屉展开状态（新 key，与分组折叠状态互不影响） */
+const SUBGROUP_STATE_KEY = 'vmtools-sidebar-subgroup-expanded'
 
 const props = defineProps<{
   collapsed?: boolean
@@ -144,7 +201,7 @@ function onNavClick() {
 /**
  * 侧边栏导航（抽屉式，分组可折叠）
  * - 用户(1)：仪表盘、玩家列表、妙妙工具、MCC/MF 状态、仓库状态
- * - 管理员(2)：+ 调度中心、MCC 管理、MF 管理、上下线提醒、仓库管理、地图画建造、自动交易、物流管理、系统监控
+ * - 管理员(2)：+ 调度中心、任务管理、MCC 管理、MF 管理、上下线提醒、仓库管理、系统监控；「建造与物流」子抽屉（地图画建造/投影建造/自动交易/打印任务/物流管理）
  * - 站点管理员(3)：全部 + 成员管理、系统配置、插件管理
  *
  * 可见性规则（2026-08-12 权限可见性改造）：
@@ -191,12 +248,21 @@ const navGroups: NavGroup[] = [
       { path: '/mf-instances', label: 'MF 管理', minRole: 2 },
       { path: '/player-alerts', label: '上下线提醒', minRole: 2 },
       { path: '/warehouses', label: '仓库管理', minRole: 2 },
-      { path: '/map-art-tasks', label: '地图画建造', minRole: 2 },
-      { path: '/projection-build', label: '投影建造', minRole: 2 },
-      { path: '/auto-trade', label: '自动交易', minRole: 2 },
-      { path: '/printer', label: '打印任务', minRole: 2 },
-      { path: '/logistics/waypoints', label: '物流管理', minRole: 2 },
       { path: '/monitor', label: '系统监控', minRole: 2 },
+    ],
+    // 二级子抽屉「建造与物流」：原「管理」顶层 5 项收拢至此
+    subGroups: [
+      {
+        key: 'build-logistics',
+        title: '建造与物流',
+        items: [
+          { path: '/map-art-tasks', label: '地图画建造', minRole: 2 },
+          { path: '/projection-build', label: '投影建造', minRole: 2 },
+          { path: '/auto-trade', label: '自动交易', minRole: 2 },
+          { path: '/printer', label: '打印任务', minRole: 2 },
+          { path: '/logistics/waypoints', label: '物流管理', minRole: 2 },
+        ],
+      },
     ],
   },
   {
@@ -221,14 +287,16 @@ const navGroups: NavGroup[] = [
 const visibleGroups = computed<VisibleGroup[]>(() => {
   const loggedIn = authStore.isLoggedIn
   const rank = authStore.roleRank
+  const filterItems = (items: NavItem[]): NavItem[] =>
+    loggedIn ? items.filter(item => item.minRole <= rank) : items.filter(item => !item.guestHidden)
   return navGroups
     .map(group => {
       const visible = loggedIn ? true : (group.guestVisible ?? false)
       const expandable = loggedIn ? rank >= group.expandMinRank : (group.guestExpandable ?? false)
-      const items = loggedIn
-        ? group.items.filter(item => item.minRole <= rank)
-        : group.items.filter(item => !item.guestHidden)
-      return { ...group, visible, expandable, items }
+      const items = filterItems(group.items)
+      // 二级子抽屉的子项沿用同一套权限/访客过滤逻辑
+      const subGroups = (group.subGroups ?? []).map(sg => ({ ...sg, items: filterItems(sg.items) }))
+      return { ...group, visible, expandable, items, subGroups }
     })
     .filter(group => group.visible)
 })
@@ -265,6 +333,49 @@ function toggleGroup(group: VisibleGroup) {
 }
 
 loadGroupState()
+
+/** 二级子抽屉展开状态（默认折叠，localStorage 持久化；当前路由命中子项时自动展开） */
+const subExpanded = reactive<Record<string, boolean>>({})
+
+function loadSubGroupState() {
+  try {
+    const raw = localStorage.getItem(SUBGROUP_STATE_KEY)
+    if (raw) {
+      const saved: Record<string, boolean> = JSON.parse(raw)
+      for (const g of navGroups) {
+        for (const sg of g.subGroups ?? []) {
+          if (typeof saved[sg.key] === 'boolean') subExpanded[sg.key] = saved[sg.key]
+        }
+      }
+    }
+  } catch { /* 忽略损坏的状态 */ }
+  for (const g of navGroups) {
+    for (const sg of g.subGroups ?? []) {
+      if (subExpanded[sg.key] === undefined) subExpanded[sg.key] = false // 默认折叠
+    }
+  }
+}
+
+/** 当前路由命中子抽屉内子项时，自动展开该子抽屉（保持高亮项可见） */
+function syncSubGroupWithRoute() {
+  for (const g of navGroups) {
+    for (const sg of g.subGroups ?? []) {
+      if (sg.items.some(item => isActive(item))) subExpanded[sg.key] = true
+    }
+  }
+}
+
+function toggleSubGroup(sg: NavSubGroup) {
+  if (props.collapsed) return // 整栏收起时不响应子抽屉折叠
+  subExpanded[sg.key] = !subExpanded[sg.key]
+  try {
+    localStorage.setItem(SUBGROUP_STATE_KEY, JSON.stringify({ ...subExpanded }))
+  } catch { /* 忽略 */ }
+}
+
+loadSubGroupState()
+syncSubGroupWithRoute()
+watch(() => route.path, syncSubGroupWithRoute)
 
 function isActive(item: { path: string }): boolean {
   const detailOf = (base: string): boolean =>
@@ -446,6 +557,63 @@ function isActive(item: { path: string }): boolean {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* ---- 二级子抽屉（管理分组内，如「建造与物流」） ---- */
+.nav-subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-subgroup-title-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 14px 6px 22px;
+  background: none;
+  border: none;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  min-height: 36px;
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+.nav-subgroup-title-btn:hover {
+  color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.subgroup-arrow {
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.nav-subgroup-title-btn:hover .subgroup-arrow {
+  color: var(--accent);
+}
+
+.subgroup-title {
+  white-space: nowrap;
+}
+
+.subgroup-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 子抽屉内条目稍作缩进，体现二级层级（collapsed 窄栏时 .sidebar.collapsed .nav-item 覆写为居中） */
+.nav-item.nav-subitem {
+  padding-left: 22px;
 }
 
 .nav-item {

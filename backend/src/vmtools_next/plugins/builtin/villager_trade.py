@@ -21,7 +21,7 @@ Python 端原样 pass-through 记录）。
      "auto_mount": true, "mount_radius": 3.0,
      "cooldown_ms": 200, "count_cap": null, "daily_once": false,
      "max_price": null, "open_timeout_ms": 2500, "burst_timeout_ms": 1000,
-     "verbose": false}
+     "auto_drop": false, "verbose": false}
 
 ``scan_interval_ms`` 默认 20ms：Phase0 实测矿车位置包一步 2–5 格大跳、扫描窗口只有
 ~150–300ms，50ms 轮询「会漏」，≤20ms 才稳。
@@ -118,6 +118,11 @@ CONFIG_SCHEMA: dict = {
             "type": "integer", "title": "交易阶段超时（毫秒）",
             "description": "clamp 100–60000（默认 1000；Phase0 建议 800–1200）",
             "default": 1000, "minimum": 100, "maximum": 60000,
+        },
+        "auto_drop": {
+            "type": "boolean", "title": "交易后自动丢出青金石",
+            "description": "每次交易买到后把背包里的目标物品整批丢出（默认关）",
+            "default": False,
         },
         "verbose": {
             "type": "boolean", "title": "详细日志", "default": False,
@@ -274,6 +279,7 @@ class Plugin(IPlugin):
         "max_price": None,          # 全局单件价格上限（None=不限；targets 的 max_price 优先）
         "open_timeout_ms": 2500,    # Node 端 openVillager 开窗超时（毫秒）
         "burst_timeout_ms": 1000,   # Node 端 trade() 交易阶段超时（Phase0 建议 800–1200 / Node 默认 1000）
+        "auto_drop": False,         # 交易后自动丢出青金石（默认关；配套自动收集装置）
         "verbose": False,           # 打更详细的 debug 日志
     }
 
@@ -293,12 +299,14 @@ class Plugin(IPlugin):
         self._max_price: Optional[float] = None
         self._open_timeout_ms = 2500
         self._burst_timeout_ms = 1000
+        self._auto_drop = False
         self._verbose = False
 
         # —— 运行时状态 ——
         self._tasks: dict[str, asyncio.Task] = {}
         self._last_result: dict[str, dict] = {}
         self._total_bought: dict[str, int] = {}
+        self._total_dropped: dict[str, int] = {}
         # daily_once 的「今天已交易村民」记录（按 bot）
         self._daily_day: dict[str, str] = {}
         self._daily_traded: dict[str, set[str]] = {}
@@ -322,14 +330,15 @@ class Plugin(IPlugin):
         self._max_price = _as_optional_float(cfg.get("max_price"))
         self._open_timeout_ms = _as_int(cfg.get("open_timeout_ms"), 2500, 100, 60000)
         self._burst_timeout_ms = _as_int(cfg.get("burst_timeout_ms"), 1000, 100, 60000)
+        self._auto_drop = _truthy(cfg.get("auto_drop", False))
         self._verbose = _truthy(cfg.get("verbose", False))
         logger.info(
             "villager_trade config applied (targets={} radius={} interval={}ms auto_mount={} "
             "mount_radius={} cooldown={}ms count_cap={} daily_once={} max_price={} "
-            "open_timeout_ms={} burst_timeout_ms={})",
+            "open_timeout_ms={} burst_timeout_ms={} auto_drop={})",
             self._targets, self._scan_radius, self._scan_interval_ms, self._auto_mount,
             self._mount_radius, self._cooldown_ms, self._count_cap, self._daily_once,
-            self._max_price, self._open_timeout_ms, self._burst_timeout_ms,
+            self._max_price, self._open_timeout_ms, self._burst_timeout_ms, self._auto_drop,
         )
 
     async def start(self) -> None:
@@ -482,6 +491,7 @@ class Plugin(IPlugin):
                 radius=self._scan_radius,
                 open_timeout_ms=self._open_timeout_ms,
                 burst_timeout_ms=self._burst_timeout_ms,
+                auto_drop=self._auto_drop,
                 timeout=ws_timeout_s,
             )
         except asyncio.CancelledError:
@@ -516,7 +526,7 @@ class Plugin(IPlugin):
     # ── 状态记录 / 查询 ──
 
     def _record_result(self, bot_id: str, result: dict, villager_id: Any = None) -> None:
-        """写 last_result（§4.5 字段）并累计 total_bought。"""
+        """写 last_result（§4.5 字段）并累计 total_bought / total_dropped。"""
         # 低-2：与 Node record() 同口径，非终态不写 last_result（不能把上一笔成功记录盖掉）。
         if isinstance(result, dict) and result.get("reason") in _NON_TERMINAL_REASONS:
             return
@@ -524,12 +534,17 @@ class Plugin(IPlugin):
             bought = int(result.get("bought") or 0)
         except (TypeError, ValueError):
             bought = 0
+        try:
+            dropped = int(result.get("dropped") or 0)
+        except (TypeError, ValueError):
+            dropped = 0
         rec = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "villager_id": result.get("villager_id") or villager_id,
             "trade_index": result.get("trade_index"),
             "price": result.get("price"),
             "bought": bought,
+            "dropped": dropped,
             "emerald_before": result.get("emerald_before"),
             "emerald_after": result.get("emerald_after"),
             "uses_before": result.get("uses_before"),
@@ -539,24 +554,34 @@ class Plugin(IPlugin):
         }
         if result.get("error") is not None:
             rec["error"] = result["error"]
+        if result.get("drop_error") is not None:
+            rec["drop_error"] = result["drop_error"]
         self._last_result[bot_id] = rec
         if bought > 0:
             self._total_bought[bot_id] = self._total_bought.get(bot_id, 0) + bought
+        if dropped > 0:
+            self._total_dropped[bot_id] = self._total_dropped.get(bot_id, 0) + dropped
         if self._verbose or bought > 0:
             logger.info(
-                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
-                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
+                "villager_trade {} 结果: reason={} bought={} dropped={} total_bought={} "
+                "total_dropped={} error={}",
+                bot_id, rec["reason"], bought, dropped, self._total_bought.get(bot_id, 0),
+                self._total_dropped.get(bot_id, 0), rec.get("error") or "-",
             )
         elif rec.get("error") is not None or not rec["ok"]:
             # L-5：失败（含异常文本）默认 INFO，不再只 debug 看不见
             logger.info(
-                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
-                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
+                "villager_trade {} 结果: reason={} bought={} dropped={} total_bought={} "
+                "total_dropped={} error={}",
+                bot_id, rec["reason"], bought, dropped, self._total_bought.get(bot_id, 0),
+                self._total_dropped.get(bot_id, 0), rec.get("error") or "-",
             )
         else:
             logger.debug(
-                "villager_trade {} 结果: reason={} bought={} total_bought={} error={}",
-                bot_id, rec["reason"], bought, self._total_bought.get(bot_id, 0), rec.get("error") or "-",
+                "villager_trade {} 结果: reason={} bought={} dropped={} total_bought={} "
+                "total_dropped={} error={}",
+                bot_id, rec["reason"], bought, dropped, self._total_bought.get(bot_id, 0),
+                self._total_dropped.get(bot_id, 0), rec.get("error") or "-",
             )
 
     def _daily_traded_set(self, bot_id: str) -> set[str]:
@@ -569,13 +594,14 @@ class Plugin(IPlugin):
         return self._daily_traded.setdefault(bot_id, set())
 
     def get_state(self, bot_id: str) -> dict:
-        """状态查询（供接口/前端）：最近结果 + 累计买入 + loop 是否在跑。"""
+        """状态查询（供接口/前端）：最近结果 + 累计买入/丢出 + loop 是否在跑。"""
         task = self._tasks.get(bot_id)
         return {
             "bot_id": bot_id,
             "running": bool(task is not None and not task.done()),
             "last_result": self._last_result.get(bot_id),
             "total_bought": self._total_bought.get(bot_id, 0),
+            "total_dropped": self._total_dropped.get(bot_id, 0),
         }
 
     def get_last_result(self, bot_id: str) -> Optional[dict]:
@@ -585,3 +611,7 @@ class Plugin(IPlugin):
     def get_total_bought(self, bot_id: str) -> int:
         """该 bot 累计买入数量。"""
         return self._total_bought.get(bot_id, 0)
+
+    def get_total_dropped(self, bot_id: str) -> int:
+        """该 bot 累计丢出数量（auto_drop）。"""
+        return self._total_dropped.get(bot_id, 0)

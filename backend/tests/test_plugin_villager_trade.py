@@ -58,11 +58,11 @@ class FakeClient:
 
     async def villager_trade_burst(self, targets=None, max_price=None, count_cap=None,
                                    dry_run=False, radius=None, open_timeout_ms=None,
-                                   burst_timeout_ms=None, timeout=None):
+                                   burst_timeout_ms=None, auto_drop=False, timeout=None):
         self.burst_calls.append({
             "targets": targets, "max_price": max_price, "count_cap": count_cap,
             "dry_run": dry_run, "radius": radius, "open_timeout_ms": open_timeout_ms,
-            "burst_timeout_ms": burst_timeout_ms, "timeout": timeout,
+            "burst_timeout_ms": burst_timeout_ms, "auto_drop": auto_drop, "timeout": timeout,
         })
         if self.burst_error is not None:
             raise self.burst_error
@@ -71,7 +71,7 @@ class FakeClient:
     async def villager_trade_state(self):
         self.state_calls += 1
         return {"ok": True, "in_vehicle": self.in_vehicle,
-                "last_result": None, "total_bought": 0}
+                "last_result": None, "total_bought": 0, "total_dropped": 0}
 
 
 class FakePool:
@@ -113,6 +113,7 @@ def test_plugin_metadata_and_default_config():
     assert cfg["daily_once"] is False
     assert cfg["open_timeout_ms"] == 2500
     assert cfg["burst_timeout_ms"] == 1000
+    assert cfg["auto_drop"] is False
 
 
 # ── 2) targets 规整（去 minecraft: 前缀；筛选/算术在 Node 侧，Python 只透传）──
@@ -213,6 +214,7 @@ async def test_tick_normal_burst_flow_call_args():
     assert call["radius"] == 2.5
     assert call["open_timeout_ms"] == 2500
     assert call["burst_timeout_ms"] == 1000
+    assert call["auto_drop"] is False   # 默认关
     # WS 等待超时 = (open + burst)/1000 + 5 = 8.5s（不能比 open 阶段还短）
     assert call["timeout"] == 8.5
 
@@ -230,6 +232,7 @@ async def test_tick_normal_burst_flow_call_args():
     assert plugin.get_total_bought(BOT_ID) == 5
     state = plugin.get_state(BOT_ID)
     assert state["total_bought"] == 5 and state["last_result"] is lr
+    assert state["total_dropped"] == 0
     assert state["running"] is False
 
     # 再来一轮 → total_bought 累计
@@ -481,11 +484,13 @@ def test_apply_config_defaults_and_clamps():
     assert p._daily_once is False
     assert p._open_timeout_ms == 2500
     assert p._burst_timeout_ms == 1000
+    assert p._auto_drop is False
 
     p.apply_config({
         "auto_mount": "false", "scan_radius": 99, "scan_interval_ms": 1,
         "count_cap": "5", "daily_once": "yes",
         "open_timeout_ms": 800, "burst_timeout_ms": 1200,
+        "auto_drop": "yes",
     })
     assert p._auto_mount is False           # 字符串 "false" 要判 False
     assert p._scan_radius == 8.0            # clamp 上限
@@ -494,6 +499,7 @@ def test_apply_config_defaults_and_clamps():
     assert p._daily_once is True
     assert p._open_timeout_ms == 800
     assert p._burst_timeout_ms == 1200
+    assert p._auto_drop is True
 
     p.apply_config({"count_cap": "abc"})
     assert p._count_cap is None
@@ -566,6 +572,7 @@ async def test_mineflayer_client_villager_wrappers():
         targets=[{"item": "lapis_lazuli", "max_price": 4}],
         max_price=5, count_cap=3, dry_run=True,
         radius=2.5, open_timeout_ms=2500, burst_timeout_ms=3000,
+        auto_drop=True,
     )
     await c.villager_trade_state()
 
@@ -576,10 +583,11 @@ async def test_mineflayer_client_villager_wrappers():
         "targets": [{"item": "lapis_lazuli", "max_price": 4}],
         "max_price": 5, "count_cap": 3, "dry_run": True,
         "radius": 2.5, "open_timeout_ms": 2500, "burst_timeout_ms": 3000,
+        "auto_drop": True,
     }
     assert calls[3][0] == "villager_trade_state" and calls[3][1] == {}
 
-    # 可选 kwargs 不传 → 不进 params（保持旧行为）
+    # 可选 kwargs 不传 → 不进 params（保持旧行为；auto_drop 默认 False 不发送）
     await c.villager_trade_burst()
     assert calls[4][1] == {}
 
@@ -603,6 +611,8 @@ def test_config_schema_covers_default_config_and_clamp_bounds():
     assert (props["burst_timeout_ms"]["minimum"], props["burst_timeout_ms"]["maximum"]) == (100, 60000)
     assert props["auto_mount"]["type"] == "boolean"
     assert props["daily_once"]["type"] == "boolean"
+    assert props["auto_drop"]["type"] == "boolean"
+    assert props["auto_drop"]["title"] == "交易后自动丢出青金石"
     assert "targets" in props and props["targets"]["type"] == "array"
 
 
@@ -730,3 +740,60 @@ def test_daily_traded_set_uses_utc_date(monkeypatch):
     s = p._daily_traded_set("b1")
     assert isinstance(s, set)
     assert p._daily_day["b1"] == "2026-12-15"
+
+
+# ── 14) auto_drop（待办 5：交易后自动丢出青金石）─────────────────
+
+
+def test_auto_drop_config_schema_and_apply_config():
+    """auto_drop 配置：默认 False；schema title 固定；_truthy 字符串解析。"""
+    assert Plugin.default_config["auto_drop"] is False
+    prop = Plugin.config_schema["properties"]["auto_drop"]
+    assert prop["type"] == "boolean"
+    assert prop["title"] == "交易后自动丢出青金石"
+    p = Plugin()
+    p.apply_config({})
+    assert p._auto_drop is False
+    p.apply_config({"auto_drop": "true"})
+    assert p._auto_drop is True
+    p.apply_config({"auto_drop": "false"})
+    assert p._auto_drop is False
+
+
+@pytest.mark.asyncio
+async def test_tick_passes_auto_drop_to_node_and_records_dropped():
+    """auto_drop=True 要透传给 client.villager_trade_burst，并记 last_result.dropped / total_dropped。"""
+    client = FakeClient(
+        scan={"found": True, "villager": {"id": 42, "distance": 1.0, "position": {}}},
+        burst={"ok": True, "reason": "OK", "bought": 5, "dropped": 5},
+        in_vehicle=True,
+    )
+    plugin = await _make_plugin(client, auto_drop=True, cooldown_ms=0)
+    await plugin._tick(BOT_ID)
+    assert client.burst_calls[0]["auto_drop"] is True
+    lr = plugin.get_last_result(BOT_ID)
+    assert lr["dropped"] == 5
+    assert plugin.get_total_dropped(BOT_ID) == 5
+    assert plugin.get_state(BOT_ID)["total_dropped"] == 5
+
+
+def test_record_result_records_dropped_and_drop_error():
+    p = Plugin()
+    p._record_result("b1", {"ok": True, "reason": "OK", "bought": 5, "dropped": 5}, 1)
+    rec = p.get_last_result("b1")
+    assert rec["dropped"] == 5
+    assert "drop_error" not in rec
+    assert p.get_total_dropped("b1") == 5
+    assert p.get_state("b1")["total_dropped"] == 5
+
+    p._record_result("b1", {"ok": True, "reason": "OK", "bought": 2, "dropped": 0,
+                            "drop_error": "toss boom"}, 1)
+    rec = p.get_last_result("b1")
+    assert rec["dropped"] == 0
+    assert rec["drop_error"] == "toss boom"
+    assert p.get_total_dropped("b1") == 5   # dropped=0 不累计
+
+    # 没传 dropped 的旧结果 → 默认 0
+    p._record_result("b2", {"ok": True, "reason": "OK", "bought": 3}, 1)
+    assert p.get_last_result("b2")["dropped"] == 0
+    assert p.get_state("b2")["total_dropped"] == 0

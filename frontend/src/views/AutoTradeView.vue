@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2 class="pixel page-title">自动交易</h2>
-        <p class="page-subtitle mono">村民自动交易（villager_trade）· 坐矿车经过村民时自动买青金石</p>
+        <p class="page-subtitle mono">村民自动交易（villager_trade）· 坐矿车经过村民时自动买青金石 · 开启 auto_drop 后每次村民交易后会就地丢出目标输出物（默认青金石，配套自动收集装置）</p>
       </div>
       <el-button :loading="loading" @click="refreshAll">刷新</el-button>
     </div>
@@ -96,6 +96,9 @@
         <el-table-column label="累计买入" width="90">
           <template #default="{ row }">{{ row.total_bought }}</template>
         </el-table-column>
+        <el-table-column label="累计丢出" width="90">
+          <template #default="{ row }">{{ row.total_dropped }}</template>
+        </el-table-column>
         <el-table-column label="最近一次结果" min-width="280">
           <template #default="{ row }">
             <template v-if="row.last_result">
@@ -103,7 +106,8 @@
                 {{ row.last_result.ok ? '成功' : '失败' }}
               </el-tag>
               <span class="result-text mono">
-                reason={{ row.last_result.reason ?? '—' }} · bought={{ row.last_result.bought ?? 0 }}
+                reason={{ row.last_result.reason ?? '—' }} · bought={{ row.last_result.bought ?? 0 }} · dropped={{ row.last_result.dropped ?? 0 }}
+                <template v-if="row.last_result.drop_error"> · drop_error={{ row.last_result.drop_error }}</template>
                 <template v-if="row.last_result.ts"> · {{ fmtTime(row.last_result.ts) }}</template>
               </span>
             </template>
@@ -194,6 +198,11 @@
             <el-switch v-model="form.daily_once" active-text="开" inactive-text="关" />
             <span class="field-hint">默认关</span>
           </div>
+          <div class="field">
+            <label class="field-label">auto_drop（每次交易后就地丢出目标输出物，默认青金石）</label>
+            <el-switch v-model="form.auto_drop" active-text="开" inactive-text="关" />
+            <span class="field-hint">默认关；开启后每次村民交易后会就地丢出背包里该物品的全部持有量（含原有剩余，配套自动收集装置）</span>
+          </div>
         </div>
 
         <div class="sub-title">超时 / 调试</div>
@@ -238,6 +247,7 @@ const DEFAULT_CONFIG: Record<string, any> = {
   cooldown_ms: 200,
   count_cap: null,
   daily_once: false,
+  auto_drop: false,
   max_price: null,
   open_timeout_ms: 2500,
   burst_timeout_ms: 1000,
@@ -270,6 +280,8 @@ interface TradeState {
   running: boolean
   last_result: Record<string, any> | null
   total_bought: number
+  /** 累计丢出的青金石数量（后端新增状态字段，缺省按 0 显示） */
+  total_dropped?: number
 }
 
 interface BotRow {
@@ -347,6 +359,7 @@ function applyConfigToForm(cfg: Record<string, any>) {
   form.cooldown_ms = toNumber(c.cooldown_ms, DEFAULT_CONFIG.cooldown_ms)
   form.count_cap = toOptionalNumber(c.count_cap)
   form.daily_once = toBool(c.daily_once, DEFAULT_CONFIG.daily_once)
+  form.auto_drop = toBool(c.auto_drop, DEFAULT_CONFIG.auto_drop)
   form.max_price = toOptionalNumber(c.max_price)
   form.open_timeout_ms = toNumber(c.open_timeout_ms, DEFAULT_CONFIG.open_timeout_ms)
   form.burst_timeout_ms = toNumber(c.burst_timeout_ms, DEFAULT_CONFIG.burst_timeout_ms)
@@ -386,6 +399,7 @@ const statusRows = computed<StatusRow[]>(() => {
         running: !!s?.running,
         last_result: s?.last_result ?? null,
         total_bought: s?.total_bought ?? 0,
+        total_dropped: s?.total_dropped ?? 0,
       }
     })
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -563,6 +577,7 @@ function buildPayload(): Record<string, any> {
     cooldown_ms: Number(form.cooldown_ms),
     count_cap: optional(form.count_cap),
     daily_once: !!form.daily_once,
+    auto_drop: !!form.auto_drop,
     max_price: optional(form.max_price),
     open_timeout_ms: Number(form.open_timeout_ms),
     burst_timeout_ms: Number(form.burst_timeout_ms),

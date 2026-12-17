@@ -2,7 +2,7 @@
 
 不连真实插件/DB：向 sys.modules 注入假的 vmtools_next.main（提供 get_plugin_manager），
 用 FastAPI TestClient 验证：
-  - GET /api/plugins/villager_trade/status?bot_id=... → {bot_id, running, last_result, total_bought}
+  - GET /api/plugins/villager_trade/status?bot_id=... → {bot_id, running, last_result, total_bought, total_dropped}
   - 不带 bot_id / all=true → dict of bot_id -> state
   - 需要管理员（require_admin）：普通 user → 403，admin → 200
   - 插件未加载 → 404；插件管理器不可用 → 503
@@ -28,7 +28,8 @@ class FakeVillagerTradePlugin:
     def get_state(self, bot_id: str) -> dict:
         self.calls.append(bot_id)
         if bot_id == "bot-2":
-            return {"bot_id": bot_id, "running": False, "last_result": None, "total_bought": 0}
+            return {"bot_id": bot_id, "running": False, "last_result": None,
+                    "total_bought": 0, "total_dropped": 0}
         return {
             "bot_id": bot_id,
             "running": True,
@@ -39,6 +40,7 @@ class FakeVillagerTradePlugin:
                 "ok": True,
             },
             "total_bought": 12,
+            "total_dropped": 12,
         }
 
 
@@ -83,8 +85,9 @@ def test_status_single_bot(monkeypatch):
     assert body["bot_id"] == "bot-1"
     assert body["running"] is True
     assert body["total_bought"] == 12
+    assert body["total_dropped"] == 12
     assert body["last_result"]["bought"] == 4
-    assert set(body.keys()) == {"bot_id", "running", "last_result", "total_bought"}
+    assert set(body.keys()) == {"bot_id", "running", "last_result", "total_bought", "total_dropped"}
     assert plugin.calls == ["bot-1"]
 
 
@@ -131,3 +134,20 @@ def test_status_pm_none_returns_503(monkeypatch):
     client, _ = make_client(monkeypatch, pm_none=True)
     r = client.get("/api/plugins/villager_trade/status")
     assert r.status_code == 503
+
+
+def test_list_villager_trade_bot_ids_includes_total_dropped_only_bot():
+    """_list_villager_trade_bot_ids 的 attr 元组含 _total_dropped：只在 _total_dropped 有记录的 bot 也要枚举到。"""
+    from vmtools_next.api.routers.plugin import _list_villager_trade_bot_ids
+
+    class _PM:
+        def _list_mf_bot_ids(self):
+            return ["bot-1"]
+
+    class _Plugin:
+        _tasks: dict = {}
+        _last_result: dict = {}
+        _total_bought: dict = {}
+        _total_dropped: dict = {"bot-9": 3}
+
+    assert _list_villager_trade_bot_ids(_PM(), _Plugin()) == ["bot-1", "bot-9"]

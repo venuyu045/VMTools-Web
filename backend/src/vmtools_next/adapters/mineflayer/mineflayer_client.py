@@ -708,6 +708,7 @@ class MineflayerBridgeClient(AbstractBotAgent):
                                     radius: float | None = None,
                                     open_timeout_ms: int | None = None,
                                     burst_timeout_ms: int | None = None,
+                                    auto_drop: bool = False,
                                     timeout: float = 20.0) -> dict:
         """一次性村民交易突发（窗口内尽量多买）。
 
@@ -717,9 +718,10 @@ class MineflayerBridgeClient(AbstractBotAgent):
         dry_run：true 时只算不买（返回 would_buy）。
         radius：找村民的半径（应与 scan 的 scan_radius 一致，否则扫描到但 burst 找不到）；
         open_timeout_ms：Node 端 openVillager 开窗超时；burst_timeout_ms：Node 端 trade 阶段超时；
+        auto_drop：true 时交易后自动把背包里的目标物品整批丢出（默认 False，不往 WS params 里加）；
         timeout：Python 侧等待本次 WS 响应的超时（秒）。
         返回 {ok, reason, trade_index, price, bought, emerald_before, emerald_after,
-              uses_before, uses_after}（失败早退也会给同 shape，bought=0）。
+              uses_before, uses_after, dropped, drop_error?}（失败早退也会给同 shape，bought=0）。
         """
         params: dict[str, Any] = {}
         if targets is not None:
@@ -736,11 +738,13 @@ class MineflayerBridgeClient(AbstractBotAgent):
             params["open_timeout_ms"] = int(open_timeout_ms)
         if burst_timeout_ms is not None:
             params["burst_timeout_ms"] = int(burst_timeout_ms)
+        if auto_drop:
+            params["auto_drop"] = True
         return await self._send_request(METHOD_VILLAGER_TRADE_BURST, params,
                                         timeout=timeout)
 
     async def villager_trade_state(self) -> dict:
-        """查询村民交易最近状态 → {ok, last_result, total_bought, last_villager_id, in_vehicle}。"""
+        """查询村民交易最近状态 → {ok, last_result, total_bought, total_dropped, last_villager_id, in_vehicle}。"""
         return await self._send_request(METHOD_VILLAGER_TRADE_STATE, {},
                                         timeout=DEFAULT_CMD_TIMEOUT)
 

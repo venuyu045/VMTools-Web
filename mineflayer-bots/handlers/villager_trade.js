@@ -9,10 +9,10 @@ const { AsyncLocalStorage } = require('async_hooks');
  * 方法（供 Python 插件 plugins/builtin/villager_trade.py 调用）：
  *   villager_trade_scan({ radius })          → { found, villager:{id,distance,position}|null }
  *   villager_mount_nearest_minecart({ radius }) → { ok, vehicle_id?, reason? }
- *   villager_trade_burst({ targets?, max_price?, count_cap?, dry_run?, radius? })
+ *   villager_trade_burst({ targets?, max_price?, count_cap?, dry_run?, radius?, auto_drop? })
  *        → { ok, reason, trade_index, price, bought, emerald_before, emerald_after,
- *            uses_before, uses_after }
- *   villager_trade_state()                   → { last_result, total_bought }
+ *            uses_before, uses_after, dropped, drop_error? }
+ *   villager_trade_state()                   → { last_result, total_bought, total_dropped }
  *
  * 设计要点：
  *   - 所有异常都 catch 成 { ok:false, reason:'EXCEPTION', error }，不向上抛（插件循环不能崩）。
@@ -335,6 +335,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
   // ── 状态 ──
   let lastResult = null;       // §4.5 最近一次结果
   let totalBought = 0;         // 累计买到（青金石）数量
+  let totalDropped = 0;        // 累计丢出（青金石）数量（auto_drop）
   let lastVillagerId = null;   // 去重：上一个尝试过的村民 id
   let lastVillagerPos = null;  // 去重：上一个尝试过的村民位置
   let burstInFlight = false;   // 防重入（同一时刻只跑一个 burst）
@@ -368,6 +369,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       emerald_after: null,
       uses_before: null,
       uses_after: null,
+      dropped: 0,
     }, extra || {});
   }
 
@@ -384,14 +386,17 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       trade_index: result.trade_index !== undefined ? result.trade_index : null,
       price: result.price !== undefined ? result.price : null,
       bought: result.bought !== undefined ? result.bought : 0,
+      dropped: result.dropped !== undefined ? result.dropped : 0,
       emerald_before: result.emerald_before !== undefined ? result.emerald_before : null,
       emerald_after: result.emerald_after !== undefined ? result.emerald_after : null,
       uses_before: result.uses_before !== undefined ? result.uses_before : null,
       uses_after: result.uses_after !== undefined ? result.uses_after : null,
       reason: reason,
     };
+    if (result.drop_error !== undefined && result.drop_error !== null) row.drop_error = result.drop_error;
     lastResult = row;
     if (row.bought > 0) totalBought += row.bought;
+    if (row.dropped > 0) totalDropped += row.dropped;
     emit('villager_trade_result', row);
     return result;
   }
@@ -580,6 +585,56 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       }
       return total;
     } catch (e) { return 0; }
+  }
+
+  /** 背包里某物品（归一后名字）的物品栈列表（auto_drop 用）。 */
+  function listInventoryItemsByName(name) {
+    try {
+      if (!bot || !bot.inventory || typeof bot.inventory.items !== 'function') return [];
+      const items = bot.inventory.items() || [];
+      const out = [];
+      for (const it of items) {
+        if (it && itemNameOf(it, bot) === name) out.push(it);
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+
+  /**
+   * auto_drop：把该次 outputName 的背包持有量整批丢出。
+   *   1) 先关商人窗口 → mineflayer 的 closeWindow 里 copyInventory 才会把窗口 slots 同步回 bot.inventory；
+   *   2) 再按 bot.inventory 里该物品的全部数量用 bot.toss(item.type, null, count) 丢出
+   *      （不依赖 bot.entity.position，也不做 lookAt / 拾取）；
+   *   3) 丢出失败只回 drop_error，绝不把 trade 的 bought 改判失败。
+   *   4) QA-L2：toss 包 withTimeout（防卡死拖垮 burst）+ 丢后回读背包，dropped 取「实际减少量」。
+   * 返回 { dropped, drop_error? }。
+   */
+  async function autoDropAfterTrade(targetVillager, itemName) {
+    try {
+      try { closeWindows(targetVillager); } catch (e) { /* ignore */ }
+      const name = normItemName(itemName || DEFAULT_TARGET_NAME);
+      const before = countInventoryItemByName(name);
+      if (before <= 0) return { dropped: 0 };
+      const items = listInventoryItemsByName(name);
+      const itemType = items[0] && items[0].type;
+      if (typeof bot.toss === 'function' && itemType !== undefined && itemType !== null) {
+        const out = await withTimeout(bot.toss(itemType, null, before), 2000);
+        if (out && out.timedOut) throw new Error('bot.toss 超时');
+        if (out && out.error) throw out.error;
+      } else if (typeof bot.tossStack === 'function') {
+        for (const it of items) {
+          const out = await withTimeout(bot.tossStack(it), 2000);
+          if (out && out.timedOut) throw new Error('bot.tossStack 超时');
+          if (out && out.error) throw out.error;
+        }
+      } else {
+        throw new Error('bot.toss 不可用');
+      }
+      const after = countInventoryItemByName(name);
+      return { dropped: Math.max(0, before - after) };
+    } catch (e) {
+      return { dropped: 0, drop_error: errStr(e) };
+    }
   }
 
   function countEmeralds() {
@@ -805,6 +860,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
     const openTimeoutMs = toPositive(p.open_timeout_ms, DEFAULT_OPEN_TIMEOUT_MS);
     const burstTimeoutMs = toPositive(p.burst_timeout_ms, DEFAULT_BURST_TIMEOUT_MS);
     const dryRun = !!p.dry_run;
+    const autoDrop = !!p.auto_drop; // 交易后自动丢出青金石（默认关）
     const specTargets = normalizeTargetSpecs(p.targets);
     const maxPrice = (p.max_price === undefined || p.max_price === null || p.max_price === '') ? null : Number(p.max_price);
     let countCap = null;
@@ -824,6 +880,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
     let outputName = null;
     let outputBefore = null;
     let restoreEntityType = null;
+    let windowClosedByDrop = false; // auto_drop 已在丢出前关过窗 → finally 不再重复关
 
     try {
       if (burstInFlight) return record(emptyResult('WINDOW_BUSY'));
@@ -951,6 +1008,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
           trade_index: tradeIndex,
           price,
           bought: 0,
+          dropped: 0,
           emerald_before: emeraldBefore,
           emerald_after: emeraldBefore,
           uses_before: usesBefore,
@@ -999,31 +1057,46 @@ function createVillagerTradeHandlers(bot, deps = {}) {
         outputBefore, outputAfter,
       });
 
+      // auto_drop 会提前关窗 → 先把「交易后窗口是否还开着」留底（下方 reason 归类要用）
+      const windowOpenAfterTrade = !!(bot && bot.currentWindow);
+
+      // auto_drop：bought>0 且开关打开 → 先关商人窗口让 bot.inventory 同步，再整批丢出该次 outputName。
+      // 丢出失败只记 drop_error，不把 trade 的 bought 改判失败。
+      let dropOut = { dropped: 0 };
+      if (autoDrop && bought > 0) {
+        dropOut = await autoDropAfterTrade(villager, outputName);
+        // QA-L1：按「实际是否还开着窗」判定（不是调用前就置位）——若 closeWindows 静默失败，
+        // finally 仍会兜底再关，窗口不会残留成下一轮 WINDOW_BUSY。
+        windowClosedByDrop = !(bot && bot.currentWindow === villager);
+      }
+      const dropFields = { dropped: dropOut.dropped };
+      if (dropOut.drop_error) dropFields.drop_error = dropOut.drop_error;
+
       if (tradeOut && tradeOut.timedOut) {
         // windowClose 提前触发的 → WINDOW_CLOSED_EARLY（窗口只活 ~540ms，常见）；否则 BURST_TIMEOUT
         const reason = tradeOut.windowClosed ? 'WINDOW_CLOSED_EARLY' : 'BURST_TIMEOUT';
         // QA M-1：正常矿车窗口就是 WINDOW_CLOSED_EARLY；bought>0 视为成功（ok:true, partial:true），
         // 否则 Python `daily_once` 的 result.get("ok") 永远 false。bought=0 仍 ok:false。
-        return record(emptyResult(reason, {
+        return record(emptyResult(reason, Object.assign({
           ok: bought > 0,
           partial: bought > 0,
           villager_id: vid, trade_index: tradeIndex, price, bought,
           emerald_before: emeraldBefore, emerald_after: emeraldAfter,
           uses_before: usesBefore, uses_after: usesAfter,
-        }));
+        }, dropFields)));
       }
       if (tradeOut && tradeOut.error) {
         let reason = classifyTradeError(tradeOut.error);
-        if (reason === 'TRADE_FAILED' && !bot.currentWindow) reason = 'WINDOW_CLOSED_EARLY';
-        return record(emptyResult(reason, {
+        if (reason === 'TRADE_FAILED' && !windowOpenAfterTrade) reason = 'WINDOW_CLOSED_EARLY';
+        return record(emptyResult(reason, Object.assign({
           villager_id: vid, trade_index: tradeIndex, price, bought,
           emerald_before: emeraldBefore, emerald_after: emeraldAfter,
           uses_before: usesBefore, uses_after: usesAfter,
           error: errStr(tradeOut.error),
-        }));
+        }, dropFields)));
       }
 
-      return record({
+      return record(Object.assign({
         ok: true,
         reason: 'OK',
         villager_id: vid,
@@ -1034,7 +1107,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
         emerald_after: emeraldAfter,
         uses_before: usesBefore,
         uses_after: usesAfter,
-      });
+      }, dropFields));
     } catch (e) {
       return record(emptyResult('EXCEPTION', {
         villager_id: currentVillagerId,
@@ -1045,7 +1118,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       // 还原临时 pin 的 entityType
       if (restoreEntityType) { try { restoreEntityType(); } catch (e) { /* ignore */ } }
       // 只有我们真的开出了窗口（openedByUs）才关；WINDOW_BUSY 等早退分支绝不能碰 bot.currentWindow
-      if (openedByUs) { try { closeWindows(villager); } catch (e) { /* ignore */ } }
+      if (openedByUs && !windowClosedByDrop) { try { closeWindows(villager); } catch (e) { /* ignore */ } }
       clearSightings(); // N-1: burst 结束（成功或失败）都清掉 entityMoved 近距缓存
       if (acquiredBurst) burstInFlight = false;
     }
@@ -1058,6 +1131,7 @@ function createVillagerTradeHandlers(bot, deps = {}) {
       ok: true,
       last_result: lastResult ? Object.assign({}, lastResult) : null,
       total_bought: totalBought,
+      total_dropped: totalDropped,
       last_villager_id: lastVillagerId,
       in_vehicle: !!(bot && bot.vehicle),
     };

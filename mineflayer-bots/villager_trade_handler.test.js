@@ -55,6 +55,7 @@ function makeEnv(opts = {}) {
     closed: 0,
     lookCalls: 0,
     mountCalls: 0,
+    tossCalls: [],
   };
   const bot = {
     registry: REG,
@@ -65,14 +66,20 @@ function makeEnv(opts = {}) {
     inventory: {
       items: () => {
         const list = [];
-        if (state.emerald > 0) list.push({ name: 'emerald', count: state.emerald });
-        if (state.lapis > 0) list.push({ name: 'lapis_lazuli', count: state.lapis });
+        if (state.emerald > 0) list.push({ name: 'emerald', count: state.emerald, type: 1 });
+        if (state.lapis > 0) list.push({ name: 'lapis_lazuli', count: state.lapis, type: 2 });
         return list;
       },
     },
     lookAt: async (p, force) => { state.lookCalls++; state.lastLookForce = force; },
     mount: (mc) => { state.mountCalls++; setTimeout(() => { bot.vehicle = mc; }, 10); },
     openVillager: async (v) => { state.openCalls++; bot.currentWindow = v; return v; },
+    toss: async (itemType, metadata, count) => {
+      state.tossCalls.push({ itemType, metadata, count, windowOpen: bot.currentWindow !== null });
+      if (typeof opts.tossImpl === 'function') return opts.tossImpl(itemType, metadata, count, state, bot);
+      const name = (REG.items[itemType] || {}).name;
+      if (name === 'lapis_lazuli') state.lapis = Math.max(0, state.lapis - count);
+    },
   };
 
   const trades = opts.trades || [mkTrade()];
@@ -598,6 +605,7 @@ function makeEnv(opts = {}) {
     const st = h.methods.villager_trade_state();
     assert.strictEqual(st.ok, true);
     assert.strictEqual(st.total_bought, 0);
+    assert.strictEqual(st.total_dropped, 0);
     assert.strictEqual(st.last_result, null);
     assert.strictEqual(st.in_vehicle, true);
     const sc = await h.methods.villager_trade_scan({});
@@ -959,6 +967,123 @@ function makeEnv(opts = {}) {
     writes.length = 0;
     env.bot._client.write('window_click', { slot: 9 });
     assert.deepStrictEqual(writes, ['window_click']);
+  });
+
+  // ───────────────────────── auto_drop（待办 5）─────────────────────────
+  await scenario('auto_drop：默认关不丢；开启后先关窗再整批丢出 + dropped/total_dropped/last_result', async () => {
+    // 默认 auto_drop 关 → 绝不调 toss
+    const offEnv = makeEnv({ emerald: 10 });
+    const offH = createVillagerTradeHandlers(offEnv.bot, {});
+    const offR = await offH.methods.villager_trade_burst({});
+    assert.strictEqual(offR.ok, true);
+    assert.strictEqual(offR.dropped, 0);
+    assert.strictEqual(offEnv.state.tossCalls.length, 0, 'auto_drop 关 → 绝不调 toss');
+    assert.strictEqual(offH.methods.villager_trade_state().total_dropped, 0);
+
+    // 开启：先关窗（toss 时 currentWindow 已为 null）→ bot.toss(2, null, 10) → 背包清零
+    const env = makeEnv({ emerald: 10 });
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.bought, 10);
+    assert.strictEqual(r.dropped, 10);
+    assert.strictEqual(r.drop_error, undefined, '成功时不能带 drop_error');
+    assert.strictEqual(env.state.tossCalls.length, 1);
+    assert.deepStrictEqual(env.state.tossCalls[0], { itemType: 2, metadata: null, count: 10, windowOpen: false });
+    assert.strictEqual(env.state.lapis, 0, '整批丢出后背包青金石应为 0');
+    assert.strictEqual(env.state.closed, 1, 'auto_drop 已提前关窗 → finally 不重复关');
+    const st = h.methods.villager_trade_state();
+    assert.strictEqual(st.total_dropped, 10);
+    assert.strictEqual(st.last_result.dropped, 10);
+    assert.strictEqual(st.last_result.drop_error, undefined);
+
+    // 「整批持有量」：背包原有 5 个青金石 → 交易 +10 → 15 全丢（不是只丢 bought）
+    const env2 = makeEnv({ emerald: 10, lapis: 5 });
+    const h2 = createVillagerTradeHandlers(env2.bot, {});
+    const r2 = await h2.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r2.bought, 10);
+    assert.strictEqual(r2.dropped, 15, '应丢出背包里该物品的全部持有量');
+    assert.strictEqual(env2.state.tossCalls[0].count, 15);
+    assert.strictEqual(env2.state.lapis, 0);
+  });
+
+  await scenario('auto_drop：丢出失败只记 drop_error，不把 trade 的 bought 改判失败', async () => {
+    const env = makeEnv({ emerald: 10 });
+    env.bot.toss = async () => { throw new Error('toss boom'); };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r.ok, true, '丢出失败不能把 trade 的 ok 改判 false');
+    assert.strictEqual(r.bought, 10);
+    assert.strictEqual(r.dropped, 0);
+    assert.ok(String(r.drop_error).includes('toss boom'));
+    const st = h.methods.villager_trade_state();
+    assert.strictEqual(st.total_dropped, 0);
+    assert.ok(String(st.last_result.drop_error).includes('toss boom'));
+
+    // bot.toss 不存在（老/假 bot）→ guard 兜底成 drop_error，不抛崩
+    const env2 = makeEnv({ emerald: 10 });
+    delete env2.bot.toss;
+    const h2 = createVillagerTradeHandlers(env2.bot, {});
+    const r2 = await h2.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.bought, 10);
+    assert.strictEqual(r2.dropped, 0);
+    assert.ok(String(r2.drop_error).includes('bot.toss 不可用'));
+  });
+
+  await scenario('auto_drop：WINDOW_CLOSED_EARLY 的 bought>0 早退路径也要丢', async () => {
+    const env = makeEnv({ emerald: 10 });
+    let winCloseCb = null;
+    env.bot.once = (ev, fn) => { if (ev === 'windowClose') winCloseCb = fn; };
+    env.bot.removeListener = () => {};
+    env.villager.trade = async () => {
+      env.trades[0].nbTradeUses += 3;
+      env.state.emerald -= 3; env.state.lapis += 3;
+      setTimeout(() => { if (winCloseCb) winCloseCb(env.villager); }, 20);
+      return new Promise(() => {});
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ burst_timeout_ms: 1000, auto_drop: true });
+    assert.strictEqual(r.reason, 'WINDOW_CLOSED_EARLY');
+    assert.strictEqual(r.bought, 3);
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.dropped, 3);
+    assert.deepStrictEqual(env.state.tossCalls.map((c) => c.count), [3]);
+  });
+
+  await scenario('auto_drop：BURST_TIMEOUT / trade 抛错 的 bought>0 早退路径也要丢', async () => {
+    // BURST_TIMEOUT 但确实买到了 2 个
+    let env = makeEnv({ emerald: 10 });
+    env.villager.trade = async () => {
+      env.trades[0].nbTradeUses += 2; env.state.emerald -= 2; env.state.lapis += 2;
+      return new Promise(() => {});
+    };
+    let h = createVillagerTradeHandlers(env.bot, {});
+    let r = await h.methods.villager_trade_burst({ burst_timeout_ms: 30, auto_drop: true });
+    assert.strictEqual(r.reason, 'BURST_TIMEOUT');
+    assert.strictEqual(r.bought, 2);
+    assert.strictEqual(r.dropped, 2);
+
+    // trade 抛错但 bought>0（已成交 2）
+    env = makeEnv({ emerald: 10 });
+    env.villager.trade = async () => {
+      env.trades[0].nbTradeUses += 2; env.state.emerald -= 2; env.state.lapis += 2;
+      throw new Error('unexpected boom');
+    };
+    h = createVillagerTradeHandlers(env.bot, {});
+    r = await h.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r.reason, 'TRADE_FAILED');
+    assert.strictEqual(r.bought, 2);
+    assert.strictEqual(r.dropped, 2);
+
+    // bought=0 → 不丢
+    env = makeEnv({ emerald: 10 });
+    env.villager.trade = async () => { throw new Error('unexpected boom'); };
+    h = createVillagerTradeHandlers(env.bot, {});
+    r = await h.methods.villager_trade_burst({ auto_drop: true });
+    assert.strictEqual(r.bought, 0);
+    assert.strictEqual(r.dropped, 0);
+    assert.strictEqual(env.state.tossCalls.length, 0, 'bought=0 不能丢');
   });
 
   const failed = results.filter((r) => !r.ok);
