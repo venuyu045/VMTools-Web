@@ -216,7 +216,9 @@ function planBuyCount({ remaining, price, emeraldCount, countCap, hasItem2, inpu
  *   - usesDelta  = 本地 nbTradeUses 增量（mineflayer 本地自增，超时时可能虚高）
  *   - byEmerald  = floor((emeraldBefore - emeraldAfter) / price)
  *   - byOutput   = 背包里目标物品（青金石）的增量（最可信）
- * 取 min，不采信单边超前的本地自增。
+ * 有背包实读（byEmerald + byOutput）时以背包为准——2026-12-18 实测：windowClose 后
+ * mineflayer 把 trade_list 监听摘掉，本地 nbTradeUses 会停更（比实际少 1），不能再拿它
+ * 做 min 的上界；只有拿不到背包读数时才退回 min(usesDelta, byEmerald)。
  */
 function computeBought(parts = {}) {
   const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -224,13 +226,13 @@ function computeBought(parts = {}) {
   const emeraldDelta = Math.max(0, n(parts.emeraldBefore) - n(parts.emeraldAfter));
   const price = n(parts.price);
   const byEmerald = price > 0 ? Math.floor(emeraldDelta / price) : 0;
-  let bought = Math.min(usesDelta, byEmerald);
-  if (parts.outputBefore !== undefined && parts.outputBefore !== null
-    && parts.outputAfter !== undefined && parts.outputAfter !== null) {
+  const hasOutput = parts.outputBefore !== undefined && parts.outputBefore !== null
+    && parts.outputAfter !== undefined && parts.outputAfter !== null;
+  if (hasOutput) {
     const byOutput = Math.max(0, n(parts.outputAfter) - n(parts.outputBefore));
-    bought = Math.min(bought, byOutput);
+    return Math.max(0, Math.floor(Math.min(byEmerald, byOutput)));
   }
-  return Math.max(0, Math.floor(bought));
+  return Math.max(0, Math.floor(Math.min(usesDelta, byEmerald)));
 }
 
 /** 把交易异常归类成 §4.4 的 reason（识别不了就 TRADE_FAILED）。 */
@@ -668,7 +670,10 @@ function createVillagerTradeHandlers(bot, deps = {}) {
 
   /** 只关「我们打开的那个窗口」：villager 非空且就是当前 window 才兜底 close（绝不误关别家的窗口）。 */
   function closeWindows(villager) {
-    try { if (villager && typeof villager.close === 'function') villager.close(); } catch (e) { /* 服务端可能已关 */ }
+    // 2026-12-18 实测：windowClose 早退时服务端已把 currentWindow 置 null（窗口已关），此时再调
+    // villager.close() → closeWindow→copyInventory(window) 会用过期窗口槽覆盖 bot.inventory（背包读 0）。
+    // → 只在「这个 window 现在还是当前窗」才 close。
+    try { if (villager && bot && bot.currentWindow === villager && typeof villager.close === 'function') villager.close(); } catch (e) { /* 服务端可能已关 */ }
     try {
       if (villager && bot && bot.currentWindow === villager && typeof bot.currentWindow.close === 'function') {
         bot.currentWindow.close();
@@ -1040,22 +1045,51 @@ function createVillagerTradeHandlers(bot, deps = {}) {
 
       // 交易后服务端会重发 trade_list → gotTrades 会把 villager.trades 换成新数组/新对象；
       // 所以 usesAfter 要重新从 villager.trades[tradeIndex] 取，别用旧 trade 引用。
-      let tradeAfter = null;
-      try {
-        if (Array.isArray(villager.trades) && villager.trades[tradeIndex]) tradeAfter = villager.trades[tradeIndex];
-      } catch (e) { /* ignore */ }
-      const usesAfter = toNum(tradeAfter ? tradeAfter.nbTradeUses : trade.nbTradeUses, usesBefore);
-
-      // 窗口还开着时 bot.inventory 是旧快照（copyInventory 要关窗才发生）→ 从窗口 slots 里数
-      const emeraldAfterWin = countWindowItem(villager, 'emerald');
-      const emeraldAfter = emeraldAfterWin !== null ? emeraldAfterWin : countEmeralds();
-      const outputAfterWin = outputName ? countWindowItem(villager, outputName) : null;
-      const outputAfter = outputAfterWin !== null ? outputAfterWin : (outputName ? countInventoryItemByName(outputName) : null);
+      //
+      // D4 / F-2 修复（2026-12-18 测试服实测）：timeout / windowClose 早退的瞬间，上一笔已发出去
+      // 的 clickWindow 还可能在途 → 此刻 trade_list / 窗口 slots 的客户端快照是旧的
+      // （实测：返回瞬间只读到 1 笔，50ms 后才变 2 笔）。所以早退分支读完后再 poll 到
+      // 「连续两次读数同值」（<=300ms 上限）再定稿；否则 bought 少 1、emerald_after/uses_after
+      // 留旧值（下一条 last_result 的 emerald_before 对不上 = F-2）。
+      function readAfterState() {
+        let ta = null;
+        try { if (Array.isArray(villager.trades) && villager.trades[tradeIndex]) ta = villager.trades[tradeIndex]; } catch (e) { /* ignore */ }
+        const u = toNum(ta ? ta.nbTradeUses : trade.nbTradeUses, usesBefore);
+        // 窗口已关（windowClose 早退）→ 窗口 slots 不再更新，改读 bot.inventory（closeWindow 已 copyInventory）
+        const winOpen = !!(bot && bot.currentWindow === villager);
+        const ew = winOpen ? countWindowItem(villager, 'emerald') : null;
+        const e = ew !== null ? ew : countEmeralds();
+        const ow = winOpen && outputName ? countWindowItem(villager, outputName) : null;
+        const o = ow !== null ? ow : (outputName ? countInventoryItemByName(outputName) : null);
+        return { usesAfter: u, emeraldAfter: e, outputAfter: o };
+      }
+      let snap = readAfterState();
+      let usesAfter = snap.usesAfter;
+      let emeraldAfter = snap.emeraldAfter;
+      let outputAfter = snap.outputAfter;
+      if (tradeOut && (tradeOut.timedOut || tradeOut.error)) {
+        await sleep(50); // 先让在途的 set_slot / trade_list 包落地（实测 <50ms）
+        let prevKey = null;
+        const settleDeadline = Date.now() + 400;
+        while (Date.now() < settleDeadline) {
+          snap = readAfterState();
+          const key = `${snap.usesAfter}|${snap.emeraldAfter}|${snap.outputAfter}`;
+          usesAfter = snap.usesAfter;
+          emeraldAfter = snap.emeraldAfter;
+          outputAfter = snap.outputAfter;
+          if (key === prevKey) break;
+          prevKey = key;
+          await sleep(25);
+        }
+      }
       // 取数口径：不单信本地 nbTradeUses（超时可能虚高）；与背包青金石增量、绿宝石扣减交叉核对取 min
       const bought = computeBought({
         usesBefore, usesAfter, price, emeraldBefore, emeraldAfter,
         outputBefore, outputAfter,
       });
+      // 早退分支的本地 uses 快照也可能停更/虚高（windowClose 后 trade_list 监听被摘）→ 用背包实读的
+      // bought 把 uses_after 对齐（0→2 这种，别再留 0→1 的旧值；本地虚高 3 也回正）。
+      if (tradeOut && (tradeOut.timedOut || tradeOut.error)) usesAfter = usesBefore + bought;
 
       // auto_drop 会提前关窗 → 先把「交易后窗口是否还开着」留底（下方 reason 归类要用）
       const windowOpenAfterTrade = !!(bot && bot.currentWindow);

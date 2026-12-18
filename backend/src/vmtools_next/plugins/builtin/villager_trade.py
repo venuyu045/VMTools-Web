@@ -482,19 +482,43 @@ class Plugin(IPlugin):
         #    open/burst 超时分别透传给 Node 的 openVillager / trade 阶段；
         #    Python 侧 WS 等待超时 = open + burst + 5s 余量（不能比 open 阶段还短）。
         ws_timeout_s = (self._open_timeout_ms + self._burst_timeout_ms) / 1000.0 + 5.0
+        # F-1（2026-12-18 测试服实测）：per-bot disable / 停 loop 会 task.cancel() —— 若此刻正
+        # await 在 villager_trade_burst 上，CancelledError 会把已经发出的 WS 请求的结果丢掉：
+        # Node 侧其实已成交并记了 Node 的 total_bought，而 Python 的 last_result / total_bought
+        # 永远少这一笔（实测少记 12）。用 asyncio.shield 保住底层请求：被 cancel 时挂 done 回调，
+        # 等它回来照常迟到记账（_record_result），然后照常向上抛 CancelledError 结束 loop。
+        burst_task = asyncio.ensure_future(client.villager_trade_burst(
+            targets=[dict(t) for t in self._targets],
+            max_price=self._max_price,
+            count_cap=self._count_cap,
+            dry_run=False,
+            radius=self._scan_radius,
+            open_timeout_ms=self._open_timeout_ms,
+            burst_timeout_ms=self._burst_timeout_ms,
+            auto_drop=self._auto_drop,
+            timeout=ws_timeout_s,
+        ))
         try:
-            result = await client.villager_trade_burst(
-                targets=[dict(t) for t in self._targets],
-                max_price=self._max_price,
-                count_cap=self._count_cap,
-                dry_run=False,
-                radius=self._scan_radius,
-                open_timeout_ms=self._open_timeout_ms,
-                burst_timeout_ms=self._burst_timeout_ms,
-                auto_drop=self._auto_drop,
-                timeout=ws_timeout_s,
-            )
+            result = await asyncio.shield(burst_task)
         except asyncio.CancelledError:
+            def _record_late(t: asyncio.Future) -> None:
+                """cancel 后 burst 仍返回 → 把这一笔照常记入 last_result/total_bought。"""
+                try:
+                    if t.cancelled():
+                        return
+                    r = t.result()
+                except Exception:  # noqa: BLE001
+                    return
+                try:
+                    if not isinstance(r, dict):
+                        r = {"ok": False, "reason": "EXCEPTION", "error": f"bad result: {r!r}"}
+                    self._record_result(bot_id, r, villager_id)
+                    if self._daily_once and _is_burst_success(r) and villager_id is not None:
+                        self._daily_traded_set(bot_id).add(str(villager_id))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("villager_trade {} 迟到结果记录异常: {}", bot_id, exc)
+
+            burst_task.add_done_callback(_record_late)
             raise
         except Exception as exc:
             logger.warning("villager_trade {} burst 异常: {}", bot_id, exc)

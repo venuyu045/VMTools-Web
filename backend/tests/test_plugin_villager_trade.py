@@ -797,3 +797,48 @@ def test_record_result_records_dropped_and_drop_error():
     p._record_result("b2", {"ok": True, "reason": "OK", "bought": 3}, 1)
     assert p.get_last_result("b2")["dropped"] == 0
     assert p.get_state("b2")["total_dropped"] == 0
+
+
+# ── F-1（2026-12-18 测试服）：disable 时 cancel 在途 burst → 晚到结果仍要记账 ──
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_burst_records_late_result():
+    """F-1 回归：per-bot disable 的 task.cancel 正好落在 burst 在途 → 晚到的 result 仍要记账。
+
+    修复前：asyncio.CancelledError 直接丢掉 result → Node 已成交 12 但 Python total_bought 少 12。
+    修复后：asyncio.shield 保住底层请求，done 回调里 _record_result。
+    """
+
+    class SlowBurstClient(FakeClient):
+        def __init__(self):
+            super().__init__(scan={"found": True, "villager": {"id": 42, "distance": 1.0, "position": {}}},
+                             in_vehicle=True)
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def villager_trade_burst(self, **kwargs):
+            self.burst_calls.append(kwargs)
+            self.started.set()
+            await self.release.wait()
+            return {"ok": True, "reason": "OK", "bought": 12, "price": 1,
+                    "emerald_before": 64, "emerald_after": 52,
+                    "uses_before": 0, "uses_after": 12, "dropped": 0}
+
+    client = SlowBurstClient()
+    plugin = await _make_plugin(client, cooldown_ms=0)
+    plugin._ensure_loop(BOT_ID)
+    task = plugin._tasks[BOT_ID]
+    await asyncio.wait_for(client.started.wait(), 1.0)
+
+    plugin._stop_loop(BOT_ID)            # 模拟 per-bot disable：pop 后 task.cancel()
+    await asyncio.sleep(0.02)
+    assert task.done()                  # 循环任务已被取消
+    assert plugin.get_total_bought(BOT_ID) == 0   # 此刻结果还没回来
+
+    client.release.set()                 # 在途的 WS 响应迟到了
+    await asyncio.sleep(0.05)
+    assert plugin.get_total_bought(BOT_ID) == 12, "cancel 后在途返回的 burst 结果仍要记入 total_bought"
+    lr = plugin.get_last_result(BOT_ID)
+    assert lr is not None and lr["reason"] == "OK" and lr["bought"] == 12
+    assert plugin.get_state(BOT_ID)["total_bought"] == 12

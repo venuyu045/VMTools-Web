@@ -256,6 +256,8 @@ function makeEnv(opts = {}) {
     assert.strictEqual(computeBought({ usesBefore: 0, usesAfter: 10, price: 1, emeraldBefore: 10, emeraldAfter: 0 }), 10);
     // 青金石增量只有 4 → 取 4（最可信）
     assert.strictEqual(computeBought({ usesBefore: 0, usesAfter: 10, price: 1, emeraldBefore: 10, emeraldAfter: 0, outputBefore: 0, outputAfter: 4 }), 4);
+    // 2026-12-18：windowClose 后本地 nbTradeUses 停更（usesDelta=1）但背包实读 2 笔 → 以背包为准 =2
+    assert.strictEqual(computeBought({ usesBefore: 0, usesAfter: 1, price: 1, emeraldBefore: 64, emeraldAfter: 62, outputBefore: 0, outputAfter: 2 }), 2);
   });
 
   await scenario('纯函数：classifyTradeError 归类', async () => {
@@ -518,7 +520,7 @@ function makeEnv(opts = {}) {
     h = createVillagerTradeHandlers(env.bot, {});
     r = await h.methods.villager_trade_burst({ burst_timeout_ms: 30 });
     assert.strictEqual(r.reason, 'BURST_TIMEOUT');
-    assert.strictEqual(r.uses_after, 3);
+    assert.strictEqual(r.uses_after, 0, '早退时 uses_after 以背包实读为准（本地虚高回正为 uses_before+bought）');
     assert.strictEqual(r.bought, 0, '本地 nbTradeUses 虚增不算 bought（背包差值交叉核对）');
     assert.strictEqual(r.ok, false, 'bought=0 仍 ok:false');
 
@@ -566,6 +568,25 @@ function makeEnv(opts = {}) {
     r = await h.methods.villager_trade_burst({});
     assert.strictEqual(r.ok, false); assert.strictEqual(r.reason, 'EXCEPTION');
     assert.ok(String(r.error).includes('entities boom'));
+  });
+
+  await scenario('D4：早退快照滞后 —— timeout 后在途交易落地，poll 后 bought 应为 2', async () => {
+    // 模拟 2026-12-18 测试服实测：race 返回瞬间快照只到 1 笔，~45ms 后那笔在途 click 才落地。
+    const env = makeEnv({ emerald: 10 });
+    env.villager.trade = async () => {
+      setTimeout(() => {
+        env.trades[0].nbTradeUses = 2;
+        env.state.emerald = 8;
+        env.state.lapis = 2;
+      }, 45);
+      return new Promise(() => {});
+    };
+    const h = createVillagerTradeHandlers(env.bot, {});
+    const r = await h.methods.villager_trade_burst({ burst_timeout_ms: 30 });
+    assert.strictEqual(r.reason, 'BURST_TIMEOUT');
+    assert.strictEqual(r.bought, 2, 'poll 到稳定后应读到在途落地的第 2 笔（bought=2）');
+    assert.strictEqual(r.emerald_after, 8);
+    assert.strictEqual(r.uses_after, 2);
   });
 
   await scenario('villager_trade_burst：lastVillagerId 去重，离开后解除', async () => {
