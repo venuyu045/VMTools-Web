@@ -36,6 +36,39 @@ def _models():
     return m
 
 
+def _load_global_item_commands(db) -> dict:
+    """读全局「颜色→自定义传送指令」：map_art_global_config(id=1).config_json 顶层 item_commands。"""
+    try:
+        m = _models()
+        gcfg = db.query(m.MapArtGlobalConfig).filter(m.MapArtGlobalConfig.id == 1).first()
+        if not gcfg or not gcfg.config_json:
+            return {}
+        data = json.loads(gcfg.config_json)
+        if not isinstance(data, dict) or not isinstance(data.get("item_commands"), dict):
+            return {}
+        return {
+            str(k): str(v).strip()
+            for k, v in data["item_commands"].items()
+            if v is not None and str(v).strip()
+        }
+    except Exception:
+        return {}
+
+
+def _merge_item_commands(sc: dict, global_cmds: dict) -> None:
+    """把全局颜色→指令并入 supply_config：任务级同键优先，全局兜底。
+
+    自动开启 ``use_item_commands`` 仅限「有全局兜底加入 且 任务未显式设置该键」：
+    任务显式 ``use_item_commands: false`` 必须被尊重（UI 开关与 runtime 行为一致）。
+    """
+    if global_cmds:
+        merged = dict(global_cmds)
+        merged.update(sc.get("item_commands") or {})
+        sc["item_commands"] = merged
+    if global_cmds and "use_item_commands" not in sc:
+        sc["use_item_commands"] = True
+
+
 class MapArtStore:
     """单个地图画任务的持久化门面。所有方法都不抛异常（内部兜底 + 日志）。"""
 
@@ -128,6 +161,8 @@ class MapArtStore:
                 merged = dict(global_boxes)
                 merged.update(task_boxes)
                 out["supply_boxes"] = merged
+                # 全局「颜色→自定义传送指令」合并（任务级同键优先，全局兜底）
+                _merge_item_commands(out["supply_config"], _load_global_item_commands(db))
                 # 食物配置：全局优先（一个任务改 → 处处生效），任务级兼容
                 gcfg = db.query(m.MapArtGlobalConfig).filter(m.MapArtGlobalConfig.id == 1).first()
                 if gcfg and gcfg.config_json:
@@ -177,30 +212,38 @@ class MapArtStore:
             db = _session()
             try:
                 task = db.query(m.MapArtTask).filter(m.MapArtTask.task_id == self.task_id).first()
-                if task is None or not task.supply_config:
+                if task is None:
                     return out
-                d = json.loads(task.supply_config)
-                if not isinstance(d, dict):
-                    return out
-                out = {k: str(d.get(k) or "") for k in ("go", "save", "return", "return_fixed")}
-                if isinstance(d.get("item_homes"), dict):
-                    out["item_homes"] = {
-                        str(k): str(v) for k, v in d["item_homes"].items() if v
-                    }
-                if isinstance(d.get("item_commands"), dict):
-                    out["item_commands"] = {
-                        str(k): str(v).strip()
-                        for k, v in d["item_commands"].items()
-                        if v is not None and str(v).strip()
-                    }
-                for k in ("use_item_homes", "use_item_commands"):
-                    if k in d:
-                        out[k] = bool(d.get(k))
-                for k in ("warehouse_anchor", "path_mode", "strip_reset_mode"):
-                    if d.get(k):
-                        out[k] = str(d.get(k))
-                if "place_in_air" in d:
-                    out["place_in_air"] = bool(d.get("place_in_air"))
+                d: dict = {}
+                if task.supply_config:
+                    try:
+                        parsed = json.loads(task.supply_config)
+                        if isinstance(parsed, dict):
+                            d = parsed
+                    except Exception:
+                        d = {}
+                if d:
+                    out = {k: str(d.get(k) or "") for k in ("go", "save", "return", "return_fixed")}
+                    if isinstance(d.get("item_homes"), dict):
+                        out["item_homes"] = {
+                            str(k): str(v) for k, v in d["item_homes"].items() if v
+                        }
+                    if isinstance(d.get("item_commands"), dict):
+                        out["item_commands"] = {
+                            str(k): str(v).strip()
+                            for k, v in d["item_commands"].items()
+                            if v is not None and str(v).strip()
+                        }
+                    for k in ("use_item_homes", "use_item_commands"):
+                        if k in d:
+                            out[k] = bool(d.get(k))
+                    for k in ("warehouse_anchor", "path_mode", "strip_reset_mode"):
+                        if d.get(k):
+                            out[k] = str(d.get(k))
+                    if "place_in_air" in d:
+                        out["place_in_air"] = bool(d.get("place_in_air"))
+                # 全局「颜色→自定义传送指令」合并（任务级同键优先，全局兜底）
+                _merge_item_commands(out, _load_global_item_commands(db))
             finally:
                 db.close()
         except Exception as e:

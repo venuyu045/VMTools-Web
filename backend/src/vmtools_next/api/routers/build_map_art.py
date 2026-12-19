@@ -33,6 +33,7 @@ from vmtools_next.core.map_art import (
     resolve_coordinator,
     unregister_coordinator,
 )
+from vmtools_next.core.map_art.color_keys import color_key_from_item_id
 
 logger = logging.getLogger("vmtools.map_art_api")
 router = APIRouter(prefix="/api/build/map-art", tags=["map-art"])
@@ -357,6 +358,15 @@ class SupplyBoxItem(BaseModel):
 
 class SupplyBoxesRequest(BaseModel):
     items: list[SupplyBoxItem] = []
+
+
+class SupplyCommandsRequest(BaseModel):
+    """全局「颜色→自定义传送指令」保存请求（2026-12-19）。
+
+    item_commands 形如 ``{"white": "/ehomes baise", "light_blue": "/ehomes danlanse"}``，
+    颜色键与 get_supply_config 的 colors[].color 同一套推导（color_key_from_item_id）。
+    """
+    item_commands: dict[str, str] = {}
 
 
 class FoodConfigRequest(BaseModel):
@@ -1359,13 +1369,8 @@ def get_supply_config(task_id: str, db: Session = Depends(get_db), user=Depends(
             item_id = (m.item_id or "").split("[")[0]
             short = item_id.split(":")[-1] if item_id else ""
             # color key：短名去常见后缀（white_wool→white）；item_commands 也兼容短名/全名
-            color = short
-            for _suf in ("_wool", "_concrete", "_concrete_powder", "_terracotta",
-                         "_stained_glass", "_stained_glass_pane", "_carpet", "_bed",
-                         "_shulker_box", "_banner", "_candle", "_dye"):
-                if color.endswith(_suf):
-                    color = color[: -len(_suf)]
-                    break
+            # 推导逻辑统一走 core.map_art.color_keys.color_key_from_item_id
+            color = color_key_from_item_id(item_id)
             if color in seen:
                 continue
             seen.add(color)
@@ -1654,6 +1659,75 @@ def put_supply_warehouse(data: SupplyBoxesRequest, db: Session = Depends(get_db)
     return {"status": "ok", "materials": len(cleaned)}
 
 
+# ── 全局「颜色→自定义传送指令」（2026-12-19）──────────────────────────────
+# 存 map_art_global_config(id=1).config_json 的顶层 item_commands 字段
+# （与全局食物配置同行；读写都必须保留其它顶层字段，避免相互覆盖）。
+
+
+def _load_global_item_commands(db: Session) -> dict[str, str]:
+    """读取全局「颜色→自定义传送指令」映射（map_art_global_config.item_commands）。"""
+    row = db.query(MapArtGlobalConfig).filter(MapArtGlobalConfig.id == 1).first()
+    if not row or not row.config_json:
+        return {}
+    try:
+        data = json.loads(row.config_json)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    ic = data.get("item_commands")
+    if not isinstance(ic, dict):
+        return {}
+    return {
+        str(k): str(v).strip()
+        for k, v in ic.items()
+        if v is not None and str(v).strip()
+    }
+
+
+def _save_global_item_commands(db: Session, item_commands: dict[str, str]) -> None:
+    """写入全局「颜色→自定义传送指令」：只改 item_commands，保留同行其它顶层字段。"""
+    row = db.query(MapArtGlobalConfig).filter(MapArtGlobalConfig.id == 1).first()
+    if row is None:
+        row = MapArtGlobalConfig(id=1, config_json="{}")
+        db.add(row)
+    try:
+        data = json.loads(row.config_json or "{}")
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data["item_commands"] = dict(item_commands or {})
+    row.config_json = json.dumps(data, ensure_ascii=False)
+    db.commit()
+
+
+@router.get("/supply-commands")
+def get_supply_commands(db: Session = Depends(get_db), user=Depends(require_admin)):
+    """读取全局「颜色→自定义传送指令」映射。"""
+    return {"item_commands": _load_global_item_commands(db)}
+
+
+@router.put("/supply-commands")
+def put_supply_commands(data: SupplyCommandsRequest, db: Session = Depends(get_db),
+                        user=Depends(require_admin)):
+    """保存全局「颜色→自定义传送指令」映射（逐条 _validate_item_command 校验，非法 400）。
+
+    颜色 key 先 strip 归一再落库；strip 后为空 → 400（避免脏 key 落库误亮开关）。
+    """
+    normalized: dict[str, str] = {}
+    for color, cmd in (data.item_commands or {}).items():
+        key = str(color).strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="颜色键不能为空")
+        reason = _validate_item_command(cmd)
+        if reason:
+            raise HTTPException(status_code=400, detail=f"指令格式非法（{key}）：{reason}")
+        normalized[key] = str(cmd).strip()
+    _save_global_item_commands(db, normalized)
+    return {"status": "ok", "item_commands": normalized}
+
+
 # ── 食物补货配置（2026-08-14 模块A；2026-08-18 全局同步）──────────────────
 
 def _load_global_food_config(db: Session) -> dict:
@@ -1726,12 +1800,23 @@ def _load_global_food_config(db: Session) -> dict:
 
 
 def _save_global_food_config(db: Session, cfg: dict) -> None:
-    """写入【全局】食物配置（单行 id=1）。"""
+    """写入【全局】食物配置（单行 id=1）。
+
+    ⚠️ 同一行 config_json 还存其它顶层字段（如 item_commands）——必须 read-modify-write
+    合并，不能整份覆盖，否则保存食物配置会把全局「颜色→自定义传送指令」清空。
+    """
     row = db.query(MapArtGlobalConfig).filter(MapArtGlobalConfig.id == 1).first()
     if row is None:
         row = MapArtGlobalConfig(id=1, config_json="{}")
         db.add(row)
-    row.config_json = json.dumps(cfg, ensure_ascii=False)
+    try:
+        data = json.loads(row.config_json or "{}")
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data.update(cfg or {})
+    row.config_json = json.dumps(data, ensure_ascii=False)
     db.commit()
 
 

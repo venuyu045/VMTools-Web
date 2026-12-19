@@ -28,6 +28,9 @@
         <el-tab-pane label="全局仓库（材料↔潜影盒）">
           <SupplyWarehouseEditor />
         </el-tab-pane>
+        <el-tab-pane label="全局补货指令（颜色→传送指令）">
+          <GlobalSupplyCommandEditor />
+        </el-tab-pane>
         <el-tab-pane label="模板（备份）">
           <SupplyTemplateManager />
         </el-tab-pane>
@@ -138,6 +141,7 @@ import { errMsg } from '@/utils/error'
 import SupplyTemplateManager from '@/components/build/SupplyTemplateManager.vue'
 import SupplyWarehouseEditor from '@/components/build/SupplyWarehouseEditor.vue'
 import SupplyCommandEditor from '@/components/build/SupplyCommandEditor.vue'
+import GlobalSupplyCommandEditor from '@/components/build/GlobalSupplyCommandEditor.vue'
 
 const botStore = useBotStore()
 const mccStore = useMccInstanceStore()

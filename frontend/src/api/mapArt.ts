@@ -324,6 +324,11 @@ export interface SupplyConfigResponse {
   strip_reset_mode?: string
 }
 
+/** GET /build/map-art/supply-commands 返回体（2026-12-19：全局「颜色→自定义传送指令」字典，所有地图画任务共享） */
+export interface GlobalSupplyCommandsResponse {
+  item_commands: Record<string, string>
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // 归一化 helper
 // ══════════════════════════════════════════════════════════════════════════
@@ -512,6 +517,13 @@ export const mapArtApi = {
     return client.post<SupplyValidateResult>(`/build/map-art/tasks/${taskId}/supply-config/validate`, {
       item_commands: itemCommands,
     })
+  },
+  /** 2026-12-19：全局「颜色→自定义传送指令」字典（所有地图画任务共享） */
+  getGlobalSupplyCommands() {
+    return client.get<GlobalSupplyCommandsResponse>('/build/map-art/supply-commands')
+  },
+  saveGlobalSupplyCommands(item_commands: Record<string, string>) {
+    return client.put('/build/map-art/supply-commands', { item_commands })
   },
   /** 2026-08-14 模块A：食物补货配置（猪排仓库指令 + 进食阈值） */
   getFoodConfig(taskId: string) {

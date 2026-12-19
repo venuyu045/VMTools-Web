@@ -154,3 +154,67 @@ async def test_full_restock_partial_per_color_falls_back_to_anchor(monkeypatch):
     assert "/ehomes lanse" not in client.chats
     assert {c["item"] for c in fake.calls} == {
         "black_concrete", "blue_concrete", "red_concrete"}
+
+
+_16_COLORS = (
+    "white", "gray", "light_gray", "black", "brown", "red", "orange", "yellow",
+    "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink",
+)
+
+
+def _prep_region_supply_rt(rt):
+    """ensure_region_supply 测试桩：背包 0 存量 / 不需腾槽 / 建造维度直接通过。"""
+    rt._ensure_build_dimension_before_restock = _dim_ok
+
+    async def _inv(_item):
+        return 0
+
+    rt._check_inventory_level = _inv
+
+    async def _free(*a, **k):
+        return 0
+
+    rt._free_slots_if_needed = _free
+    return rt
+
+
+@pytest.mark.asyncio
+async def test_ensure_region_supply_global_commands_falls_back_to_anchor_for_stone(monkeypatch):
+    """M1 回归：全局 16 色 item_commands → use_item_commands=True 时，非 16 色材料
+    （stone）在 ensure_region_supply 逐色分支必须回退仓库锚点 go，不能被 skip。"""
+    _fast_sleep(monkeypatch)
+    sc = {"go": "/ehomes mdssj", "save": "/esethome dth", "return": "/ehomes dth",
+          "return_fixed": "/ehomes mapart",
+          "item_commands": {c: f"/ehomes {c}" for c in _16_COLORS},
+          "use_item_commands": True}
+    rt, client, fake = _make_runtime(sc, {"stone": 64}, {"stone": [(1, 50, 1)]})
+    _prep_region_supply_rt(rt)
+
+    stat = await rt.ensure_region_supply(
+        {"stone": 64}, slot_budget=30, per_color_homes=False)
+
+    assert stat["ok"] is True
+    assert stat["fetched"].get("stone", 0) >= 64
+    assert "/ehomes mdssj" in client.chats
+
+
+@pytest.mark.asyncio
+async def test_ensure_region_supply_global_commands_mixed_color_and_stone(monkeypatch):
+    """M1 回归：有全局 16 色时 white 仍走逐色指令，stone 走锚点回退，两者都能取到。"""
+    _fast_sleep(monkeypatch)
+    sc = {"go": "/ehomes mdssj", "save": "/esethome dth", "return": "/ehomes dth",
+          "return_fixed": "/ehomes mapart",
+          "item_commands": {c: f"/ehomes {c}" for c in _16_COLORS},
+          "use_item_commands": True}
+    need = {"white_concrete": 64, "stone": 64}
+    boxes = {c: [(1, 50, 1)] for c in need}
+    rt, client, fake = _make_runtime(sc, need, boxes)
+    _prep_region_supply_rt(rt)
+
+    stat = await rt.ensure_region_supply(need, slot_budget=30, per_color_homes=False)
+
+    assert stat["ok"] is True
+    assert stat["fetched"].get("white_concrete", 0) >= 64
+    assert stat["fetched"].get("stone", 0) >= 64
+    assert "/ehomes white" in client.chats   # 16 色内：逐色指令
+    assert "/ehomes mdssj" in client.chats   # 非 16 色：仓库锚点回退（每批一次）

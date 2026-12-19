@@ -2,13 +2,15 @@
   <el-card class="sce-panel" header="补货指令 · 颜色—传送指令映射">
     <p class="sce-desc">
       为每种颜色配置 bot 补货时的传送指令（必须以 <code>/</code> 开头、非空、无换行）。
-      留空则回退任务默认的 go/save/return 指令。可一键校验格式，再保存到任务。
+      留空则回退任务默认的 go/save/return 指令。可点「从全局仓库同步」从全局补货指令一键填入空行
+      （任务级已填优先，不覆盖已填）。可一键校验格式，再保存到任务。
     </p>
 
     <div class="sce-toolbar">
       <el-switch v-model="useCustom" active-text="启用每色自定义指令" inactive-text="使用默认指令" />
       <span class="sce-spacer" />
       <el-button size="small" @click="addRow">+ 添加颜色</el-button>
+      <el-button size="small" :loading="syncing" :disabled="!rows.length" @click="syncFromWarehouse">从全局仓库同步</el-button>
       <el-button size="small" :loading="validating" :disabled="!rows.length" @click="doValidate">一键校验</el-button>
       <el-button size="small" type="primary" :loading="saving" @click="doSave">保存映射</el-button>
     </div>
@@ -102,6 +104,7 @@ interface Row {
 const loading = ref(false)
 const saving = ref(false)
 const validating = ref(false)
+const syncing = ref(false)
 const useCustom = ref(true)
 const rows = ref<Row[]>([])
 const errors = reactive<Record<string, string>>({})
@@ -213,6 +216,37 @@ function removeRow(idx: number) {
 
 function editColor(row: Row) {
   row.custom = true
+}
+
+/**
+ * 2026-12-19：从全局「颜色→自定义传送指令」字典同步。
+ * 按 row.color（兼容 row.material_item 完整 item id）取指令，只填 customCommand 为空的行（不覆盖已填）。
+ * 不自动保存，用户仍需点「保存映射」。
+ */
+async function syncFromWarehouse() {
+  syncing.value = true
+  try {
+    const { data } = await mapArtApi.getGlobalSupplyCommands()
+    const commands = data?.item_commands || {}
+    let n = 0
+    for (const row of rows.value) {
+      if ((row.customCommand || '').trim()) continue
+      const cmd = (commands[row.color.trim()] || (row.material_item ? commands[row.material_item] : '') || '').trim()
+      if (!cmd) continue
+      row.customCommand = cmd
+      n++
+    }
+    if (n > 0) {
+      useCustom.value = true
+      ElMessage.success(`已从全局仓库同步 ${n} 条自定义传送指令（保存后生效）`)
+    } else {
+      ElMessage.info('无新增：没有可同步的全局传送指令')
+    }
+  } catch (e) {
+    ElMessage.error(errMsg(e, '从全局仓库同步失败'))
+  } finally {
+    syncing.value = false
+  }
 }
 
 /** 收集「颜色 → 指令」映射（只收非空自定义指令；启用且空=不覆盖） */

@@ -2836,6 +2836,8 @@ class BotRuntime:
                     break
                 if per_color and (self._supply_homes or self._item_commands):
                     # 逐色直传：优先用该色「自定义补货指令」（需求 1.3），无则回退 /ehomes <home>。
+                    # M1：未配逐色 cmd/home 的颜色不能 skip → 回退仓库锚点 go（每批一次）。
+                    anchor_ref: dict = {"sent": False}
                     for color, extra in batch.items():
                         if restocker.aborted:
                             break
@@ -2855,11 +2857,15 @@ class BotRuntime:
                             except Exception as e:
                                 self._activity("warn", f"逐色传送 {cmd} 异常：{e}")
                         else:
-                            self._activity("warn", f"{color} 未配置逐色传送指令/home，跳过该色取货（避免跨维度寻路）")
-                            continue
+                            # M1：该色未配逐色指令/home → 回退仓库锚点 go（每批只发一次），
+                            # 不能 skip（全局 16 色兜底下，非 16 色材料如 stone 否则永远补不到货）。
+                            if not await self._restock_position_for_color(color, anchor_ref=anchor_ref):
+                                continue
+                            stat["used_homes"].append(f"{color}->anchor")
+                            self._activity("info", f"{color} 未配置逐色传送指令/home → 回退仓库锚点 {anchor}")
                         # 2026-12-12：逐色传送后必须确认已在补货仓库维度，否则跳过该色（防跨维度寻路）
                         if not await self._verify_warehouse_dimension(timeout_s=5.0):
-                            self._activity("warn", f"逐色传送 {cmd} 后不在仓库维度，跳过该色取货（避免跨维度寻路）")
+                            self._activity("warn", f"逐色传送 {cmd or '仓库锚点'} 后不在仓库维度，跳过该色取货（避免跨维度寻路）")
                             continue
                         boxes = self._supply_boxes_for(color)
                         cur = await self._check_inventory_level(color)
