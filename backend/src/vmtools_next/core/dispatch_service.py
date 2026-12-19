@@ -128,6 +128,9 @@ def reset_progress_for_tests() -> None:
 _DB_CACHE_TTL_S = 2.5
 _DB_CACHE: dict[str, dict] = {}
 _DB_CACHE_LOCK = threading.Lock()
+# 每 task 一个「正在刷新」事件（single-flight，2026-12-19 504 事故修复）：
+# cache miss 时只有一个调用者真正跑 refresh_fn，其余等它完成后读缓存。
+_DB_CACHE_INFLIGHT: dict[str, threading.Event] = {}
 
 
 def get_db_placed_cache(task_id: str, refresh_fn, ttl: float = _DB_CACHE_TTL_S):
@@ -135,16 +138,47 @@ def get_db_placed_cache(task_id: str, refresh_fn, ttl: float = _DB_CACHE_TTL_S):
 
     ``refresh_fn() -> (coords:set[(x,y,z)], block_map:dict[(x,y,z)->block])``。
     命中返回的是缓存对象本身（只读使用；调用方不得原地修改）。
+
+    2026-12-19 504 事故修复：
+      - **single-flight**：同一 task 同时只允许一个调用者跑 refresh_fn，其余调用者
+        等它完成后直接读缓存（不再各自并发跑一次 O(placed) 的 ``_db_placed_snapshot``
+        —— 15 个并发就能把 SQLAlchemy 连接池 5+10 占满 → 全站 504）。
+      - **时间戳在 refresh 完成后取**：原实现在 refresh 之前取 now，470k 行的
+        ``_db_placed_snapshot`` 要 4~15s，回来时 TTL 2.5s 早已过期 → 每次轮询都 miss。
     """
-    now = time.monotonic()
-    with _DB_CACHE_LOCK:
-        ent = _DB_CACHE.get(task_id)
-        if ent is not None and (now - ent["ts"]) < ttl:
-            return ent["coords"], ent["block_map"]
-    coords, block_map = refresh_fn()
-    with _DB_CACHE_LOCK:
-        _DB_CACHE[task_id] = {"coords": coords, "block_map": block_map, "ts": now}
-    return coords, block_map
+    while True:
+        now = time.monotonic()
+        with _DB_CACHE_LOCK:
+            ent = _DB_CACHE.get(task_id)
+            if ent is not None and (now - ent["ts"]) < ttl:
+                return ent["coords"], ent["block_map"]
+            waiter = _DB_CACHE_INFLIGHT.get(task_id)
+            if waiter is None:
+                waiter = threading.Event()
+                _DB_CACHE_INFLIGHT[task_id] = waiter
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                coords, block_map = refresh_fn()
+            except BaseException:
+                with _DB_CACHE_LOCK:
+                    _DB_CACHE_INFLIGHT.pop(task_id, None)
+                    waiter.set()
+                raise
+            with _DB_CACHE_LOCK:
+                _DB_CACHE[task_id] = {
+                    "coords": coords,
+                    "block_map": block_map,
+                    # 时间戳必须在 refresh 完成后取（见上方说明）
+                    "ts": time.monotonic(),
+                }
+                _DB_CACHE_INFLIGHT.pop(task_id, None)
+                waiter.set()
+            return coords, block_map
+        # 已有 refresh 在跑：等它结束（事件）后回循环读缓存，不再并发 refresh
+        waiter.wait(timeout=30.0)
 
 
 def invalidate_db_placed_cache(task_id: Optional[str] = None) -> None:

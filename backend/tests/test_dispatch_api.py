@@ -305,6 +305,64 @@ def test_db_placed_cache_hit_and_ttl():
     assert calls["n"] == before + 1
 
 
+def test_db_placed_cache_single_flight():
+    """2026-12-19 504 事故回归：并发 cache miss 只能有一次 refresh。"""
+    import threading
+    import time
+
+    from vmtools_next.core import dispatch_service as ds
+
+    ds.invalidate_db_placed_cache("task-sf")
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def _refresh():
+        calls["n"] += 1
+        started.set()
+        release.wait(5)
+        return {(1, 64, 1)}, {(1, 64, 1): "minecraft:stone"}
+
+    results = {}
+
+    def _call(key):
+        results[key] = ds.get_db_placed_cache("task-sf", _refresh, ttl=60)
+
+    t1 = threading.Thread(target=_call, args=("a",))
+    t1.start()
+    assert started.wait(2), "首个调用应进入 refresh"
+    t2 = threading.Thread(target=_call, args=("b",))
+    t2.start()
+    time.sleep(0.1)
+    assert calls["n"] == 1, "并发调用只能有 1 次 refresh（single-flight）"
+    release.set()
+    t1.join(5)
+    t2.join(5)
+    assert calls["n"] == 1
+    assert results["a"][0] == results["b"][0] == {(1, 64, 1)}
+    ds.invalidate_db_placed_cache("task-sf")
+
+
+def test_db_placed_cache_timestamp_after_refresh():
+    """刷新耗时长于 TTL 时，回来后的缓存应仍命中（时间戳取 refresh 完成后）。"""
+    import time
+
+    from vmtools_next.core import dispatch_service as ds
+
+    ds.invalidate_db_placed_cache("task-ts")
+    calls = {"n": 0}
+
+    def _refresh():
+        calls["n"] += 1
+        time.sleep(0.15)
+        return {(1, 64, 1)}, {(1, 64, 1): "minecraft:stone"}
+
+    ds.get_db_placed_cache("task-ts", _refresh, ttl=0.1)
+    ds.get_db_placed_cache("task-ts", _refresh, ttl=0.1)
+    assert calls["n"] == 1, "时间戳应在 refresh 完成后取，不能在 refresh 前"
+    ds.invalidate_db_placed_cache("task-ts")
+
+
 # ─────────────── run#3：overview 在线口径统一 ───────────────
 
 def test_overview_stats_online_from_snapshot(monkeypatch):

@@ -83,7 +83,11 @@ class MonitorCollector:
             try:
                 metrics = self._collect_system_metrics()
                 self._metrics.append(metrics)
-                self._processes = self._collect_process_stats()
+                # 2026-12-19 504 事故修复：_collect_process_stats 里有同步 SQLAlchemy
+                # 查询（MccInstanceModel），原先直接在事件循环线程里跑 → 连接池被占满时
+                # 主线程卡在 pool.checkout 30s → 整个事件循环冻死 → 全站 504。
+                # 放到线程池执行，事件循环不再被同步 DB 阻塞。
+                self._processes = await asyncio.to_thread(self._collect_process_stats)
                 # Socket.IO 推送最新指标 + 进程快照（前端实时刷新；无 server 时忽略）
                 try:
                     from vmtools_next.data.db import sio
