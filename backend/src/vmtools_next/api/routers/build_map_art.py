@@ -2012,6 +2012,15 @@ def get_task_placed_blocks(task_id: str, since: Optional[int] = None,
             raise HTTPException(status_code=404, detail="任务不存在")
         total = task.total_blocks or 0
 
+        # 2026-12-19 504 事故补丁（复核）：上面的 SELECT 已让本 Session 进入事务并
+        # checkout 一条连接；get_db_placed_cache 的 single-flight 等待（可达 4~15s）
+        # 期间，等着的每个请求若各攥一条连接，池 5+10 仍会被打满。先 rollback 还连接
+        # 再等（rollback 会 expire task，之后只用已取出的标量 total）。
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
         coords, block_map = get_db_placed_cache(
             task_id, lambda: _db_placed_snapshot(db, task_id))
 
@@ -2063,6 +2072,13 @@ def get_task_progress(task_id: str, db: Session = Depends(get_db),
     status = lp.get("status") or task.status
     rate = float(lp.get("rate") or lp.get("net_rate") or 0.0)
     percent = round((placed / total) * 100.0, 1) if total else 0.0
+
+    # 2026-12-19 504 事故补丁（复核）：标量已取完，先 rollback 归还连接，
+    # 否则 get_db_placed_cache single-flight 等待期间每请求仍占一条连接（池 5+10）。
+    try:
+        db.rollback()
+    except Exception:
+        pass
 
     # ── bots ──
     bots: list[dict] = []

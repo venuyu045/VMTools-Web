@@ -363,6 +363,50 @@ def test_db_placed_cache_timestamp_after_refresh():
     ds.invalidate_db_placed_cache("task-ts")
 
 
+def test_progress_rolls_back_before_db_placed_cache(monkeypatch):
+    """2026-12-19 504 复核补丁：等 single-flight 之前应已 rollback 还回 DB 连接。"""
+    from vmtools_next.core import dispatch_service as ds
+
+    db = make_session()
+    try:
+        mk_map_task(db, "task-rb", status="completed", placed=1, total=10)
+        _add_placed_rows(db, "task-rb", [(1, 64, 1)])
+        seen = {}
+        orig = ds.get_db_placed_cache
+
+        def _spy(task_id, refresh_fn, ttl=2.5):
+            seen["in_tx"] = db.in_transaction()
+            return orig(task_id, refresh_fn, ttl)
+
+        monkeypatch.setattr(ds, "get_db_placed_cache", _spy)
+        bma_router.get_task_progress("task-rb", db=db, user=U())
+        assert seen.get("in_tx") is False, "调用 get_db_placed_cache 前应已 rollback（连接还池）"
+    finally:
+        db.close()
+
+
+def test_blocks_placed_rolls_back_before_db_placed_cache(monkeypatch):
+    """2026-12-19 504 复核补丁：/blocks/placed 同一路径也要先 rollback 再等。"""
+    from vmtools_next.core import dispatch_service as ds
+
+    db = make_session()
+    try:
+        mk_map_task(db, "task-rb2", status="completed", placed=1, total=10)
+        _add_placed_rows(db, "task-rb2", [(1, 64, 1)])
+        seen = {}
+        orig = ds.get_db_placed_cache
+
+        def _spy(task_id, refresh_fn, ttl=2.5):
+            seen["in_tx"] = db.in_transaction()
+            return orig(task_id, refresh_fn, ttl)
+
+        monkeypatch.setattr(ds, "get_db_placed_cache", _spy)
+        bma_router.get_task_placed_blocks("task-rb2", since=None, db=db, user=U())
+        assert seen.get("in_tx") is False, "调用 get_db_placed_cache 前应已 rollback（连接还池）"
+    finally:
+        db.close()
+
+
 # ─────────────── run#3：overview 在线口径统一 ───────────────
 
 def test_overview_stats_online_from_snapshot(monkeypatch):
