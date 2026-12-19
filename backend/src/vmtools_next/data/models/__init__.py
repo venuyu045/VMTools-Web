@@ -2,6 +2,7 @@
 from vmtools_next.data.models.warehouse import (  # noqa: F401
     WarehouseModel, MaterialItemModel, ContainerItemModel,
     ScanStatusModel, StorageZoneModel,
+    WarehouseScanSnapshotModel, WarehouseScanComparisonModel,
 )
 from vmtools_next.data.models.auth import (  # noqa: F401
     UserModel, OrganizationModel, WarehouseGroupModel,
@@ -53,6 +54,7 @@ __all__ = [
     # warehouse
     "WarehouseModel", "MaterialItemModel", "ContainerItemModel",
     "ScanStatusModel", "StorageZoneModel",
+    "WarehouseScanSnapshotModel", "WarehouseScanComparisonModel",
     # auth
     "UserModel", "OrganizationModel", "WarehouseGroupModel",
     # logistics

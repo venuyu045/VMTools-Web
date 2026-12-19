@@ -122,6 +122,47 @@
       </div>
     </el-card>
 
+    <!-- 与上次扫描对比 -->
+    <el-card shadow="never" style="margin-bottom: 20px">
+      <h3>与上次扫描对比</h3>
+      <template v-if="scanDiff.has_previous">
+        <p class="mono scan-diff-meta">
+          上次扫描 {{ formatTime(scanDiff.prev_scan_time) }} → 本次扫描 {{ formatTime(scanDiff.cur_scan_time) }}
+        </p>
+        <div class="scan-diff-summary">
+          <span class="diff-chip added">新增 {{ scanDiff.summary.added }}</span>
+          <span class="diff-chip removed">消失 {{ scanDiff.summary.removed }}</span>
+          <span class="diff-chip increased">增多 {{ scanDiff.summary.increased }}</span>
+          <span class="diff-chip decreased">减少 {{ scanDiff.summary.decreased }}</span>
+          <span class="diff-chip unchanged">未变 {{ scanDiff.summary.unchanged }}</span>
+        </div>
+        <el-table v-if="scanDiff.items.length" :data="scanDiff.items" size="small" max-height="420" style="margin-top: 12px">
+          <el-table-column label="物品" min-width="220">
+            <template #default="{ row }">
+              <span class="diff-item">
+                <ItemIcon :item-id="row.item_id" :name="row.item_name_zh || row.display_name" :size="22" />
+                <span>{{ row.item_name_zh || row.display_name || row.item_id }}</span>
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="上次数量" width="140">
+            <template #default="{ row }">{{ fmtExact(row.before) }}</template>
+          </el-table-column>
+          <el-table-column label="本次数量" width="140">
+            <template #default="{ row }">{{ fmtExact(row.after) }}</template>
+          </el-table-column>
+          <el-table-column label="变化量" width="140">
+            <template #default="{ row }">
+              <span :class="['diff-delta', row.delta > 0 ? 'plus' : 'minus']">{{ row.delta > 0 ? '+' : '' }}{{ fmtExact(row.delta) }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else description="与上次扫描相比无变化" :image-size="60" />
+      </template>
+      <el-empty v-else-if="scanDiff.cur_scan_time" description="首次扫描，暂无上次结果可对比" :image-size="60" />
+      <el-empty v-else description="暂无对比（需至少完成两次完整扫描）" :image-size="60" />
+    </el-card>
+
     <!-- 材料列表 -->
     <el-card shadow="never">
       <h3>材料列表 <span class="mono count-badge">{{ warehouseStore.materialTotal }} 种</span></h3>
@@ -150,6 +191,7 @@ import { useMccInstanceStore } from '@/stores/mccInstance'
 import { useSocketIO } from '@/composables/useSocketIO'
 import { warehouseApi } from '@/api/warehouse'
 import { boxCount, fmtBigNum, fmtExact } from '@/utils/format'
+import ItemIcon from '@/components/ItemIcon.vue'
 
 const route = useRoute()
 const warehouseStore = useWarehouseStore()
@@ -167,6 +209,50 @@ const zones = ref<WarehouseZone[]>([])
 const zoneForm = ref({
   name: '', minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0,
 })
+
+// 与上次扫描对比（GET /warehouses/{id}/scan-diff）
+interface ScanDiffSummary {
+  added: number
+  removed: number
+  increased: number
+  decreased: number
+  unchanged: number
+}
+interface ScanDiffItem {
+  item_id: string
+  display_name: string
+  item_name_zh: string
+  before: number
+  after: number
+  delta: number
+  change: string
+}
+interface ScanDiffResponse {
+  warehouse_id: string
+  has_previous: boolean
+  prev_scan_time: string | null
+  cur_scan_time: string | null
+  summary: ScanDiffSummary
+  items: ScanDiffItem[]
+}
+const emptyScanDiff = (): ScanDiffResponse => ({
+  warehouse_id: '',
+  has_previous: false,
+  prev_scan_time: null,
+  cur_scan_time: null,
+  summary: { added: 0, removed: 0, increased: 0, decreased: 0, unchanged: 0 },
+  items: [],
+})
+const scanDiff = ref<ScanDiffResponse>(emptyScanDiff())
+
+async function fetchScanDiff() {
+  try {
+    const { data } = await warehouseApi.getScanDiff(warehouseId.value)
+    if (data) scanDiff.value = data as ScanDiffResponse
+  } catch {
+    // 对比接口不可用时保持空态，不影响页面其它数据
+  }
+}
 
 async function fetchZones() {
   try {
@@ -264,6 +350,7 @@ async function refreshAll() {
     warehouseStore.fetchMaterials(warehouseId.value),
     warehouseStore.fetchScanStatus(warehouseId.value),
     fetchZones(),
+    fetchScanDiff(),
   ])
   teleportCmd.value = warehouseStore.currentWarehouse?.teleport_cmd ?? warehouseStore.currentWarehouse?.logistics_teleport_cmd ?? ''
 }
@@ -344,6 +431,18 @@ onBeforeUnmount(() => {
 .setting-label { white-space: nowrap; }
 .hint { color: var(--text-secondary); font-size: 13px; margin-top: 4px; }
 .zone-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.scan-diff-meta { color: var(--text-secondary); font-size: 13px; margin: 4px 0 8px; }
+.scan-diff-summary { display: flex; flex-wrap: wrap; gap: 8px; }
+.diff-chip { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid currentColor; }
+.diff-chip.added { color: #67c23a; }
+.diff-chip.removed { color: #f56c6c; }
+.diff-chip.increased { color: #e6a23c; }
+.diff-chip.decreased { color: #409eff; }
+.diff-chip.unchanged { color: var(--text-secondary); }
+.diff-item { display: flex; align-items: center; gap: 6px; }
+.diff-delta { font-weight: 600; }
+.diff-delta.plus { color: #67c23a; }
+.diff-delta.minus { color: #f56c6c; }
 
 /* ============ 移动端适配 ============ */
 @media (max-width: 768px) {

@@ -164,3 +164,40 @@ class StorageZoneModel(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     warehouse = relationship("WarehouseModel", back_populates="zones")
+
+
+class WarehouseScanSnapshotModel(Base):
+    """「上一次完整成功扫描」的聚合快照（下一次扫描对比的基线）。
+
+    每次完整成功扫描结束后整体覆盖（先删后插），只保留「上一次」一份，
+    不保留多期历史。失败/不完整的扫描不会触碰本表（避免污染基线）。
+    """
+
+    __tablename__ = "warehouse_scan_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    warehouse_fk = Column(String, ForeignKey("warehouses.warehouse_id"), index=True)
+    item_id = Column(String, index=True)
+    display_name = Column(String, default="")
+    count = Column(BigInteger, default=0)
+    scanned_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("idx_scan_snapshot_wh_item", "warehouse_fk", "item_id"),
+    )
+
+
+class WarehouseScanComparisonModel(Base):
+    """最近一次完整成功扫描算出的「与上次扫描对比」结果（每仓一行，覆盖更新）。
+
+    payload 为 JSON 文本：{summary: {...}, items: [...]}。
+    """
+
+    __tablename__ = "warehouse_scan_comparisons"
+
+    warehouse_fk = Column(String, ForeignKey("warehouses.warehouse_id"), primary_key=True)
+    prev_scan_at = Column(DateTime, nullable=True)
+    cur_scan_at = Column(DateTime, nullable=True)
+    has_previous = Column(Boolean, default=False, nullable=False)
+    payload = Column(Text, default="{}")
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))

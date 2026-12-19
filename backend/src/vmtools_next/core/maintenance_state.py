@@ -303,17 +303,31 @@ class MaintenanceStateMachine:
             pm = get_mineflayer_process_manager()
             if pm is None:
                 return True, "进程管理器未就绪（按端口可达判定）"
+            # 记录本次探活是否自己拉起了实例：只有 start_instance 返回 status == "started"
+            # 才算「本次启动」；返回 "running"（本来就在运行）或其它值都不能停。
+            spawned = False
             try:
-                await pm.start_instance(inst.instance_id)
+                start_result = await pm.start_instance(inst.instance_id)
+                spawned = isinstance(start_result, dict) and start_result.get("status") == "started"
             except Exception as e:  # noqa: BLE001
                 logger.debug("probe bot start failed: %s", e)
-            deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline:
-                client = _get_client()
-                if client is not None and getattr(client, "is_connected", False):
-                    return True, "备用bot登录成功"
-                await asyncio.sleep(1.0)
-            return False, f"备用bot登录失败（{wait_s:.0f}s 内未连接）"
+
+            # 本次探活拉起的实例：无论成功 / 失败 / 超时 / 异常，返回前都要停掉。
+            try:
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline:
+                    client = _get_client()
+                    if client is not None and getattr(client, "is_connected", False):
+                        return True, "备用bot登录成功"
+                    await asyncio.sleep(1.0)
+                return False, f"备用bot登录失败（{wait_s:.0f}s 内未连接）"
+            finally:
+                if spawned:
+                    try:
+                        await pm.stop_instance(inst.instance_id, preserve_desired_state=False)
+                    except Exception as e:  # noqa: BLE001
+                        # 停止失败只记 warning，不影响本次探活结果
+                        logger.warning("probe bot stop failed: %s", e)
         except Exception as e:  # noqa: BLE001
             # 探测机制本身异常不应误判维护：按「端口可达」处理
             return True, f"备用探测异常（按端口可达判定）：{e}"

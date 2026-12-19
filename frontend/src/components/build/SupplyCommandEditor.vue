@@ -22,7 +22,15 @@
       <el-table-column label="颜色" width="150">
         <template #default="{ row, $index }">
           <div class="sce-color-cell">
-            <i class="sce-dot" :style="{ background: colorDot(row) }" />
+            <!-- 有 material_item 的行用真实物品图标；手动添加的「自定义颜色」行（material_item 为空）保留色块兜底 -->
+            <ItemIcon
+              v-if="row.material_item"
+              :item-id="row.material_item"
+              :name="row.display_name"
+              :size="20"
+              class="sce-item-icon"
+            />
+            <i v-else class="sce-dot" :style="{ background: colorDot(row) }" />
             <el-input
               v-if="row.custom"
               v-model="row.color"
@@ -73,6 +81,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import ItemIcon from '@/components/ItemIcon.vue'
 import { mapArtApi, type SupplyColorMapping } from '@/api/mapArt'
 import { errMsg } from '@/utils/error'
 
@@ -101,6 +110,7 @@ const validateOk = ref(false)
 // 已加载的基础指令（保存映射时一并回传，避免后端未支持 item_commands 时把 go/save/return 重置为默认）
 const baseCfg = ref({ go: '', save: '', return: '', return_fixed: '' })
 
+/** 兜底色块用：FNV-1a 哈希伪随机色，仅用于没有 material_item 的「自定义颜色」行 */
 function colorDot(row: Row): string {
   const seed = row.material_item || row.color || 'x'
   let h = 2166136261
@@ -299,9 +309,10 @@ defineExpose({ reload: load })
 .sce-spacer { flex: 1; }
 .sce-empty { color: var(--text-muted); font-size: 12px; padding: 14px 0; text-align: center; }
 .sce-table { width: 100%; }
-.sce-color-cell { display: flex; align-items: center; gap: 6px; }
+.sce-color-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sce-item-icon { flex-shrink: 0; border-radius: 3px; }
 .sce-dot { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--border-default); flex-shrink: 0; }
-.sce-color-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sce-color-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sce-color-input { width: 96px; }
 .sce-idx { color: var(--text-muted); font-size: 11px; margin-left: auto; }
 .sce-mat, .sce-default { font-size: 12px; color: var(--text-secondary); }

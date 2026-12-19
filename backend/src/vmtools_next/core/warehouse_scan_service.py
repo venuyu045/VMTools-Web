@@ -10,6 +10,7 @@ Called by the Socket.IO scan_control flow after a scan finishes/cancels/fails.
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -23,6 +24,8 @@ from vmtools_next.data.models.warehouse import (
     MaterialItemModel,
     ScanStatusModel,
     WarehouseModel,
+    WarehouseScanComparisonModel,
+    WarehouseScanSnapshotModel,
 )
 
 logger = logging.getLogger("vmtools.warehouse_scan_service")
@@ -112,6 +115,107 @@ def _bulk_insert(db: Session, model, rows: list[dict], batch: int = 10000) -> No
         db.commit()
 
 
+def _empty_diff_summary() -> dict[str, int]:
+    """空对比 summary（首次扫描 / 无变化时使用）。"""
+    return {"added": 0, "removed": 0, "increased": 0, "decreased": 0, "unchanged": 0}
+
+
+def _build_scan_diff(prev_rows: list, agg: dict[str, tuple[str, int]]) -> tuple[dict, list]:
+    """对比「上一次完整成功扫描快照」与「本次 agg」，返回 (summary, items)。
+
+    change 四类：added（上次没有）、removed（本次没有）、increased（变多）、
+    decreased（变少）；items 只列有变化的，按 |delta| 降序。
+    """
+    prev: dict[str, tuple[str, int]] = {}
+    for row in prev_rows:
+        if row.item_id:
+            prev[row.item_id] = (row.display_name or row.item_id, int(row.count or 0))
+
+    summary = _empty_diff_summary()
+    items: list[dict] = []
+    for item_id in set(prev) | set(agg):
+        before_name, before_count = prev.get(item_id, ("", 0))
+        after_name, after_count = agg.get(item_id, ("", 0))
+        before = int(before_count or 0)
+        after = int(after_count or 0)
+        delta = after - before
+        if delta == 0:
+            summary["unchanged"] += 1
+            continue
+        if before == 0:
+            change = "added"
+        elif after == 0:
+            change = "removed"
+        elif delta > 0:
+            change = "increased"
+        else:
+            change = "decreased"
+        summary[change] += 1
+        display_name = after_name or before_name or item_id
+        items.append({
+            "item_id": item_id,
+            "display_name": display_name,
+            "item_name_zh": get_item_zh(item_id, display_name),
+            "before": before,
+            "after": after,
+            "delta": delta,
+            "change": change,
+        })
+    items.sort(key=lambda it: (-abs(it["delta"]), it["item_id"]))
+    return summary, items
+
+
+def _update_scan_baseline(db: Session, warehouse_id: str,
+                          agg: dict[str, tuple[str, int]],
+                          now: datetime) -> None:
+    """完整成功扫描后：写「与上次扫描对比」记录，并用本次 agg 覆盖基线快照。
+
+    只能在 status == "finished" 且 failed_containers == 0 时调用；
+    非完整/非 finished 的扫描不得调用（不能污染基线）。
+    """
+    prev_rows = db.query(WarehouseScanSnapshotModel).filter(
+        WarehouseScanSnapshotModel.warehouse_fk == warehouse_id).all()
+    rec = db.query(WarehouseScanComparisonModel).filter(
+        WarehouseScanComparisonModel.warehouse_fk == warehouse_id).first()
+
+    prev_times = [r.scanned_at for r in prev_rows if r.scanned_at is not None]
+    # 空仓库的「上一次完整扫描」快照没有任何行，用对比记录的 cur_scan_at 兜底判定
+    has_previous = bool(prev_rows) or (rec is not None and rec.cur_scan_at is not None)
+    if has_previous:
+        prev_scan_at = max(prev_times) if prev_times else (rec.cur_scan_at if rec else None)
+        summary, items = _build_scan_diff(prev_rows, agg)
+    else:
+        prev_scan_at = None
+        summary, items = _empty_diff_summary(), []
+
+    payload = json.dumps({"summary": summary, "items": items}, ensure_ascii=False)
+    if rec is None:
+        rec = WarehouseScanComparisonModel(warehouse_fk=warehouse_id)
+        db.add(rec)
+    rec.prev_scan_at = prev_scan_at
+    rec.cur_scan_at = now
+    rec.has_previous = has_previous
+    rec.payload = payload
+    rec.updated_at = now
+
+    # 覆盖快照：旧基线删除后写入本次 agg（只保留「上一次」）
+    db.query(WarehouseScanSnapshotModel).filter(
+        WarehouseScanSnapshotModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
+    rows = [
+        {
+            "warehouse_fk": warehouse_id,
+            "item_id": item_id,
+            "display_name": name or item_id,
+            "count": int(count or 0),
+            "scanned_at": now,
+        }
+        for item_id, (name, count) in agg.items()
+    ]
+    if rows:
+        db.bulk_insert_mappings(WarehouseScanSnapshotModel, rows)
+    db.commit()
+
+
 def persist_scan_results(db: Session, warehouse_id: str,
                          results: dict[str, ContainerSnapshot],
                          total_containers: int = 0,
@@ -127,15 +231,6 @@ def persist_scan_results(db: Session, warehouse_id: str,
     if not wh:
         raise ValueError(f"Warehouse not found: {warehouse_id}")
 
-    # 0. 清空旧数据（独立事务提交，避免与后续大批量插入混在同一超大事务）
-    db.query(MaterialItemModel).filter(
-        MaterialItemModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
-    db.query(ContainerItemModel).filter(
-        ContainerItemModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
-    db.query(ContainerItemDetailModel).filter(
-        ContainerItemDetailModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
-    db.commit()
-
     # 1. 聚合 material_items：{item_id → (display_name, count)}
     agg: dict[str, tuple[str, int]] = {}
     for snap in results.values():
@@ -146,6 +241,24 @@ def persist_scan_results(db: Session, warehouse_id: str,
                 agg[item.item_id] = (agg[item.item_id][0], agg[item.item_id][1] + item.count)
             else:
                 agg[item.item_id] = (item.display_name or item.item_id, item.count)
+
+    # 2. 与「上一次完整成功扫描」对比并更新基线（仅有 status=="finished" 且
+    #    failed_containers==0 的完整成功扫描才做）：非完整 / 非 finished 的扫描
+    #    （cancelled、failed_containers>0）不碰 snapshot/comparison，避免污染基线。
+    #    必须在清空/覆盖旧数据之前读上一次的 snapshot。
+    now = datetime.now(timezone.utc)
+    if status == "finished" and failed_containers == 0:
+        _update_scan_baseline(db, warehouse_id, agg, now)
+
+    # 3. 清空旧数据（独立事务提交，避免与后续大批量插入混在同一超大事务）
+    db.query(MaterialItemModel).filter(
+        MaterialItemModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
+    db.query(ContainerItemModel).filter(
+        ContainerItemModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
+    db.query(ContainerItemDetailModel).filter(
+        ContainerItemDetailModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
+    db.commit()
+
     _bulk_insert(db, MaterialItemModel, [
         {
             "warehouse_fk": warehouse_id,
@@ -156,7 +269,7 @@ def persist_scan_results(db: Session, warehouse_id: str,
         for item_id, (name, count) in agg.items()
     ])
 
-    # 2. container_items（每容器一行）+ container_item_details（每容器每物品一行）
+    # 4. container_items（每容器一行）+ container_item_details（每容器每物品一行）
     #    边遍历边攒，攒够一批就批量插入并 commit，避免几十万行挤在内存/一个事务。
     _DETAIL_BATCH = 5000
     cont_rows: list[dict] = []
@@ -202,11 +315,11 @@ def persist_scan_results(db: Session, warehouse_id: str,
     _bulk_insert(db, ContainerItemModel, cont_rows, batch=10000)
     _bulk_insert(db, ContainerItemDetailModel, detail_rows, batch=_DETAIL_BATCH)
 
-    # 3. Update warehouse stats
+    # 5. Update warehouse stats
     wh.container_count = len(results)
     wh.total_items = sum(s.total_items for s in results.values())
     wh.last_scan_time = datetime.now(timezone.utc)
-    # 4. Update scan_status
+    # 6. Update scan_status
     st = db.query(ScanStatusModel).filter(
         ScanStatusModel.warehouse_fk == warehouse_id).first()
     if st is None:

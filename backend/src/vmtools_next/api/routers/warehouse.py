@@ -24,6 +24,8 @@ from vmtools_next.data.models.warehouse import (
     ScanStatusModel,
     StorageZoneModel,
     WarehouseModel,
+    WarehouseScanComparisonModel,
+    WarehouseScanSnapshotModel,
 )
 
 router = APIRouter(prefix="/api/warehouses", tags=["warehouses"])
@@ -123,6 +125,35 @@ class ScanStatusResponse(BaseModel):
     items_scanned: int = 0
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
+
+
+class ScanDiffSummary(BaseModel):
+    """与上次扫描对比的汇总计数（按物品种类数）。"""
+    added: int = 0
+    removed: int = 0
+    increased: int = 0
+    decreased: int = 0
+    unchanged: int = 0
+
+
+class ScanDiffItem(BaseModel):
+    """单个有变化的物品：before=上次数量，after=本次数量，delta=after-before。"""
+    item_id: str
+    display_name: str = ""
+    item_name_zh: str = ""
+    before: int = 0
+    after: int = 0
+    delta: int = 0
+    change: str = ""  # added | removed | increased | decreased
+
+
+class ScanDiffResponse(BaseModel):
+    warehouse_id: str
+    has_previous: bool = False
+    prev_scan_time: Optional[str] = None
+    cur_scan_time: Optional[str] = None
+    summary: ScanDiffSummary = Field(default_factory=ScanDiffSummary)
+    items: list[ScanDiffItem] = Field(default_factory=list)
 
 
 # ── 物品搜索（仓库状态页） ──
@@ -405,6 +436,11 @@ def get_warehouse(warehouse_id: str, db: Session = Depends(get_db),
 def delete_warehouse(warehouse_id: str, db: Session = Depends(get_db),
                      user=Depends(require_admin)):
     wh = _get_scoped_warehouse(db, user, warehouse_id)
+    # 一并清掉扫描对比相关两新表里该仓的行（无外键级联，显式删除）
+    db.query(WarehouseScanSnapshotModel).filter(
+        WarehouseScanSnapshotModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
+    db.query(WarehouseScanComparisonModel).filter(
+        WarehouseScanComparisonModel.warehouse_fk == warehouse_id).delete(synchronize_session=False)
     db.delete(wh)
     db.commit()
     return {"status": "deleted"}
@@ -581,4 +617,43 @@ def get_scan_status(warehouse_id: str, db: Session = Depends(get_db),
         items_scanned=st.items_scanned or 0,
         started_at=st.started_at.isoformat() if st.started_at else None,
         finished_at=st.finished_at.isoformat() if st.finished_at else None,
+    )
+
+
+# ── 与上次扫描对比 ──────────────────────────────────────────────────────
+
+@router.get("/{warehouse_id}/scan-diff", response_model=ScanDiffResponse)
+def get_scan_diff(warehouse_id: str, db: Session = Depends(get_db),
+                  user=Depends(get_optional_user)):
+    """返回该仓库「本次完整成功扫描」对比「上一次完整成功扫描」的差异。
+
+    无对比记录时返回 has_previous=false、空 summary / items（不 404）。
+    """
+    wh = _get_scoped_warehouse(db, user, warehouse_id)
+    rec = db.query(WarehouseScanComparisonModel).filter(
+        WarehouseScanComparisonModel.warehouse_fk == wh.warehouse_id).first()
+    if not rec:
+        return ScanDiffResponse(warehouse_id=wh.warehouse_id)
+
+    try:
+        payload = json.loads(rec.payload or "{}")
+    except Exception:
+        payload = {}
+    raw_summary = payload.get("summary") or {}
+    raw_items = payload.get("items") or []
+    summary = ScanDiffSummary(**{
+        key: int(raw_summary.get(key, 0) or 0)
+        for key in ("added", "removed", "increased", "decreased", "unchanged")
+    })
+    try:
+        items = [ScanDiffItem(**it) for it in raw_items if isinstance(it, dict)]
+    except Exception:
+        items = []
+    return ScanDiffResponse(
+        warehouse_id=wh.warehouse_id,
+        has_previous=bool(rec.has_previous),
+        prev_scan_time=rec.prev_scan_at.isoformat() if rec.prev_scan_at else None,
+        cur_scan_time=rec.cur_scan_at.isoformat() if rec.cur_scan_at else None,
+        summary=summary,
+        items=items,
     )

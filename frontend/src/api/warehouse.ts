@@ -47,6 +47,10 @@ export const warehouseApi = {
     getScanStatus(id: string) {
     return client.get(`/warehouses/${id}/scan-status`)
     },
+    // 与上次完整成功扫描的差异（无记录时 has_previous=false、items=[]）
+    getScanDiff(id: string) {
+      return client.get(`/warehouses/${id}/scan-diff`)
+    },
     getScanQueue() {
     return client.get(`/warehouses/scan-queue`)
     },
