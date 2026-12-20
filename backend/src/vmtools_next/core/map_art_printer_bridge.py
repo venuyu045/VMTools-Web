@@ -3578,6 +3578,12 @@ class MapArtSweeperCoordinator:
                 except Exception:
                     pass
                 await self._strip_residual_pass(reg, unplaced, timeout_s=120.0)
+                # 2026-12-21：引擎 reconcile 直接报 completed（done=4）时不会带 placed_cells →
+                # _placed_dirty 为空。再用世界真值 _region_unplaced 复核一次（命中会 _record_placed）。
+                try:
+                    await self._region_unplaced(reg)
+                except Exception:
+                    pass
                 # 2026-12-21：残差放完先 flush（_status 已把 placed_cells 记入 _placed_dirty）。
                 # 不 flush → _db_unplaced_targets 仍读到旧 placed=False → got=0 又判「未齐」。
                 try:
