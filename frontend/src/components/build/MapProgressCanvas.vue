@@ -14,6 +14,14 @@
       <span class="lg"><i class="sw unplaced" /> 未放置</span>
       <span class="lg"><i class="sw dot" /> 当前 Bot</span>
       <span class="lg"><i class="sw band" /> 当前扫描带</span>
+      <span class="mpc-ov-toggle" title="显示 / 隐藏当前扫描带">
+        <el-switch v-model="showBand" size="small" />
+        <span>扫描带</span>
+      </span>
+      <span class="mpc-ov-toggle" title="显示 / 隐藏 Bot 位置标记">
+        <el-switch v-model="showBots" size="small" />
+        <span>Bot 位置</span>
+      </span>
       <span class="mpc-spacer" />
       <el-button v-if="hasData" size="small" text @click="zoomBy(0.8)" :disabled="zoom <= 1">−</el-button>
       <el-button v-if="hasData" size="small" text @click="zoomBy(1.25)" :disabled="zoom >= 16">+</el-button>
@@ -115,6 +123,45 @@ interface BotMarker { x: number; z: number; color: string; label: string }
 interface BandRect { x0: number; z0: number; x1: number; z1: number }
 const liveBots = ref<BotMarker[]>([])
 const liveBands = ref<BandRect[]>([])
+// 2026-12-20：叠加层显示开关（默认开）。可分别关掉「当前扫描带」与「Bot 位置」渲染。
+// 偏好写 localStorage，刷新/切页后保持；点一次只影响当前浏览器。
+const showBand = ref(true)
+const showBots = ref(true)
+const OVERLAY_PREF_KEY = 'vmtools-mapart-preview-overlay'
+
+function loadOverlayPrefs() {
+  try {
+    const raw = localStorage.getItem(OVERLAY_PREF_KEY)
+    if (!raw) return
+    const p = JSON.parse(raw)
+    if (p && typeof p === 'object') {
+      if (typeof p.showBand === 'boolean') showBand.value = p.showBand
+      if (typeof p.showBots === 'boolean') showBots.value = p.showBots
+    }
+  } catch {
+    /* 本地偏好损坏/不可用时保持默认（显示） */
+  }
+}
+
+/** 把 /progress 的 bands[] 与 bots[].band 归一化并去重（同一矩形两处都会给，避免叠加两次） */
+function collectBandRects(data: any): BandRect[] {
+  const out: BandRect[] = []
+  const seen = new Set<string>()
+  const add = (x0: any, z0: any, x1: any, z1: any) => {
+    const n = [Number(x0), Number(z0), Number(x1), Number(z1)]
+    if (!n.every(Number.isFinite)) return
+    const key = n.join(',')
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ x0: n[0], z0: n[1], x1: n[2], z1: n[3] })
+  }
+  for (const bd of data?.bands || []) add(bd?.x0, bd?.z0, bd?.x1, bd?.z1)
+  for (const pb of data?.bots || []) {
+    const band = pb?.band
+    if (Array.isArray(band) && band.length === 4) add(band[0], band[1], band[2], band[3])
+  }
+  return out
+}
 
 const pct = computed(() => {
   if (totalCount.value <= 0) return 0
@@ -565,8 +612,10 @@ function initFromBlocks(data: any): boolean {
     }
   }
 
-  totalCount.value = data?.total ?? countCells
-  placedCount.value = countPlaced
+  totalCount.value = Number(data?.total ?? countCells) || countCells
+  // 2026-12-20：/blocks 顶层带 placed（task.placed_blocks 权威值）；runs 里的 placed 位在
+  // 大图 compact / 重启过渡时可能滞后 → 优先用顶层 placed，缺失才回退逐格计数。
+  placedCount.value = typeof data?.placed === 'number' ? data.placed : countPlaced
 
   if (!countCells || !Number.isFinite(bMinX) || !Number.isFinite(bMinZ)) {
     offscreen = null
@@ -892,36 +941,40 @@ function redraw() {
   ctx.imageSmoothingEnabled = false
   ctx.drawImage(offscreen, 0, 0, w, h)
 
-  // 扫描带高亮（半透明橙/黄覆盖）
+  // 扫描带高亮（半透明橙/黄覆盖）—— 可用「扫描带」开关关闭
   const sx = w / cellW
   const sz = h / cellH
-  for (const band of liveBands.value) {
-    const bx = (band.x0 - minX) * sx
-    const bz = (band.z0 - minZ) * sz
-    const bw = (band.x1 - band.x0 + 1) * sx
-    const bh = (band.z1 - band.z0 + 1) * sz
-    ctx.fillStyle = 'rgba(217, 119, 87, 0.16)'
-    ctx.fillRect(bx, bz, bw, bh)
-    ctx.strokeStyle = 'rgba(217, 119, 87, 0.85)'
-    ctx.lineWidth = 1.5 / z
-    ctx.strokeRect(bx + 0.5, bz + 0.5, bw - 1, bh - 1)
+  if (showBand.value) {
+    for (const band of liveBands.value) {
+      const bx = (band.x0 - minX) * sx
+      const bz = (band.z0 - minZ) * sz
+      const bw = (band.x1 - band.x0 + 1) * sx
+      const bh = (band.z1 - band.z0 + 1) * sz
+      ctx.fillStyle = 'rgba(217, 119, 87, 0.16)'
+      ctx.fillRect(bx, bz, bw, bh)
+      ctx.strokeStyle = 'rgba(217, 119, 87, 0.85)'
+      ctx.lineWidth = 1.5 / z
+      ctx.strokeRect(bx + 0.5, bz + 0.5, bw - 1, bh - 1)
+    }
   }
 
-  // Bot 标记（位置点 + 标签）
-  ctx.font = `${Math.max(7, Math.round(11 / Math.sqrt(z)))}px sans-serif`
-  ctx.textBaseline = 'bottom'
-  for (const b of liveBots.value) {
-    const bx = (b.x - minX + 0.5) * sx
-    const bz = (b.z - minZ + 0.5) * sz
-    ctx.beginPath()
-    ctx.arc(bx, bz, Math.max(2.5, 5 / Math.sqrt(z)), 0, Math.PI * 2)
-    ctx.fillStyle = b.color
-    ctx.fill()
-    ctx.lineWidth = 1.5 / z
-    ctx.strokeStyle = '#ffffff'
-    ctx.stroke()
-    ctx.fillStyle = b.color
-    ctx.fillText(b.label, bx + 8 / Math.sqrt(z), bz + 2 / Math.sqrt(z))
+  // Bot 标记（位置点 + 标签）—— 可用「Bot 位置」开关关闭
+  if (showBots.value) {
+    ctx.font = `${Math.max(7, Math.round(11 / Math.sqrt(z)))}px sans-serif`
+    ctx.textBaseline = 'bottom'
+    for (const b of liveBots.value) {
+      const bx = (b.x - minX + 0.5) * sx
+      const bz = (b.z - minZ + 0.5) * sz
+      ctx.beginPath()
+      ctx.arc(bx, bz, Math.max(2.5, 5 / Math.sqrt(z)), 0, Math.PI * 2)
+      ctx.fillStyle = b.color
+      ctx.fill()
+      ctx.lineWidth = 1.5 / z
+      ctx.strokeStyle = '#ffffff'
+      ctx.stroke()
+      ctx.fillStyle = b.color
+      ctx.fillText(b.label, bx + 8 / Math.sqrt(z), bz + 2 / Math.sqrt(z))
+    }
   }
   ctx.restore()
 }
@@ -997,19 +1050,8 @@ async function pollProgress(force = false) {
     if (typeof data.version === 'number') version = Math.max(version, data.version)
     if (typeof data.placed === 'number') placedCount.value = data.placed
     if (typeof data.total === 'number') totalCount.value = data.total
-    // 扫描带
-    const bands: BandRect[] = []
-    for (const bd of data.bands || []) {
-      if (bd && Number.isFinite(bd.x0)) bands.push({ x0: bd.x0, z0: bd.z0, x1: bd.x1, z1: bd.z1 })
-    }
-    // 每 bot 的 band 兜底
-    for (const pb of data.bots || []) {
-      const band = pb.band
-      if (Array.isArray(band) && band.length === 4) {
-        bands.push({ x0: band[0], z0: band[1], x1: band[2], z1: band[3] })
-      }
-    }
-    liveBands.value = bands
+    // 扫描带 + 每 bot 的 band 兜底（去重，同一矩形只画一次）
+    liveBands.value = collectBandRects(data)
     // Bot 标记
     liveBots.value = (data.bots || [])
       .filter((pb) => Number.isFinite(pb.x) && Number.isFinite(pb.z))
@@ -1058,20 +1100,18 @@ function onDelta(data: any) {
 function onProgress(data: any) {
   if (!data || (data.task_id && data.task_id !== props.taskId)) return
   if (typeof data.version === 'number') version = Math.max(version, data.version)
+  // 2026-12-20：socket 的 build_progress 用 placed_blocks/total_blocks 字段；
+  // 之前 onProgress 完全没更新 placedCount → 进入 socket 通道后预览头一直停在首帧计数。
+  if (typeof data.placed_blocks === 'number') placedCount.value = data.placed_blocks
+  else if (typeof data.placed === 'number') placedCount.value = data.placed
+  if (typeof data.total_blocks === 'number') totalCount.value = data.total_blocks
+  else if (typeof data.total === 'number') totalCount.value = data.total
   if (Array.isArray(data.bots)) {
     liveBots.value = data.bots
       .filter((pb: any) => Number.isFinite(pb.x) && Number.isFinite(pb.z))
       .map((pb: any) => ({ x: Number(pb.x), z: Number(pb.z), color: stableColor(pb.bot_id), label: pb.bot_id }))
   }
-  const bands: BandRect[] = []
-  for (const pb of data.bots || []) {
-    const band = pb?.band
-    if (Array.isArray(band) && band.length === 4) bands.push({ x0: band[0], z0: band[1], x1: band[2], z1: band[3] })
-  }
-  if (Array.isArray(data.bands)) {
-    for (const bd of data.bands) if (bd) bands.push({ x0: bd.x0, z0: bd.z0, x1: bd.x1, z1: bd.z1 })
-  }
-  if (bands.length) liveBands.value = bands
+  liveBands.value = collectBandRects(data)
   redraw()
 }
 
@@ -1084,6 +1124,7 @@ function onResize() {
 }
 
 onMounted(async () => {
+  loadOverlayPrefs()
   await loadFull()
   progressTimer = window.setInterval(() => pollProgress(false), 2500)
   placedTimer = window.setInterval(() => pollPlaced(false), 3000)
@@ -1130,6 +1171,16 @@ watch(
     }
   },
 )
+
+// 叠加层开关：切换即重绘 + 记住偏好（两个开关独立，可只关扫描带保留 Bot 位置）
+watch([showBand, showBots], () => {
+  try {
+    localStorage.setItem(OVERLAY_PREF_KEY, JSON.stringify({ showBand: showBand.value, showBots: showBots.value }))
+  } catch {
+    /* localStorage 不可用则仅本次生效 */
+  }
+  if (hasData.value) redraw()
+})
 </script>
 
 <style scoped>
@@ -1140,6 +1191,7 @@ watch(
 .mpc-stat { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
 .mpc-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
 .lg { display: inline-flex; align-items: center; gap: 5px; }
+.mpc-ov-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
 .sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; border: 1px solid var(--border-default); }
 .sw.placed { background: var(--accent); }
 .sw.unplaced { background: var(--border-strong); }

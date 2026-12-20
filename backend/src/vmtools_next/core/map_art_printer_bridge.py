@@ -1678,6 +1678,10 @@ class MapArtSweeperCoordinator:
                 self._build_strip_regions()
         else:
             self._build_regions()
+        # 2026-12-20：strip 模式先给「当前扫描带」一个正确初始值（第一段），
+        # 避免 start() 到首段装载之间 bands() 为空/回退旧竖带。
+        if self._strip_mode and self._strip_cur_region is None and self._regions:
+            self._strip_cur_region = self._regions[0]
         # 需求 1.1：构建 S 型扫描带（X/Z 水平面，奇带 +Z、偶带 -Z 往返）
         try:
             from vmtools_next.core.map_art.region_planner import plan_bands, bands_status
@@ -1722,7 +1726,22 @@ class MapArtSweeperCoordinator:
     # 需求 1.1 / 1.9：向 B/C 暴露的带状扫描与进度接口（getattr 防御式调用）
     # ══════════════════════════════════════════════════════════════
     def current_band(self, bot_id: Optional[str] = None) -> Optional[tuple[int, int, int, int]]:
-        """返回 Bot 当前所在扫描带的包围盒 (x0,z0,x1,z1)；无则 None（单 bot 忽略 bot_id）。"""
+        """返回 Bot 当前所在扫描带的包围盒 (x0,z0,x1,z1)；无则 None（单 bot 忽略 bot_id）。
+
+        2026-12-20 修复：strip_band / strip_sweep 逐区模式下，「当前扫描带」= 当前作业段
+        （``_strip_cur_region``）的包围盒。旧逻辑走 ``plan_bands``（固定按 X 分带 → 永远是
+        竖向长条），与 strip_band 的 ``walk_axis``（按长边自动选，本任务 1052×701 沿 X 横着
+        扫、段为 64×8 横条）对不上；旧 ``_bands`` 还是全图 117 条一起返回，2D 预览会把
+        整张图染上竖条。
+        """
+        if self._strip_mode:
+            reg = getattr(self, "_strip_cur_region", None)
+            if reg is None:
+                return None
+            try:
+                return (int(reg.x0), int(reg.z0), int(reg.x1), int(reg.z1))
+            except Exception:
+                return None
         if self._last_band is not None:
             return self._last_band
         if self._last_xyz is not None and self._bands:
@@ -1739,7 +1758,26 @@ class MapArtSweeperCoordinator:
         return int(self._progress_version)
 
     def bands(self) -> list:
-        """返回扫描带状态列表（供 2D 高亮）。"""
+        """返回扫描带状态列表（供 2D 高亮）。
+
+        2026-12-20 修复：逐区（strip_band / strip_sweep）只返回当前作业段，不再返回旧
+        ``plan_bands`` 的全图 117 条竖带 —— 旧逻辑下 2D 预览的「当前扫描带」是竖向的，
+        而 strip_band 实际按 ``walk_axis`` 横着扫（本任务 1052×701 → 沿 X，段为 64×8 横条）。
+        非逐区模式（region / autoAdvance）维持原 ``bands_status(self._bands)`` 不变。
+        """
+        if self._strip_mode:
+            reg = getattr(self, "_strip_cur_region", None)
+            if reg is None:
+                return []
+            try:
+                return [{
+                    "index": int(getattr(reg, "index", 0) or 0),
+                    "x0": int(reg.x0), "z0": int(reg.z0),
+                    "x1": int(reg.x1), "z1": int(reg.z1),
+                    "direction": int(getattr(reg, "direction", 1) or 1),
+                }]
+            except Exception:
+                return []
         try:
             from vmtools_next.core.map_art.region_planner import bands_status
             return bands_status(self._bands)
@@ -3474,6 +3512,9 @@ class MapArtSweeperCoordinator:
             except Exception as exc:
                 logger.debug("[%s] 启动大范围视野扫描失败（忽略）：%s", self.task_id, exc)
             for reg in self._regions:
+                # 2026-12-20：每轮换区先清空「当前扫描带」，避免上一段的 band 在新段装载前残留；
+                # 装载成功后由 _load_and_start_strip_region 写入新段。
+                self._strip_cur_region = None
                 if self._stop.is_set():
                     break
                 while not self._paused.is_set() and not self._stop.is_set():
