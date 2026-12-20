@@ -3578,6 +3578,12 @@ class MapArtSweeperCoordinator:
                 except Exception:
                     pass
                 await self._strip_residual_pass(reg, unplaced, timeout_s=120.0)
+                # 2026-12-21：残差放完先 flush（_status 已把 placed_cells 记入 _placed_dirty）。
+                # 不 flush → _db_unplaced_targets 仍读到旧 placed=False → got=0 又判「未齐」。
+                try:
+                    await asyncio.to_thread(self._flush_placed_now)
+                except Exception:
+                    pass
                 left = await asyncio.to_thread(self._db_unplaced_targets, reg)
                 got = max(0, len(unplaced) - len(left))
                 filled_total += got
