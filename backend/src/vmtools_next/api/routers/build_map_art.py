@@ -845,8 +845,8 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
         },
         "origin": {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z},
         "progress": {
-            "total_blocks": int(_plive.get("total_blocks") or task.total_blocks or 0),
-            "placed_blocks": int(_plive.get("placed_blocks") if _plive else (task.placed_blocks or 0)),
+            "total_blocks": int(_plive["total_blocks"] if _plive.get("total_blocks") is not None else (task.total_blocks or 0)),
+            "placed_blocks": int(_plive["placed_blocks"] if _plive.get("placed_blocks") is not None else (task.placed_blocks or 0)),
             "verified_blocks": task.verified_blocks,
         },
         "materials": [
@@ -2058,24 +2058,64 @@ def _db_placed_snapshot(db: Session, task_id: str) -> tuple[set, dict]:
     return set(block_map.keys()), block_map
 
 
+def _has_task_zx_index(db: Session) -> bool:
+    """检查 map_art_block_states 是否存在 idx_mapart_bs_task_zx 复合索引。
+
+    仅在 SQLite 上执行轻量 PRAGMA 检查；其它数据库（如 PostgreSQL）默认返回 True
+    沿用 keyset 分页路径。检查异常时保守返回 False，避免退化为多次临时排序。
+    """
+    try:
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "sqlite":
+            return True
+        from sqlalchemy import text as _sql
+        rows = db.execute(_sql("PRAGMA index_list('map_art_block_states')")).fetchall()
+        for r in rows:
+            # PRAGMA index_list 列序：seq, name, unique, origin, partial
+            if len(r) >= 2 and r[1] == "idx_mapart_bs_task_zx":
+                return True
+        return False
+    except Exception as e:
+        logger.debug("检查 idx_mapart_bs_task_zx 索引失败，回退单次游标扫描: %s", e)
+        return False
+
+
 def _iter_mapart_block_rows(db: Session, task_id: str,
                             batch_size: Optional[int] = None):
-    """大图 blocks 的 keyset 分页读取（§10.2）：按 (z, x, id) 升序，每批 ≤ batch_size 行。
+    """大图 blocks 的分页读取（§10.2）：按 (z, x, id) 升序，每批 ≤ batch_size 行。
 
-    为什么不用 OFFSET：大偏移会退化成反复全表重扫。
+    - 若存在 ``idx_mapart_bs_task_zx (task_id, z, x)`` 索引：走 keyset 分页
+      （``tuple_(z, x, id) > last`` + ``LIMIT``），无需 OFFSET、无临时排序。
+    - 若旧库尚未建立该索引（例如未重启触发 ``_create_indexes``）：回退为单次
+      ``yield_per(batch_size)`` 游标扫描，避免退化为「每批一次全量 temp B-tree 排序」
+      导致数十秒超时（47 万行无索引实测：95 页 keyset ≈ 32.8s）。
     为什么带 id：同一 (z,x) 可能有多个 y 层，(z,x) 不唯一；加自增主键 id 作 tiebreaker
     才能跨批稳定推进、不丢不重。
-    逐批只 yield 当前批的行 → 峰值内存与任务总行数解耦（runs 结果另计）。
     """
     from sqlalchemy import tuple_
 
     bs = int(batch_size or MAPART_BLOCKS_PAGE_SIZE)
+    base_q = db.query(
+        MapArtBlockState.id, MapArtBlockState.x, MapArtBlockState.z,
+        MapArtBlockState.expected_block, MapArtBlockState.placed,
+    ).filter(MapArtBlockState.task_id == task_id)
+
+    if not _has_task_zx_index(db):
+        logger.warning(
+            "[%s] 检测到 map_art_block_states 缺少索引 idx_mapart_bs_task_zx，"
+            "回退单次游标扫描以避免多次临时排序；请重启服务执行 _create_indexes 或手动建索引",
+            task_id,
+        )
+        ordered = base_q.order_by(
+            MapArtBlockState.z, MapArtBlockState.x, MapArtBlockState.id
+        )
+        for r in ordered.yield_per(bs):
+            yield r
+        return
+
     last = None
     while True:
-        q = db.query(
-            MapArtBlockState.id, MapArtBlockState.x, MapArtBlockState.z,
-            MapArtBlockState.expected_block, MapArtBlockState.placed,
-        ).filter(MapArtBlockState.task_id == task_id)
+        q = base_q
         if last is not None:
             q = q.filter(tuple_(
                 MapArtBlockState.z, MapArtBlockState.x, MapArtBlockState.id
@@ -2310,13 +2350,27 @@ def delete_task(task_id: str, db: Session = Depends(get_db), user=Depends(requir
 
 
 @router.get("/tasks/{task_id}/blocks")
-def get_task_blocks(task_id: str, db: Session = Depends(get_db), user=Depends(require_admin)):
-    """Return all block states for a task (for 3D frontend initialization).
+def get_task_blocks(
+    task_id: str,
+    compact: bool = False,
+    db: Session = Depends(get_db),
+    user=Depends(require_admin),
+):
+    """Return all block states for a task (for 2D/3D frontend initialization).
 
     ⚠️ 2026-08-18 大图优化：> 5 万块时返回【行内同色 run-length】（runs）而非逐格
     blocks——47 万块投影逐格 JSON ≈25MB 下载+解析卡死/占满带宽；runs 按行内
     连续同色合并（{z, x_start, x_end, block, placed}）数据量降 1~2 个数量级，
     前端直接按 run 绘制。小图（≤5 万）保持逐格 blocks 兼容旧逻辑。
+
+    ⚠️ 2026-12-20 生产实测优化（compact=1）：
+      线上任务 4d66828fc4e7（1052×701 = 737,452 块）合并后仍有 416,659 条 runs，
+      默认字典格式 JSON 高达 36.38 MB（gzip 后 3.19 MB），且 FastAPI 在**主事件循环**
+      执行 jsonable_encoder() 实测阻塞 5.70s + json.dumps 0.70s，叠加网络传输直接
+      触发 Axios 15s 超时（OpenResty 记录 17 次 499 / 15 次 200）。
+      传 compact=1 时在工作线程内直接序列化紧凑数组（palette + [z,x0,x1,pid,placed]）
+      并返回 Starlette Response，彻底绕过主事件循环 jsonable_encoder 阻塞，
+      同时将未压缩 JSON 从 36.38 MB 降至 9.15 MB（gzip 2.29 MB）。
 
     ── 坐标口径（2026-10-28 B7 修复）──
     本接口**一律返回世界坐标**，与 `GET /tasks/{id}` 声明一致：
@@ -2331,52 +2385,121 @@ def get_task_blocks(task_id: str, db: Session = Depends(get_db), user=Depends(re
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    total = task.total_blocks or 0
+    from sqlalchemy import func as _func
+    from starlette.responses import Response as _RawResponse
+    from vmtools_next.core.dispatch_service import get_progress_tracker
+
+    total = int(task.total_blocks or 0)
+    # 兜底：若任务元数据 total_blocks 过期或为 0，用真实行数判断是否走大图 runs 分支，
+    # 避免误走全量 ORM .all() 导致内存飙升或超时。
+    if total <= 50000:
+        actual_count = int(db.query(_func.count(MapArtBlockState.id)).filter(
+            MapArtBlockState.task_id == task_id
+        ).scalar() or 0)
+        if actual_count > total:
+            total = actual_count
+
+    # 只读获取当前进度追踪器版本号（不触发 DB 快照扫描），供前端首帧对齐增量游标，
+    # 防止首帧 version=0 与后端 version 失配而触发 reset 全量重载循环。
+    current_version = 0
+    try:
+        current_version = int(get_progress_tracker(task_id).version)
+    except Exception:
+        current_version = 0
+
     # Get bot assignments for region outlines
     bots = db.query(MapArtBotAssignment).filter(
         MapArtBotAssignment.task_id == task_id
     ).all()
+    bots_payload = [
+        {"bot_id": ba.bot_id, "bot_name": ba.bot_name, "state": ba.state,
+         "region": _region_world(ba, task)}
+        for ba in bots
+    ]
+    origin_payload = {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z}
+    size_payload = {"x": task.projection_size_x, "z": task.projection_size_z}
 
     if total > 50000:
-        # ── 大图：keyset 分页读 (x,z,expected,placed)（§10.2，2026-12-15 遗留清理）──
+        # ── 大图：分页/游标读 (x,z,expected,placed)（§10.2，2026-12-15 遗留清理）──
         # 原实现一次 `.fetchall()` 把 47 万行全读成元组 → 暂停态打开详情即内存/超时尖峰。
         # 改 _iter_mapart_block_rows 按 (z,x,id) 每批 ≤ MAPART_BLOCKS_PAGE_SIZE 行流式读，
         # 跨批延续 cur run 合并，峰值与总行数解耦（不再一次性物化）。
+        if compact:
+            palette: list[str] = []
+            palette_map: dict[str, int] = {}
+            compact_runs: list[list[int]] = []
+            cur_c: Optional[list[int]] = None
+            row_count = 0
+            for _id, _x, _z, _exp, _placed in _iter_mapart_block_rows(db, task_id):
+                row_count += 1
+                _xi = int(_x)
+                _zi = int(_z)
+                _exp_s = str(_exp or "")
+                _p = 1 if _placed else 0
+                pid = palette_map.get(_exp_s)
+                if pid is None:
+                    pid = len(palette)
+                    palette_map[_exp_s] = pid
+                    palette.append(_exp_s)
+                if cur_c is not None and cur_c[0] == _zi and cur_c[3] == pid \
+                        and cur_c[4] == _p and _xi == cur_c[2] + 1:
+                    cur_c[2] = _xi
+                else:
+                    cur_c = [_zi, _xi, _xi, pid, _p]
+                    compact_runs.append(cur_c)
+            payload_obj = {
+                "task_id": task_id,
+                "is_compact": True,
+                "is_runs": True,
+                "palette": palette,
+                "runs": compact_runs,
+                "coords": "world",
+                "version": current_version,
+                "total": row_count,
+                "placed": task.placed_blocks or 0,
+                "bots": bots_payload,
+                "origin": origin_payload,
+                "size": size_payload,
+            }
+            # 在工作线程内完成 JSON 序列化，返回 RawResponse 跳过主事件循环 jsonable_encoder
+            raw_json = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+            return _RawResponse(content=raw_json, media_type="application/json")
+
         runs: list[dict] = []
         cur: Optional[dict] = None
         row_count = 0
         for _id, _x, _z, _exp, _placed in _iter_mapart_block_rows(db, task_id):
             row_count += 1
+            _xi = int(_x)
+            _zi = int(_z)
+            _exp_s = str(_exp or "")
             _p = bool(_placed)
-            if cur and cur["z"] == _z and cur["block"] == _exp \
-                    and cur["placed"] == _p and _x == cur["x_end"] + 1:
-                cur["x_end"] = _x
+            if cur and cur["z"] == _zi and cur["block"] == _exp_s \
+                    and cur["placed"] == _p and _xi == cur["x_end"] + 1:
+                cur["x_end"] = _xi
             else:
-                cur = {"z": _z, "x_start": _x, "x_end": _x,
-                       "block": _exp, "placed": _p}
+                cur = {"z": _zi, "x_start": _xi, "x_end": _xi,
+                       "block": _exp_s, "placed": _p}
                 runs.append(cur)
         return {
             "task_id": task_id,
             "runs": runs,
             "is_runs": True,
             "coords": "world",
+            "version": current_version,
             "total": row_count,
             "placed": task.placed_blocks or 0,
             # 2026-10-28 B7：region 转世界坐标（与 get_task 一致）
-            "bots": [
-                {"bot_id": ba.bot_id, "bot_name": ba.bot_name, "state": ba.state,
-                 "region": _region_world(ba, task)}
-                for ba in bots
-            ],
-            "origin": {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z},
-            "size": {"x": task.projection_size_x, "z": task.projection_size_z},
+            "bots": bots_payload,
+            "origin": origin_payload,
+            "size": size_payload,
         }
 
     blocks = db.query(MapArtBlockState).filter(
         MapArtBlockState.task_id == task_id
     ).all()
 
-    return {
+    result = {
         "task_id": task_id,
         "blocks": [
             {"x": b.x, "y": b.y, "z": b.z,
@@ -2385,17 +2508,18 @@ def get_task_blocks(task_id: str, db: Session = Depends(get_db), user=Depends(re
             for b in blocks
         ],
         "coords": "world",
+        "version": current_version,
         # 2026-10-28 B7：region 转世界坐标（与 get_task 一致）
-        "bots": [
-            {"bot_id": ba.bot_id, "bot_name": ba.bot_name, "state": ba.state,
-             "region": _region_world(ba, task)}
-            for ba in bots
-        ],
-        "origin": {"x": task.origin_x, "y": task.origin_y, "z": task.origin_z},
-        "size": {"x": task.projection_size_x, "z": task.projection_size_z},
+        "bots": bots_payload,
+        "origin": origin_payload,
+        "size": size_payload,
         "total": len(blocks),
         "placed": task.placed_blocks or 0,
     }
+    if compact:
+        raw_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return _RawResponse(content=raw_json, media_type="application/json")
+    return result
 
 
 # ──────────────────────────────────────────────

@@ -1059,9 +1059,36 @@ function onBuildAlert(data: MapArtBuildAlert) {
 .paused-text { color: var(--warning); }
 .empty { color: var(--text-muted); padding: 12px 0; text-align: center; }
 
-/* 移动端：单列布局 */
+/* 移动端：单列自然流式布局（修复原 grid-template-rows: minmax(0,1fr) + height:100%
+   把第 1 行预览区 .canvas-area 压成 0px 导致手机上看不到预览页面的问题） */
 @media (max-width: 900px) {
-  .main-content { grid-template-columns: 1fr; }
-  .side-panels { max-height: none; }
+  .mapart-build-page {
+    height: auto;
+    min-height: 100%;
+    padding: 12px;
+  }
+  .page-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .header-right {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .main-content {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    min-height: auto;
+  }
+  .canvas-area {
+    overflow-y: visible;
+    min-height: auto;
+  }
+  .side-panels {
+    overflow-y: visible;
+    max-height: none;
+  }
 }
 </style>

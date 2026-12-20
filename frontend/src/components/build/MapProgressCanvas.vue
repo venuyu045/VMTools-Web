@@ -15,6 +15,8 @@
       <span class="lg"><i class="sw dot" /> 当前 Bot</span>
       <span class="lg"><i class="sw band" /> 当前扫描带</span>
       <span class="mpc-spacer" />
+      <el-button v-if="hasData" size="small" text @click="zoomBy(0.8)" :disabled="zoom <= 1">−</el-button>
+      <el-button v-if="hasData" size="small" text @click="zoomBy(1.25)" :disabled="zoom >= 16">+</el-button>
       <el-button v-if="zoom > 1" size="small" text type="primary" @click="resetView">重置缩放 ({{ zoom.toFixed(1) }}×)</el-button>
       <span class="mpc-hint">滚轮缩放 · 拖拽平移 · 悬停查看坐标</span>
     </div>
@@ -35,7 +37,10 @@
         ({{ hoverInfo.x }}, {{ hoverInfo.z }}) · {{ hoverInfo.block }} · {{ hoverInfo.placed ? '已放置' : '待放置' }}
       </div>
       <div v-if="loading" class="mpc-overlay">加载预览数据…</div>
-      <div v-else-if="errorMsg" class="mpc-overlay error">{{ errorMsg }}</div>
+      <div v-else-if="errorMsg" class="mpc-overlay error">
+        <span>{{ errorMsg }}</span>
+        <el-button size="small" type="primary" plain @click="loadFull">重试</el-button>
+      </div>
       <div v-else-if="!hasData" class="mpc-overlay">暂无方块数据（任务需先解析投影）</div>
     </div>
   </el-card>
@@ -154,22 +159,6 @@ function clampCh(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : Math.round(v)
 }
 
-/** 感知亮度（用于调饱和） */
-function luma(c: RGB): number {
-  return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-}
-
-/** 提高饱和度：以亮度为轴把各通道向外拉伸 */
-function saturate(c: RGB, s: number): RGB {
-  const l = luma(c)
-  return [clampCh(l + (c[0] - l) * s), clampCh(l + (c[1] - l) * s), clampCh(l + (c[2] - l) * s)]
-}
-
-/** 整体加/减亮度 */
-function shift(c: RGB, amt: number): RGB {
-  return [clampCh(c[0] + amt), clampCh(c[1] + amt), clampCh(c[2] + amt)]
-}
-
 // 明暗两套基准色（与 theme.css 的 --bg-elevated 相近）
 const BG_DARK: RGB = [34, 33, 25]
 const BG_LIGHT: RGB = [245, 243, 236]
@@ -178,34 +167,225 @@ function bgColor(): RGB {
   return isDark() ? BG_DARK : BG_LIGHT
 }
 
+// ── Minecraft 方块真实色板（兜底：后端 map_art_materials.color_hex 为空时不再退化为随机哈希伪色） ──
+const CONCRETE_COLORS: Record<string, RGB> = {
+  white: [207, 213, 214],
+  light_gray: [125, 125, 115],
+  gray: [54, 57, 61],
+  black: [8, 10, 15],
+  brown: [96, 59, 31],
+  red: [142, 32, 32],
+  orange: [224, 97, 0],
+  yellow: [240, 175, 21],
+  lime: [94, 168, 24],
+  green: [73, 91, 36],
+  cyan: [21, 119, 136],
+  light_blue: [35, 137, 198],
+  blue: [44, 46, 143],
+  purple: [100, 31, 156],
+  magenta: [169, 48, 159],
+  pink: [213, 101, 142],
+}
+
+const WOOL_COLORS: Record<string, RGB> = {
+  white: [233, 236, 236],
+  light_gray: [142, 142, 134],
+  gray: [62, 68, 71],
+  black: [20, 21, 25],
+  brown: [114, 71, 40],
+  red: [160, 39, 34],
+  orange: [240, 118, 19],
+  yellow: [248, 197, 39],
+  lime: [112, 185, 25],
+  green: [84, 109, 27],
+  cyan: [21, 137, 145],
+  light_blue: [58, 175, 217],
+  blue: [53, 57, 157],
+  purple: [121, 42, 172],
+  magenta: [189, 68, 179],
+  pink: [237, 141, 172],
+}
+
+const TERRACOTTA_COLORS: Record<string, RGB> = {
+  white: [209, 178, 161],
+  light_gray: [135, 106, 97],
+  gray: [57, 42, 35],
+  black: [37, 22, 16],
+  brown: [77, 51, 35],
+  red: [143, 61, 46],
+  orange: [161, 83, 37],
+  yellow: [186, 133, 35],
+  lime: [103, 117, 52],
+  green: [76, 83, 42],
+  cyan: [86, 91, 91],
+  light_blue: [113, 108, 137],
+  blue: [74, 59, 91],
+  purple: [118, 70, 86],
+  magenta: [149, 88, 108],
+  pink: [161, 78, 78],
+}
+
+const CONCRETE_POWDER_COLORS: Record<string, RGB> = {
+  white: [225, 227, 227],
+  light_gray: [154, 154, 148],
+  gray: [76, 81, 84],
+  black: [25, 26, 31],
+  brown: [125, 84, 53],
+  red: [168, 54, 50],
+  orange: [227, 131, 31],
+  yellow: [232, 199, 54],
+  lime: [125, 189, 41],
+  green: [97, 119, 44],
+  cyan: [36, 147, 157],
+  light_blue: [74, 180, 213],
+  blue: [70, 73, 166],
+  purple: [131, 55, 177],
+  magenta: [192, 83, 184],
+  pink: [228, 153, 181],
+}
+
+const COMMON_BLOCK_COLORS: Record<string, RGB> = {
+  stone: [125, 125, 125],
+  smooth_stone: [158, 158, 158],
+  cobblestone: [122, 122, 122],
+  mossy_cobblestone: [110, 118, 94],
+  stone_bricks: [122, 121, 122],
+  andesite: [136, 136, 136],
+  diorite: [188, 188, 188],
+  granite: [149, 103, 85],
+  deepslate: [80, 80, 83],
+  cobbled_deepslate: [77, 77, 80],
+  blackstone: [42, 35, 40],
+  polished_blackstone: [53, 48, 56],
+  basalt: [73, 72, 77],
+  tuff: [108, 109, 102],
+  calcite: [223, 224, 220],
+  obsidian: [15, 10, 24],
+  crying_obsidian: [32, 10, 60],
+  bedrock: [85, 85, 85],
+  dirt: [134, 96, 67],
+  coarse_dirt: [119, 85, 59],
+  grass_block: [121, 192, 90],
+  podzol: [122, 87, 57],
+  mycelium: [111, 98, 101],
+  mud: [60, 57, 60],
+  packed_mud: [142, 106, 79],
+  mud_bricks: [137, 103, 79],
+  sand: [219, 207, 163],
+  sandstone: [216, 203, 155],
+  red_sand: [190, 102, 33],
+  red_sandstone: [186, 99, 29],
+  gravel: [131, 127, 126],
+  clay: [160, 166, 179],
+  terracotta: [152, 94, 67],
+  bricks: [150, 97, 83],
+  netherrack: [97, 38, 38],
+  nether_bricks: [44, 21, 26],
+  nether_wart_block: [114, 2, 2],
+  warped_wart_block: [22, 119, 121],
+  soul_sand: [81, 62, 50],
+  soul_soil: [75, 57, 46],
+  magma_block: [142, 63, 31],
+  glowstone: [171, 131, 84],
+  sea_lantern: [172, 199, 190],
+  end_stone: [219, 222, 158],
+  purpur_block: [169, 125, 169],
+  quartz_block: [235, 229, 222],
+  smooth_quartz: [235, 229, 222],
+  snow_block: [249, 254, 254],
+  snow: [249, 254, 254],
+  ice: [145, 183, 253],
+  packed_ice: [141, 180, 250],
+  blue_ice: [116, 167, 253],
+  glass: [175, 213, 220],
+  iron_block: [220, 220, 220],
+  gold_block: [246, 208, 61],
+  diamond_block: [98, 237, 228],
+  emerald_block: [42, 203, 87],
+  lapis_block: [30, 67, 140],
+  redstone_block: [175, 24, 5],
+  coal_block: [16, 15, 15],
+  copper_block: [192, 107, 79],
+  amethyst_block: [133, 97, 191],
+  prismarine: [99, 156, 151],
+  prismarine_bricks: [99, 171, 158],
+  dark_prismarine: [51, 91, 75],
+  slime_block: [111, 192, 91],
+  honey_block: [251, 185, 52],
+  sponge: [195, 192, 74],
+  hay_block: [166, 136, 38],
+  melon: [111, 145, 30],
+  pumpkin: [198, 118, 24],
+  moss_block: [89, 109, 45],
+  sculk: [12, 29, 36],
+  bone_block: [229, 225, 207],
+  oak_planks: [162, 130, 78],
+  spruce_planks: [114, 84, 48],
+  birch_planks: [192, 175, 121],
+  jungle_planks: [160, 115, 80],
+  acacia_planks: [168, 90, 50],
+  dark_oak_planks: [66, 43, 20],
+  mangrove_planks: [117, 54, 48],
+  cherry_planks: [226, 178, 172],
+  bamboo_planks: [193, 173, 80],
+  crimson_planks: [101, 48, 70],
+  warped_planks: [43, 104, 99],
+  pale_oak_planks: [227, 217, 212],
+  ochre_froglight: [250, 245, 206],
+  verdant_froglight: [216, 245, 206],
+  pearlescent_froglight: [245, 216, 232],
+}
+
+/** 按方块 ID 查找官方近似 RGB（兼容带 minecraft: 前缀或 [states] 后缀） */
+function defaultBlockColor(itemId: string): RGB | null {
+  const clean = String(itemId || '').split('[')[0].replace(/^minecraft:/, '').toLowerCase()
+  if (!clean) return null
+  if (COMMON_BLOCK_COLORS[clean]) return COMMON_BLOCK_COLORS[clean]
+  // 16 色方块按材质精确匹配（优先匹配较长颜色前缀 light_gray / light_blue）
+  const colorOrder = [
+    'light_gray', 'light_blue',
+    'white', 'gray', 'black', 'brown', 'red', 'orange', 'yellow',
+    'lime', 'green', 'cyan', 'blue', 'purple', 'magenta', 'pink',
+  ]
+  for (const c of colorOrder) {
+    const prefix = `${c}_`
+    if (!clean.startsWith(prefix)) continue
+    const suffix = clean.slice(prefix.length)
+    if (suffix === 'concrete') return CONCRETE_COLORS[c]
+    if (suffix === 'concrete_powder') return CONCRETE_POWDER_COLORS[c]
+    if (suffix === 'wool' || suffix === 'carpet') return WOOL_COLORS[c]
+    if (suffix === 'terracotta' || suffix === 'glazed_terracotta') return TERRACOTTA_COLORS[c]
+    if (suffix === 'stained_glass' || suffix === 'stained_glass_pane' || suffix === 'shulker_box' || suffix === 'bed' || suffix === 'candle') {
+      return WOOL_COLORS[c]
+    }
+    return CONCRETE_COLORS[c]
+  }
+  return null
+}
+
 /**
- * 已放置格：提高饱和度（暗色主题再提亮），让彩色格明显「跳」出来。
+ * 已放置格：直接保留方块真实颜色，避免过度拉高饱和度造成灰/棕/白混凝土偏色。
  */
 function placedColor(rgb: RGB): RGB {
-  const s = saturate(rgb, 1.4)
-  return isDark() ? shift(s, 16) : s
+  return [clampCh(rgb[0]), clampCh(rgb[1]), clampCh(rgb[2])]
 }
 
 /**
- * 未放置格：以统一中性灰为基准（明暗各一套），仅保留 12% 原色相作极淡提示，
- * 再向背景压 15%——保证与已放置的饱和亮色形成稳定的大色差，
- * 且不随原色明暗剧烈变化（黑/白块都能与灰格清晰区分）。
+ * 未放置格：向背景色淡化 55%，保留 45% 原色——既能看清完整原画内容，
+ * 又能与已放置区域形成清晰分界（原 12% 保留率会把未建区洗成一整片灰）。
  */
 function unplacedColor(rgb: RGB): RGB {
-  const target = bgColor()
-  const base: RGB = isDark() ? [92, 90, 84] : [180, 177, 168]
-  const gray = mix(base, target, 0.15)
-  return mix(gray, rgb, 0.12)
+  return mix(bgColor(), rgb, 0.45)
 }
 
-/** 由材料表构建颜色映射（item_id 去 [ 后缀 → color_hex） */
+/** 由材料表构建颜色映射（item_id 去 [ 后缀 → color_hex，空值走 MC 真实色板） */
 function rebuildColorMap() {
   brightMap = new Map()
   dimMap = new Map()
   for (const m of props.materials || []) {
     const base = String(m.item_id || '').split('[')[0]
     if (!base) continue
-    const rgb = parseHex(m.color_hex) || hashColor(base)
+    const rgb = parseHex(m.color_hex) || defaultBlockColor(base) || hashColor(base)
     brightMap.set(base, placedColor(rgb))
     dimMap.set(base, unplacedColor(rgb))
   }
@@ -215,54 +395,159 @@ function colorForItem(item: string, placed: boolean): RGB {
   const base = String(item || '').split('[')[0]
   const bright = brightMap.get(base)
   if (bright) return placed ? bright : (dimMap.get(base) || bright)
-  const h = hashColor(base || 'unknown')
-  return placed ? placedColor(h) : unplacedColor(h)
+  const rgb = defaultBlockColor(base) || hashColor(base || 'unknown')
+  return placed ? placedColor(rgb) : unplacedColor(rgb)
+}
+
+// ── 加载状态控制（防重入 / 防卸载后回写 / 防 reset 无限重载循环） ──
+let loadInFlight = false
+let loadSeq = 0
+let disposed = false
+let lastResetReloadAt = 0
+const RESET_RELOAD_COOLDOWN_MS = 15_000
+
+/** 格式化预览加载失败原因，避免吞掉真实错误（区分超时 / 权限 / 404 / 5xx / 网络） */
+function formatLoadError(e: unknown): string {
+  const err = e as {
+    code?: string
+    message?: string
+    response?: { status?: number; data?: { detail?: unknown; message?: unknown } }
+  } | null
+  const status = err?.response?.status
+  const rawDetail = err?.response?.data?.detail ?? err?.response?.data?.message
+  const detail = typeof rawDetail === 'string' && rawDetail.trim() ? rawDetail.trim() : ''
+  const msg = typeof err?.message === 'string' ? err.message : ''
+
+  if (err?.code === 'ECONNABORTED' || /timeout/i.test(msg)) {
+    return '加载方块数据超时（大图响应过慢或网络受限），请稍后重试'
+  }
+  if (status === 401) return '未登录或登录已过期（401）'
+  if (status === 403) return '无权查看该任务预览（403，需管理员权限）'
+  if (status === 404) return detail || '任务或预览数据不存在（404）'
+  if (typeof status === 'number' && status >= 500) {
+    return detail ? `服务端异常（${status}）：${detail}` : `服务端异常（${status}），请检查后端日志`
+  }
+  if (!err?.response && msg) {
+    return `网络请求失败：${msg}`
+  }
+  if (detail) return `加载方块数据失败：${detail}`
+  if (status) return `加载方块数据失败（HTTP ${status}）`
+  return '加载方块数据失败'
+}
+
+/** 清理画布与缓存状态（切换任务时避免残留上一任务画面） */
+function clearCanvasState() {
+  offscreen = null
+  offCtx = null
+  imgData = null
+  placedMask = null
+  cellPalette = null
+  paletteItems = []
+  paletteMap = new Map()
+  cellW = 0
+  cellH = 0
+  minX = 0
+  minZ = 0
+  version = 0
+  dispW = 0
+  dispH = 0
+  zoom.value = 1
+  panX.value = 0
+  panY.value = 0
+  hoverInfo.value = null
+  liveBots.value = []
+  liveBands.value = []
+  placedCount.value = 0
+  totalCount.value = 0
+  hasData.value = false
+  const canvas = canvasRef.value
+  if (canvas) {
+    const ctx = canvas.getContext('2d')
+    ctx?.clearRect(0, 0, canvas.width, canvas.height)
+  }
 }
 
 // ── 首帧全量加载 ──
 async function loadFull() {
+  if (!props.taskId) {
+    clearCanvasState()
+    errorMsg.value = '缺少任务 ID'
+    return
+  }
+  if (loadInFlight) return
+  loadInFlight = true
+  const mySeq = ++loadSeq
+  const reqTaskId = props.taskId
   loading.value = true
   errorMsg.value = ''
   try {
-    const { data } = await mapArtApi.getBlocks(props.taskId)
+    const { data } = await mapArtApi.getBlocks(reqTaskId)
+    if (disposed || mySeq !== loadSeq || props.taskId !== reqTaskId) return
     rebuildColorMap()
-    initFromBlocks(data)
-    hasData.value = true
-    await nextTick()
-    redraw()
+    const ok = initFromBlocks(data)
+    hasData.value = ok
+    if (ok) {
+      await nextTick()
+      if (!disposed && mySeq === loadSeq && props.taskId === reqTaskId) {
+        redraw()
+      }
+    }
   } catch (e) {
-    errorMsg.value = '加载方块数据失败'
+    if (disposed || mySeq !== loadSeq || props.taskId !== reqTaskId) return
+    console.error('[MapPreview] 加载方块数据失败:', e)
+    errorMsg.value = formatLoadError(e)
     hasData.value = false
   } finally {
-    loading.value = false
-    // 首帧后立刻尝试拉一次进度（版本/扫描带/Bot）
-    void pollProgress()
-    void pollPlaced()
+    if (mySeq === loadSeq) {
+      loading.value = false
+      loadInFlight = false
+    }
+    // 仅在首帧成功加载后才拉取进度/扫描带/Bot，避免失败时叠加无意义请求
+    if (!disposed && mySeq === loadSeq && props.taskId === reqTaskId && hasData.value) {
+      void pollProgress()
+      void pollPlaced()
+    }
   }
 }
 
-function initFromBlocks(data: any) {
+function initFromBlocks(data: any): boolean {
   let bMinX = Infinity
   let bMaxX = -Infinity
   let bMinZ = Infinity
   let bMaxZ = -Infinity
   const track = (x: number, z: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return
     if (x < bMinX) bMinX = x
     if (x > bMaxX) bMaxX = x
     if (z < bMinZ) bMinZ = z
     if (z > bMaxZ) bMaxZ = z
   }
 
-  const isRuns = !!(data && data.is_runs && Array.isArray(data.runs))
-  const isList = !isRuns && !!(data && Array.isArray(data.blocks))
+  const isCompact = !!(data && data.is_compact && Array.isArray(data.palette) && Array.isArray(data.runs))
+  const isRuns = !isCompact && !!(data && data.is_runs && Array.isArray(data.runs))
+  const isList = !isCompact && !isRuns && !!(data && Array.isArray(data.blocks))
   let countCells = 0
   let countPlaced = 0
 
-  if (isRuns) {
+  if (isCompact) {
+    for (const run of data.runs) {
+      if (!Array.isArray(run) || run.length < 5) continue
+      const z = Number(run[0])
+      const x0 = Number(run[1])
+      const x1 = Number(run[2])
+      if (!Number.isFinite(z) || !Number.isFinite(x0) || !Number.isFinite(x1)) continue
+      track(x0, z)
+      track(x1, z)
+      const len = Math.max(0, x1 - x0 + 1)
+      countCells += len
+      if (run[4]) countPlaced += len
+    }
+  } else if (isRuns) {
     for (const run of data.runs) {
       const z = Number(run.z)
       const x0 = Number(run.x_start)
       const x1 = Number(run.x_end)
+      if (!Number.isFinite(z) || !Number.isFinite(x0) || !Number.isFinite(x1)) continue
       track(x0, z)
       track(x1, z)
       const len = Math.max(0, x1 - x0 + 1)
@@ -271,7 +556,10 @@ function initFromBlocks(data: any) {
     }
   } else if (isList) {
     for (const b of data.blocks) {
-      track(Number(b.x), Number(b.z))
+      const bx = Number(b.x)
+      const bz = Number(b.z)
+      if (!Number.isFinite(bx) || !Number.isFinite(bz)) continue
+      track(bx, bz)
       countCells++
       if (b.placed) countPlaced++
     }
@@ -281,8 +569,10 @@ function initFromBlocks(data: any) {
   placedCount.value = countPlaced
 
   if (!countCells || !Number.isFinite(bMinX) || !Number.isFinite(bMinZ)) {
-    hasData.value = false
-    return
+    offscreen = null
+    offCtx = null
+    imgData = null
+    return false
   }
 
   minX = bMinX
@@ -291,8 +581,13 @@ function initFromBlocks(data: any) {
   cellH = bMaxZ - bMinZ + 1
 
   const MAX_PIXELS = 6_000_000
-  if (cellW * cellH > MAX_PIXELS) {
-    console.warn('[MapPreview] 投影格子数过大，可能影响性能：', cellW, '×', cellH)
+  if (cellW <= 0 || cellH <= 0 || cellW * cellH > MAX_PIXELS) {
+    console.warn('[MapPreview] 投影画布尺寸异常或过大，已中止渲染：', cellW, '×', cellH)
+    errorMsg.value = `投影包围盒过大（${cellW} × ${cellH}），已中止 2D 预览渲染以防止页面崩溃`
+    offscreen = null
+    offCtx = null
+    imgData = null
+    return false
   }
 
   offscreen = document.createElement('canvas')
@@ -300,8 +595,8 @@ function initFromBlocks(data: any) {
   offscreen.height = cellH
   offCtx = offscreen.getContext('2d')
   if (!offCtx) {
-    hasData.value = false
-    return
+    errorMsg.value = '浏览器不支持创建 2D 离屏画布上下文'
+    return false
   }
   imgData = offCtx.createImageData(cellW, cellH)
   placedMask = new Uint8Array(cellW * cellH)
@@ -310,8 +605,7 @@ function initFromBlocks(data: any) {
   paletteMap = new Map([['', 0]])
 
   // 底色：主题背景
-  const dark = isDark()
-  const bg = dark ? [34, 33, 25] : [245, 243, 236]
+  const bg = bgColor()
   const px = imgData.data
   for (let i = 0; i < px.length; i += 4) {
     px[i] = bg[0]
@@ -329,12 +623,48 @@ function initFromBlocks(data: any) {
     cellPalette![idx] = paletteIndex(block)
   }
 
-  // 直接按 runs / blocks 逐格填色，消除 512×512 场景下数十万临时对象分配与 GC 卡顿
-  if (isRuns) {
+  // 直接按 compact runs / runs / blocks 逐格填色，消除大图场景数十万临时对象分配与 GC 卡顿
+  if (isCompact) {
+    const srcPal: string[] = data.palette
+    const palPid = new Uint16Array(srcPal.length)
+    const palBright: RGB[] = new Array(srcPal.length)
+    const palDim: RGB[] = new Array(srcPal.length)
+    for (let i = 0; i < srcPal.length; i++) {
+      const blk = String(srcPal[i] || '')
+      palPid[i] = paletteIndex(blk)
+      palBright[i] = colorForItem(blk, true)
+      palDim[i] = colorForItem(blk, false)
+    }
     for (const run of data.runs) {
-      const row = Number(run.z) - minZ
+      if (!Array.isArray(run) || run.length < 5) continue
+      const z = Number(run[0])
+      const x0 = Number(run[1])
+      const x1 = Number(run[2])
+      const spid = Number(run[3])
+      const placed = !!run[4]
+      if (!Number.isFinite(z) || !Number.isFinite(x0) || !Number.isFinite(x1)) continue
+      if (spid < 0 || spid >= srcPal.length) continue
+      const row = z - minZ
+      if (row < 0 || row >= cellH) continue
+      const pid = palPid[spid]
+      const rgb = placed ? palBright[spid] : palDim[spid]
+      const pFlag = placed ? 1 : 0
+      for (let x = x0; x <= x1; x++) {
+        const col = x - minX
+        if (col < 0 || col >= cellW) continue
+        setPixel(col, row, rgb)
+        const idx = row * cellW + col
+        placedMask[idx] = pFlag
+        cellPalette[idx] = pid
+      }
+    }
+  } else if (isRuns) {
+    for (const run of data.runs) {
+      const z = Number(run.z)
       const x0 = Number(run.x_start)
       const x1 = Number(run.x_end)
+      if (!Number.isFinite(z) || !Number.isFinite(x0) || !Number.isFinite(x1)) continue
+      const row = z - minZ
       const block = String(run.block || '')
       const placed = !!run.placed
       const pid = paletteIndex(block)
@@ -348,16 +678,20 @@ function initFromBlocks(data: any) {
         cellPalette[idx] = pid
       }
     }
-  } else {
+  } else if (isList) {
     for (const b of data.blocks) {
-      const col = Number(b.x) - minX
-      const row = Number(b.z) - minZ
+      const bx = Number(b.x)
+      const bz = Number(b.z)
+      if (!Number.isFinite(bx) || !Number.isFinite(bz)) continue
+      const col = bx - minX
+      const row = bz - minZ
       const block = String(b.expected || b.actual || b.block || '')
       paintCell(col, row, block, !!b.placed)
     }
   }
   offCtx.putImageData(imgData, 0, 0)
   version = Number(data?.version ?? 0) || 0
+  return true
 }
 
 /** 材料表到达后原地重新着色 offscreen（0 网络请求，替代全量 re-fetch） */
@@ -451,9 +785,8 @@ function clampPan(w: number, h: number, z: number) {
   panY.value = Math.max(-maxPy, Math.min(maxPy, panY.value))
 }
 
-function onWheel(e: WheelEvent) {
+function zoomBy(factor: number) {
   if (!hasData.value || !dispW || !dispH) return
-  const factor = e.deltaY < 0 ? 1.25 : 0.8
   const next = Math.max(1, Math.min(16, zoom.value * factor))
   if (Math.abs(next - zoom.value) < 0.01) return
   zoom.value = next < 1.05 ? 1 : next
@@ -464,6 +797,10 @@ function onWheel(e: WheelEvent) {
     clampPan(dispW, dispH, zoom.value)
   }
   redraw()
+}
+
+function onWheel(e: WheelEvent) {
+  zoomBy(e.deltaY < 0 ? 1.25 : 0.8)
 }
 
 function onMouseDown(e: MouseEvent) {
@@ -593,31 +930,53 @@ const isTerminal = () => ['completed', 'failed', 'cancelled'].includes(props.sta
 
 // ── 增量同步 ──
 async function pollPlaced(force = false) {
-  if (!hasData.value) return
+  if (!hasData.value || loadInFlight) return
   if (!force && isTerminal()) return
+  const reqTaskId = props.taskId
   try {
-    const { data } = await mapArtApi.getPlacedBlocksSince(props.taskId, version)
+    const { data } = await mapArtApi.getPlacedBlocksSince(reqTaskId, version)
+    if (disposed || props.taskId !== reqTaskId) return
     applyPlacedDelta(data)
   } catch {
-    // progress/since 端点未就绪 → 全量 placed 拉取兜底
-    try {
-      const { data } = await mapArtApi.getPlacedBlocksSince(props.taskId)
-      applyPlacedDelta(data)
-    } catch {
-      /* 静默：下一轮再试 */
-    }
+    // 失败时静默跳过本轮等待下次重试：绝不再立刻打无 since 的全量拉取
+    // （无 since 会触发 reset=true，进而与 loadFull() 形成死循环并压垮连接池）
   }
 }
 
 function applyPlacedDelta(data: any) {
   if (!data) return
+  const incomingVersion = typeof data.version === 'number' ? data.version : null
+  const blocks: any[] = Array.isArray(data.blocks) ? data.blocks : []
   if (data.reset) {
-    // 需要全量重绘（如重启）
-    void loadFull()
+    // 若后端 reset 已携带完整 blocks（ProgressTracker.query 在 reset 时会返回全量已放置坐标），
+    // 且没有发生「已放置数回退/原点重置」（placed 减少需清掉旧亮格 → 重载），
+    // 则直接本地应用并对齐 version，避免频繁重新下载整张 /blocks 大报文。
+    const isContraction = typeof data.placed === 'number' && data.placed < placedCount.value
+    if (blocks.length > 0 && !isContraction) {
+      if (incomingVersion !== null) version = incomingVersion
+      let changed = 0
+      for (const b of blocks) {
+        if (markPlaced(Number(b.x), Number(b.z), b.block)) changed++
+      }
+      if (typeof data.placed === 'number') placedCount.value = data.placed
+      if (typeof data.total === 'number') totalCount.value = data.total
+      if (changed > 0 && offCtx && imgData) {
+        offCtx.putImageData(imgData, 0, 0)
+        redraw()
+      }
+      return
+    }
+    // 确需全量重载时加冷却保护，防止 reset: true → loadFull → reset: true 死循环
+    const now = Date.now()
+    if (!loadInFlight && now - lastResetReloadAt >= RESET_RELOAD_COOLDOWN_MS) {
+      lastResetReloadAt = now
+      void loadFull()
+    } else if (incomingVersion !== null) {
+      version = incomingVersion
+    }
     return
   }
-  if (typeof data.version === 'number' && data.version > version) version = data.version
-  const blocks: any[] = Array.isArray(data.blocks) ? data.blocks : []
+  if (incomingVersion !== null && incomingVersion > version) version = incomingVersion
   let changed = 0
   for (const b of blocks) {
     if (markPlaced(Number(b.x), Number(b.z), b.block)) changed++
@@ -738,6 +1097,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (progressTimer) window.clearInterval(progressTimer)
   if (placedTimer) window.clearInterval(placedTimer)
   sockOff('build_progress_delta', onDelta)
@@ -745,6 +1105,20 @@ onBeforeUnmount(() => {
   if (ro) ro.disconnect()
   window.removeEventListener('resize', onResize)
 })
+
+// 路由复用组件切换 taskId 时清理旧画面并重新加载新任务预览
+watch(
+  () => props.taskId,
+  (nextId, prevId) => {
+    if (nextId === prevId) return
+    loadSeq++
+    loadInFlight = false
+    lastResetReloadAt = 0
+    clearCanvasState()
+    errorMsg.value = ''
+    void loadFull()
+  },
+)
 
 // 材料表异步到达后原地重上色（避免重复全量请求 /blocks）
 watch(
@@ -809,10 +1183,17 @@ watch(
   color: var(--text-muted);
   background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
 }
-.mpc-overlay.error { color: var(--danger); }
+.mpc-overlay.error {
+  color: var(--danger);
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+}
 .mono { font-variant-numeric: tabular-nums; }
 
 @media (max-width: 768px) {
+  .mpc-header { flex-wrap: wrap; row-gap: 4px; }
   .mpc-legend { gap: 8px; font-size: 11px; }
   .mpc-hint { display: none; }
 }

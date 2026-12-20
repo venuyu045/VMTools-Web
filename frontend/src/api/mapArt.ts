@@ -266,13 +266,20 @@ export interface MapArtBlockRun {
   placed: boolean
 }
 
-/** GET /tasks/{id}/blocks 返回体（小图 blocks / 大图 runs） */
+/** 大图紧凑 run 数组：[z, x_start, x_end, palette_id, placed(0|1)] */
+export type MapArtCompactRun = [number, number, number, number, number]
+
+/** GET /tasks/{id}/blocks 返回体（小图 blocks / 大图 runs 或 compact palette+runs） */
 export interface MapArtBlocksResponse {
   task_id: string
   blocks?: MapArtBlockStateRow[]
-  runs?: MapArtBlockRun[]
+  runs?: (MapArtBlockRun | MapArtCompactRun)[]
+  palette?: string[]
+  is_compact?: boolean
   is_runs?: boolean
   coords?: string
+  /** 当前后端进度追踪器版本号，用于首帧与增量接口对齐 */
+  version?: number
   origin?: { x: number; y: number; z: number }
   size?: { x: number; z: number }
   total?: number
@@ -446,20 +453,30 @@ export const mapArtApi = {
   },
   /**
    * 全量方块状态（首帧 2D 预览着色用）。
-   * 小图返回 blocks[]（含 expected/placed），大图返回 runs[]（行内同色合并）。
+   * 默认传 compact=1：后端在工作线程直接输出 palette + 紧凑数组 JSON（绕过主事件循环
+   * jsonable_encoder，体积缩小约 4 倍）；旧后端忽略该参数并返回 is_runs 对象数组，
+   * 前端两者皆兼容。同时覆盖全局 15s 超时（大图首帧可能超过 15s）。
    */
-  getBlocks(taskId: string) {
-    return client.get<MapArtBlocksResponse>(`/build/map-art/tasks/${taskId}/blocks`)
+  getBlocks(taskId: string, compact = true) {
+    return client.get<MapArtBlocksResponse>(`/build/map-art/tasks/${taskId}/blocks`, {
+      params: compact ? { compact: 1 } : undefined,
+      timeout: 120_000,
+    })
   },
   /** @deprecated 兼容旧调用；新代码请用 getPlacedBlocksSince() */
   getPlacedBlocks(taskId: string) {
-    return client.get(`/build/map-art/tasks/${taskId}/blocks/placed`)
+    return client.get(`/build/map-art/tasks/${taskId}/blocks/placed`, {
+      timeout: 30_000,
+    })
   },
   /**
    * 2D 进度快照（契约 §3.2）。可能尚未由后端 B 落地 → 调用方需防御 404。
+   * 无协调器回退首次扫描大图可能超过 15s，适当放宽超时避免重试雪崩。
    */
   getProgress(taskId: string) {
-    return client.get<MapArtLiveProgress>(`/build/map-art/tasks/${taskId}/progress`)
+    return client.get<MapArtLiveProgress>(`/build/map-art/tasks/${taskId}/progress`, {
+      timeout: 30_000,
+    })
   },
   /**
    * 已放置方块增量（契约 §3.2）。
@@ -468,6 +485,7 @@ export const mapArtApi = {
   getPlacedBlocksSince(taskId: string, since?: number) {
     return client.get<MapArtPlacedDelta>(`/build/map-art/tasks/${taskId}/blocks/placed`, {
       params: since == null ? {} : { since },
+      timeout: 30_000,
     })
   },
   /** 2026-08-14 终端：活动日志（REST 轮询兜底，不依赖 socket） */
