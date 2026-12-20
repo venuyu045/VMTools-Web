@@ -3512,9 +3512,9 @@ class MapArtSweeperCoordinator:
             except Exception as exc:
                 logger.debug("[%s] 启动大范围视野扫描失败（忽略）：%s", self.task_id, exc)
             for reg in self._regions:
-                # 2026-12-20：每轮换区先清空「当前扫描带」，避免上一段的 band 在新段装载前残留；
-                # 装载成功后由 _load_and_start_strip_region 写入新段。
-                self._strip_cur_region = None
+                # 2026-12-20：进入本轮就把「当前扫描带」置为本段（含开工前补货/复位期间），
+                # 避免上一段的 band 残留在新段装载前；_load_and_start_strip_region 成功后同样为 reg。
+                self._strip_cur_region = reg
                 if self._stop.is_set():
                     break
                 while not self._paused.is_set() and not self._stop.is_set():
