@@ -2348,41 +2348,120 @@ class MapArtSweeperCoordinator:
         self._wide_scan_ts = now
         self._wide_scan_y = y
 
-        skipped_regs = 0
-        skipped_blocks = 0
-        newly_recorded = 0
+        # 2026-12-20 性能修复：
+        #   筛选完全落在扫描盒且四角已加载的候选区；流式模式下不再逐区 aload+release
+        #   （既避免上百次 DB 往返，也防止 release() 清空未完成区的 reg.need / reg.batches），
+        #   改为单次坐标范围 SQL 命中 idx_mapart_bs_task_coord(task_id, x, z) 一次完成对账。
+        candidates = []
         for reg in pending_regions:
             if reg.index in self._db_done_regions:
                 continue
             rx0, rx1, rz0, rz1 = int(reg.x0), int(reg.x1), int(reg.z0), int(reg.z1)
-            # 仅对「完全落在大范围扫描包围盒内」的区尝试判定完成，避免边缘未加载误判
             if rx0 < sx0 or rx1 > sx1 or rz0 < sz0 or rz1 > sz1:
                 continue
-            # 快速探测四角是否都在已加载扫描结果中（降低无谓加载开销）
             if (rx0, rz0) not in scan or (rx1, rz1) not in scan:
                 continue
-            loaded_here = await self._ensure_region_loaded(reg)
-            if not loaded_here or not reg.targets:
-                continue
-            all_done = True
-            reg_total = len(reg.targets)
-            for t in reg.targets:
-                tx, ty, tz = int(t["x"]), int(t["y"]), int(t["z"])
+            candidates.append(reg)
+        if not candidates:
+            return 0, 0, 0
+
+        skipped_regs = 0
+        skipped_blocks = 0
+        newly_recorded = 0
+        if getattr(self, "_streaming", False) and self._persist:
+            # 计算所有候选区的最小外接矩形，仅查 1 次 SQL
+            cx0 = min(int(r.x0) for r in candidates)
+            cx1 = max(int(r.x1) for r in candidates)
+            cz0 = min(int(r.z0) for r in candidates)
+            cz1 = max(int(r.z1) for r in candidates)
+
+            def _scan_candidates_db():
+                from vmtools_next.core.map_art.stream_targets import iter_box_block_states
+                from vmtools_next.data.db import get_session_factory
+                cell_size = 16
+                grid: dict[tuple[int, int], list] = {}
+                reg_state: dict[int, list] = {}
+                for _r in candidates:
+                    reg_state[int(_r.index)] = [True, 0, _r]  # [all_done, total_non_air, reg]
+                    for gx in range(int(_r.x0) // cell_size, int(_r.x1) // cell_size + 1):
+                        for gz in range(int(_r.z0) // cell_size, int(_r.z1) // cell_size + 1):
+                            grid.setdefault((gx, gz), []).append(_r)
+                to_flush: list[tuple[int, int, int, str]] = []
+                db = get_session_factory()()
+                try:
+                    for tx, ty, tz, eb, db_placed in iter_box_block_states(
+                        db, self.task_id, cx0, cx1, cz0, cz1
+                    ):
+                        name, _props = _split_block_state(eb)
+                        if (not name) or (_norm(name) in AIR_LIKE) or name.endswith("air"):
+                            continue
+                        cands_at = grid.get((tx // cell_size, tz // cell_size))
+                        if not cands_at:
+                            continue
+                        matched_reg = None
+                        for _r in cands_at:
+                            if int(_r.x0) <= tx <= int(_r.x1) and int(_r.z0) <= tz <= int(_r.z1):
+                                matched_reg = _r
+                                break
+                        if matched_reg is None:
+                            continue
+                        st_entry = reg_state[int(matched_reg.index)]
+                        st_entry[1] += 1
+                        key = (tx, ty, tz)
+                        if db_placed or key in self._done_cache:
+                            continue
+                        nm = scan.get((tx, tz))
+                        if nm is not None and _norm(nm) == _norm(name):
+                            to_flush.append((tx, ty, tz, name))
+                        else:
+                            st_entry[0] = False
+                finally:
+                    db.close()
+                done_regs = [
+                    (idx, entry[1])
+                    for idx, entry in reg_state.items()
+                    if entry[0] and entry[1] > 0
+                ]
+                return to_flush, done_regs
+
+            try:
+                to_flush, done_regs = await asyncio.to_thread(_scan_candidates_db)
+            except Exception as exc:
+                logger.debug("[%s] wide scan DB batch query failed: %s", self.task_id, exc)
+                return 0, 0, 0
+            for tx, ty, tz, name in to_flush:
                 key = (tx, ty, tz)
-                if key in self._done_cache:
-                    continue
-                nm = scan.get((tx, tz))
-                if nm is not None and self._matches(t, nm):
+                if key not in self._done_cache:
                     self._done_cache.add(key)
-                    self._record_placed(key, t.get("block"))
+                    self._record_placed(key, name)
                     newly_recorded += 1
-                else:
-                    all_done = False
-            if all_done:
-                self._db_done_regions.add(reg.index)
+            for r_idx, r_total in done_regs:
+                self._db_done_regions.add(r_idx)
                 skipped_regs += 1
-                skipped_blocks += reg_total
-            self._release_region(reg)
+                skipped_blocks += r_total
+        else:
+            for reg in candidates:
+                loaded_here = await self._ensure_region_loaded(reg)
+                if not loaded_here or not reg.targets:
+                    continue
+                all_done = True
+                reg_total = len(reg.targets)
+                for t in reg.targets:
+                    tx, ty, tz = int(t["x"]), int(t["y"]), int(t["z"])
+                    key = (tx, ty, tz)
+                    if key in self._done_cache:
+                        continue
+                    nm = scan.get((tx, tz))
+                    if nm is not None and self._matches(t, nm):
+                        self._done_cache.add(key)
+                        self._record_placed(key, t.get("block"))
+                        newly_recorded += 1
+                    else:
+                        all_done = False
+                if all_done:
+                    self._db_done_regions.add(reg.index)
+                    skipped_regs += 1
+                    skipped_blocks += reg_total
 
         if newly_recorded > 0:
             await asyncio.to_thread(self._flush_placed_now)
@@ -2894,11 +2973,21 @@ class MapArtSweeperCoordinator:
         env = await self._player_env(fresh=True)
         if env.get("dim") is not None and env.get("dim") != self._build_world_kind():
             return
-        try:
-            await self.client.move_to(int(sx), int(sy), int(sz), max_offset=1, timeout_ms=15000)
-        except Exception as exc:
-            logger.debug("[%s] 暂存点寻路失败（继续存点）：%s", self.task_id, exc)
-            self.activity.push("warn", f"建造锚点暂存点寻路失败（继续在当前位存 dth）：{exc}")
+        # 2026-12-20 优化：若 bot 已站在建造区合法高度内且距西侧中点 >64 格（例如刚通过
+        # return_fixed 传到分块角落的安全平台），跳过注定超时 15s 的悬空 move_to，原地存锚点。
+        _pos_init = env.get("pos")
+        _skip_stage_move = (
+            _pos_init is not None
+            and self._bounds is not None
+            and float(_pos_init[1]) >= float(self._bounds[2]) - 3.0
+            and math.hypot(float(_pos_init[0]) - sx, float(_pos_init[2]) - sz) > 64.0
+        )
+        if not _skip_stage_move:
+            try:
+                await self.client.move_to(int(sx), int(sy), int(sz), max_offset=1, timeout_ms=15000)
+            except Exception as exc:
+                logger.debug("[%s] 暂存点寻路失败（继续存点）：%s", self.task_id, exc)
+                self.activity.push("warn", f"建造锚点暂存点寻路失败（继续在当前位存 dth）：{exc}")
         # 确保存点时 bot 处于合法建造高度，防在坑底/错误位置污染 dth
         env2 = await self._player_env(fresh=True)
         pos2 = env2.get("pos")
@@ -3335,7 +3424,6 @@ class MapArtSweeperCoordinator:
                         self._strip_base_done = base
             except Exception as exc:
                 logger.debug("[%s] 启动大范围视野扫描失败（忽略）：%s", self.task_id, exc)
-            _last_wide_pos: Optional[tuple[float, float]] = None
             for reg in self._regions:
                 if self._stop.is_set():
                     break
@@ -3345,25 +3433,10 @@ class MapArtSweeperCoordinator:
                     break
                 if reg.index in self._db_done_regions:
                     continue
-                # 移动到新区域（距上次大范围扫描 > 80 格）时顺手做一次大范围视野扫描，一次扫完整片
-                try:
-                    _env_cur = await self._player_env()
-                    _p_cur = _env_cur.get("pos")
-                    if _p_cur is not None and (
-                        _last_wide_pos is None
-                        or math.hypot(_p_cur[0] - _last_wide_pos[0], _p_cur[2] - _last_wide_pos[1]) > 80.0
-                    ):
-                        _rem_regs = [r for r in self._regions if r.index not in self._db_done_regions]
-                        _ws_skip, _ws_blocks, _ = await self._wide_scan_sync_regions(_rem_regs, force=True)
-                        _last_wide_pos = (float(_p_cur[0]), float(_p_cur[2]))
-                        if _ws_blocks > 0:
-                            base += _ws_blocks
-                            self._done_baseline = int(self._done_baseline or 0) + _ws_blocks
-                            self._strip_base_done = base
-                        if reg.index in self._db_done_regions:
-                            continue
-                except Exception:
-                    pass
+                # 2026-12-20 性能修复：移除运行中「每移动 >80 格强制全视距大范围扫描」。
+                # 实测 8×64 条带段每 1~2 段位移即超过 80 格，反复扫描半径 160 格会制造
+                # 26s～71s 的周期性停顿；大范围扫描仅保留在启动 Stage 2（断点续建）执行，
+                # 正常运行中每段完工后立即 _flush_placed_now() 并加入 _db_done_regions。
                 # 流式（§4.10.4 + §4.5 加固）：进入每区第一件事先懒加载本区真值，再判完成。
                 _ok_load = await self._ensure_region_loaded(reg)
                 if getattr(self, "_streaming", False) and not _ok_load:

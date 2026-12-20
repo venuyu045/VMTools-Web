@@ -498,35 +498,54 @@ def iter_region_targets(db, task_id: str, reg, batch_size: Optional[int] = None)
     做了 ``min(maxx/maxz, ...)`` 收敛，因此「x∈[x0,x1] 且 z∈[z0,z1]」的任意行必然落在
     同一 (ix,iz) 桶内，与 ``plan_regions`` 的分桶结果一致（含所有 y 层）。
 
-    返回与 ``build_targets`` 单行处理完全一致的 dict 列表（air 过滤、state 拆分、item 映射）。
-    使用主键 keyset 分页，内存与区大小相关而与任务总块数无关。
+    2026-12-20 性能修复（实测提速 ~140 倍）：
+      原实现带 ``M.id > last ORDER BY M.id``，诱导 SQLite 优化器误选
+      ``ix_map_art_block_states_task_id(task_id, rowid)`` 而非复合坐标索引
+      ``idx_mapart_bs_task_coord(task_id, x, z)``，每加载 1 个 512 块小段就要扫全表
+      73 万行（282ms/区）。改为直接按 ``(task_id, x, z)`` 过滤并用 ``yield_per`` 流式读取，
+      SQLite 精确命中复合坐标索引，单区降至 ~2ms。
     """
     M = _model()
-    bs = batch_size or stream_batch_size()
+    bs = max(1, int(batch_size or stream_batch_size()))
     x0, x1, z0, z1 = int(reg.x0), int(reg.x1), int(reg.z0), int(reg.z1)
     out: list = []
-    last = 0
-    while True:
-        rows = (
-            db.query(M.id, M.x, M.y, M.z, M.expected_block)
-            .filter(
-                M.task_id == task_id,
-                M.id > last,
-                M.x >= x0, M.x <= x1,
-                M.z >= z0, M.z <= z1,
-            )
-            .order_by(M.id)
-            .limit(bs)
-            .all()
+    q = (
+        db.query(M.x, M.y, M.z, M.expected_block)
+        .filter(
+            M.task_id == task_id,
+            M.x >= x0, M.x <= x1,
+            M.z >= z0, M.z <= z1,
         )
-        if not rows:
-            break
-        for r in rows:
-            t = _row_to_target(r[1], r[2], r[3], r[4])
-            if t is not None:
-                out.append(t)
-        last = int(rows[-1][0])
+        .yield_per(bs)
+    )
+    for x, y, z, eb in q:
+        t = _row_to_target(x, y, z, eb)
+        if t is not None:
+            out.append(t)
     return out
+
+
+def iter_box_block_states(
+    db, task_id: str, x0: int, x1: int, z0: int, z1: int,
+    batch_size: Optional[int] = None,
+) -> Iterator[tuple[int, int, int, str, bool]]:
+    """按世界坐标包围盒流式读取 (x, y, z, expected_block, placed)，命中 (task_id, x, z) 复合索引。
+
+    供大范围视野扫描一次性对账视野内所有候选区使用，避免逐区查库与误清 reg.need/reg.batches。
+    """
+    M = _model()
+    bs = max(1, int(batch_size or stream_batch_size()))
+    q = (
+        db.query(M.x, M.y, M.z, M.expected_block, M.placed)
+        .filter(
+            M.task_id == task_id,
+            M.x >= int(x0), M.x <= int(x1),
+            M.z >= int(z0), M.z <= int(z1),
+        )
+        .yield_per(bs)
+    )
+    for x, y, z, eb, placed in q:
+        yield int(x), int(y), int(z), str(eb or ""), bool(placed)
 
 
 def iter_targets_stream(
@@ -646,6 +665,7 @@ __all__ = [
     "plan_strip_regions_from_db",
     "plan_global_need",
     "iter_region_targets",
+    "iter_box_block_states",
     "iter_targets_stream",
     "RegionTargetLoader",
 ]

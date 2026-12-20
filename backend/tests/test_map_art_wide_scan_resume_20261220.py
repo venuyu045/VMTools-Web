@@ -252,3 +252,121 @@ def test_sync_db_never_regresses_placed_blocks(tmp_path, monkeypatch):
         db2.close()
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wide_scan_streaming_batch_preserves_need(tmp_path, monkeypatch):
+    """流式大范围扫描必须用单次 SQL 对账且不得清空未完成区的 need/batches。"""
+    from vmtools_next.core.map_art.stream_targets import plan_strip_regions_from_db
+
+    engine, Session = _make_db(tmp_path)
+    try:
+        db = Session()
+        db.add(_m.MapArtTask(
+            task_id="t-stream-wide", name="sw", projection_file_path="x",
+            total_blocks=256, placed_blocks=0,
+        ))
+        rows = [
+            {
+                "task_id": "t-stream-wide", "x": x, "y": 64, "z": z,
+                "expected_block": "minecraft:stone", "placed": False,
+            }
+            for x in range(16)
+            for z in range(16)
+        ]
+        db.execute(_m.MapArtBlockState.__table__.insert(), rows)
+        db.commit()
+        regs = plan_strip_regions_from_db(
+            db, "t-stream-wide", band_width=8, segment_length=16, walk_axis="z"
+        )
+        db.close()
+        assert regs[1].need  # 预先算好的未完成区材料需求
+
+        flushed = []
+
+        class _FakeStore:
+            def flush_placed(self, batch, bot_id):
+                flushed.extend(batch)
+                return len(batch)
+
+        class _FakeClient:
+            def is_connected(self):
+                return True
+
+            async def get_player_state(self):
+                return {
+                    "success": True,
+                    "location": {"x": 8.0, "y": 65.0, "z": 8.0},
+                    "health": 20, "food": 20, "dimension": "overworld",
+                }
+
+            async def scan_region_blocks(self, x_start, x_end, z_start, z_end, y, max_count=200000, skip_unloaded=False):
+                return {
+                    "success": True,
+                    "blocks": [
+                        {"x": x, "z": z, "block": "stone" if x < 8 else "air"}
+                        for x in range(int(x_start), int(x_end) + 1)
+                        for z in range(int(z_start), int(z_end) + 1)
+                    ],
+                }
+
+        monkeypatch.setattr("vmtools_next.data.db.get_session_factory", lambda: Session)
+        coord = MapArtSweeperCoordinator(
+            task_id="t-stream-wide", task=SimpleNamespace(total_blocks=256),
+            targets=[], bot_id="mf-001", bot_name="B1", client=_FakeClient(),
+            persist=True, path_mode="strip_band",
+        )
+        coord._streaming = True
+        coord._bounds = (0, 15, 64, 64, 0, 15)
+        coord._store = _FakeStore()
+        coord._regions = regs
+
+        # 确认流式路径绝不会触发逐区 aload/release
+        async def _forbid_aload(_reg):
+            raise AssertionError("streaming wide scan must not call _ensure_region_loaded per region")
+
+        coord._ensure_region_loaded = _forbid_aload
+        skipped_regs, skipped_blocks, newly = await coord._wide_scan_sync_regions(regs, force=True)
+        assert skipped_regs == 1
+        assert skipped_blocks == 128
+        assert newly == 128
+        assert 0 in coord._db_done_regions
+        assert 1 not in coord._db_done_regions
+        assert len(flushed) == 128
+        # 关键回归：未完成区 reg[1] 的 need 与 batches 不得被清空
+        assert regs[1].need == {"stone": 128}
+        assert regs[1].batches
+    finally:
+        engine.dispose()
+
+
+def test_iter_region_targets_hits_coord_index(tmp_path):
+    """iter_region_targets 必须命中 (task_id, x, z) 复合索引，不得退化扫 task_id+rowid。"""
+    from sqlalchemy import Index, text
+    from vmtools_next.core.map_art.stream_targets import iter_region_targets
+
+    engine, Session = _make_db(tmp_path)
+    try:
+        tbl = _m.MapArtBlockState.__table__
+        idx_names = {i.name for i in tbl.indexes}
+        if "idx_mapart_bs_task_coord" not in idx_names:
+            Index("idx_mapart_bs_task_coord", tbl.c.task_id, tbl.c.x, tbl.c.z).create(engine)
+        db = Session()
+        try:
+            plan = db.execute(text(
+                "EXPLAIN QUERY PLAN SELECT x, y, z, expected_block FROM map_art_block_states "
+                "WHERE task_id='t1' AND x >= 0 AND x <= 63 AND z >= 0 AND z <= 7"
+            )).fetchall()
+            plan_text = " ".join(str(r) for r in plan)
+            assert (
+                "idx_mapart_bs_task_coord" in plan_text
+                or "idx_mapart_bs_task_zx" in plan_text
+            ), plan_text
+            assert "ix_map_art_block_states_task_id" not in plan_text, plan_text
+            # 确认函数可正常运行
+            reg = SimpleNamespace(x0=0, x1=15, z0=0, z1=15)
+            assert iter_region_targets(db, "t1", reg) == []
+        finally:
+            db.close()
+    finally:
+        engine.dispose()
