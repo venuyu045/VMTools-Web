@@ -2411,6 +2411,78 @@ class BotRuntime:
         except Exception:
             return 0
 
+    async def _make_room_by_dropping_task_material(self, want_slots: int = 4) -> int:
+        """背包无空槽时，主动丢弃「任务材料」整组来腾槽（2026-12-20 防复发）。
+
+        背景：主背包 36/36 槽全是任务材料（无杂物可丢、无碎片可合并）时，
+        ``ShulkerRestocker.restock_material`` 的 ``_has_free_slot()`` 永远 False
+        → 直接 return 0 → ``_do_full_restock`` 连续 3 轮零收获 → 误判
+        ``_restock_exhausted`` → 环境守卫暂停。这里只在 ``_region_materials`` 内的
+        颜色中选（绝不动食物/工具），优先当前数量最大的颜色，按槽整组 drop，
+        贪心直到空槽 >= ``want_slots`` 或无从可丢。返回丢弃的组数。
+        """
+        try:
+            want_slots = max(1, int(want_slots))
+            snap = await self.mcp.get_inventory_snapshot(inventory_id=0)
+            items = (snap.get("data", snap)).get("items", [])
+            used = {s.get("slot") for s in items
+                    if s.get("count", 0) > 0 and isinstance(s.get("slot"), int)}
+            used_main = {s for s in used if 0 <= s < 36}
+            free = max(0, 36 - len(used_main))
+            if free >= want_slots:
+                return 0
+            region_norm = {
+                self._normalize_item_id(m) for m in (self._region_materials or {})
+            }
+            region_norm.discard("")
+            # 汇总每色当前总量 → 优先丢「数量最大」的颜色
+            totals: dict[str, int] = {}
+            for s in items:
+                n = self._normalize_item_id(s.get("type", ""))
+                try:
+                    c = int(s.get("count", 0) or 0)
+                except (TypeError, ValueError):
+                    c = 0
+                if n in region_norm and c > 0:
+                    totals[n] = totals.get(n, 0) + c
+            candidates = []
+            for s in items:
+                n = self._normalize_item_id(s.get("type", ""))
+                try:
+                    c = int(s.get("count", 0) or 0)
+                except (TypeError, ValueError):
+                    c = 0
+                slot = s.get("slot")
+                if (n in region_norm and c > 0 and isinstance(slot, int)
+                        and 0 <= slot < 36):
+                    candidates.append((totals.get(n, 0), c, slot,
+                                       s.get("type", "") or n, n))
+            # 同色优先丢数量大的槽（整组），最多丢到空槽 >= want_slots 为止
+            candidates.sort(key=lambda t: (-t[0], -t[1], t[2]))
+            dropped = 0
+            for _total, c, slot, raw, n in candidates:
+                if free + dropped >= want_slots:
+                    break
+                if getattr(self, "_stopped", False):
+                    break
+                try:
+                    res = await self.mcp.drop_inventory_item(raw, c, slot_id=slot)
+                    if isinstance(res, dict) and res.get("success") is False:
+                        continue
+                    dropped += 1
+                except Exception as e:
+                    logger.debug("[%s] 丢弃任务材料 %s(slot=%s) 失败：%s",
+                                 self.bot_id, n, slot, e)
+            if dropped:
+                self._activity(
+                    "warn",
+                    f"背包无空槽（已用 {36 - free}/36），已丢弃 {dropped} 组任务材料整组腾槽"
+                    f"（空槽 {free}→{free + dropped}）")
+            return dropped
+        except Exception as e:
+            logger.warning("[%s] _make_room_by_dropping_task_material 异常：%s", self.bot_id, e)
+            return 0
+
     @staticmethod
     def _default_supply_cfg() -> dict:
         """任务未配置时使用全局默认三个传送指令（config.py map_art_supply_*_command）。
@@ -2535,6 +2607,13 @@ class BotRuntime:
             await self._free_slots_if_needed()
         except Exception as exc:
             logger.debug("[%s] free_slots before full restock failed: %s", self.bot_id, exc)
+        # 2026-12-20 防复发：整理后仍无空槽（36/36 全是任务材料，无杂物可丢）→ 丢少量
+        # 任务材料整组腾槽；否则 restock_material 的 _has_free_slot() 永远 False →
+        # 三振零收获 → 误判 _restock_exhausted → 环境守卫暂停。
+        try:
+            await self._make_room_by_dropping_task_material(want_slots=4)
+        except Exception as exc:
+            logger.debug("[%s] make room by dropping task material failed: %s", self.bot_id, exc)
         try:
             if not await self._send_save_checked(self._supply_cfg.get("save", "/esethome dth")):
                 self._activity("error", "暂存当前位置失败，已放弃本次补货（不传送去仓库，避免丢失建造点）")
@@ -2655,7 +2734,19 @@ class BotRuntime:
                     if _now_have > int(getattr(n, "have", 0) or 0):
                         gained = True
                         break
-                if not gained:
+                no_slot_blocked = (
+                    getattr(restocker, "_no_slot_blocked", False) is True
+                    or getattr(restocker, "no_slot_blocked", False) is True
+                )
+                if not gained and no_slot_blocked:
+                    # 2026-12-20：本轮零收获是「背包无空槽」造成的（不是补给耗尽）→
+                    # 不累计 _no_gain_cycles / 不置 _restock_exhausted（避免三振误判暂停）。
+                    self._activity(
+                        "warn",
+                        f"补货零收获原因为背包无空槽（{detail_str}），不累计耗尽轮次")
+                    logger.warning("[%s] 补货零收获=背包无空槽，不累计 _no_gain_cycles：%s",
+                                   self.bot_id, detail_str)
+                elif not gained:
                     self._no_gain_cycles += 1
                     all_confirmed = (
                         callable(_has_cm)
@@ -2878,18 +2969,26 @@ class BotRuntime:
         # +1 组/色缓冲（Lead 建议，防收尾差 2 块缺料）：在槽位预算余量内，给每个待补颜色多备 1 组(64)，
         # 吸收「放置重试/边界取整」耗材，减少建造中 top-up。
         # 2026-12-20 修复：缓冲计算预留安全空槽（默认 4），避免 16 色×2 槽 + 碎片 + 食物撑爆 36 槽。
+        # 2026-12-20 再修：槽位预算不能只算 to_fetch——背包已有占用也占槽（尤其跨区残留色，
+        # 不在本区 norm_need 的 have 里）→ 用真实背包占槽 used=36-count_free_slots() 扣预算。
         try:
             from vmtools_next.core.map_art.region_planner import slots_for_need, slots_for_count
-            safe_buf_budget = max(0, min(int(slot_budget), 32))
+            try:
+                _free_now = await self.count_free_slots()
+            except Exception:
+                _free_now = 36
+            used = max(0, 36 - int(_free_now))
+            safe_buf_budget = max(0, min(int(slot_budget), 32) - used)
             headroom = safe_buf_budget - slots_for_need(to_fetch, stack)
             for c in sorted(to_fetch.keys(), key=lambda k: -to_fetch[k]):
                 if headroom <= 0:
                     break
                 to_fetch[c] = int(to_fetch[c]) + int(stack)
                 headroom -= slots_for_count(int(stack), stack)
+            fetch_budget = max(1, min(int(slot_budget), 32) - used)
         except Exception:
-            pass
-        batches = partition_batches(to_fetch, slot_budget=slot_budget, stack=stack)
+            fetch_budget = int(slot_budget)
+        batches = partition_batches(to_fetch, slot_budget=fetch_budget, stack=stack)
         stat["batches"] = len(batches)
         self._activity(
             "info",
@@ -2909,6 +3008,10 @@ class BotRuntime:
             await self._free_slots_if_needed()
         except Exception as exc:
             logger.debug("[%s] free_slots before region restock failed: %s", self.bot_id, exc)
+        try:
+            await self._make_room_by_dropping_task_material(want_slots=4)
+        except Exception as exc:
+            logger.debug("[%s] make room by dropping task material failed: %s", self.bot_id, exc)
         anchor = (warehouse_anchor or self._warehouse_anchor
                   or str(self._supply_cfg.get("go", "/ehomes mdssj")).split()[-1])
         try:

@@ -280,6 +280,8 @@ class ShulkerRestocker:
         # 2026-12-20：区分「确认无货/放错料」原因与每个材料最近一次失败详情（供上层暂停告警展示）
         self._drained_reasons: dict[tuple[int, int, int], str] = {}
         self._item_error_details: dict[str, str] = {}
+        # 2026-12-20：本轮是否因「背包无空槽」被拦下（未取货）。上层据此不把零收获计入耗尽轮次。
+        self._no_slot_blocked: bool = False
         # 2026-12-13：取货途中的「实时环境守卫」（async (where) -> bool）。
         # 为 None 表示不启用（向后兼容）；启用后每次逐箱寻路前都会校验 bot 是否仍在世
         # 且仍在仓库维度，一旦为 False 立即置 _aborted 并中止整趟取货（防跨维度寻路死循环）。
@@ -291,12 +293,18 @@ class ShulkerRestocker:
         self._drained.clear()
         self._drained_reasons.clear()
         self._item_error_details.clear()
+        self._no_slot_blocked = False
         self._aborted = False
 
     @property
     def item_error_details(self) -> dict[str, str]:
         """返回本轮各材料最近一次取货失败的中文原因详情。"""
         return dict(self._item_error_details)
+
+    @property
+    def no_slot_blocked(self) -> bool:
+        """本轮是否因背包无空槽被拦下未取货（2026-12-20）。"""
+        return self._no_slot_blocked
 
     @property
     def drained_reasons(self) -> dict[tuple[int, int, int], str]:
@@ -354,6 +362,10 @@ class ShulkerRestocker:
             if have >= target_count:
                 return have
             if not await self._has_free_slot():
+                # 2026-12-20：明确写出失败原因（避免上层误报「可能为空盒或坐标错误」），
+                # 并置可判定标志——上层据此不把本轮零收获计入 _no_gain_cycles（防三振误暂停）。
+                self._item_error_details[clean_id] = "背包已满（无空槽）未取货"
+                self._no_slot_blocked = True
                 self._activity("warn", "背包已满，暂停补货（请先清理背包空间）")
                 return have
 
@@ -415,6 +427,7 @@ class ShulkerRestocker:
         try:
             for _ in range(want_stacks):
                 if not await self._has_free_slot():
+                    self._no_slot_blocked = True
                     self._activity("warn", "背包无空槽，停止连续取货")
                     logger.warning("[%s] 补货 %s 时背包无空槽，停止连续取货（%d,%d,%d）",
                                    self._prefix, clean_id, bx, by, bz)
