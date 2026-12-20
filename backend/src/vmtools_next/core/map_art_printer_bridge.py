@@ -3557,6 +3557,20 @@ class MapArtSweeperCoordinator:
                     await self._strip_region_reset(reg)
                 except Exception:
                     pass
+                # 2026-12-21：旧坑区与当前位置可能相隔数百格，_strip_region_reset 的 15s 寻路
+                # 走不到（15s 到期仍离区 100+ 格 → 残差补放找不到站位直接 failed）。用长超时
+                # move_to（不传送，仍 pathfinder）走到区中心，再开始残差前沿补放。
+                try:
+                    env_now = await self._player_env(fresh=True)
+                    p_now = env_now.get("pos")
+                    rx = (int(reg.x0) + int(reg.x1)) // 2
+                    rz = (int(reg.z0) + int(reg.z1)) // 2
+                    if p_now is not None and (
+                            abs(float(p_now[0]) - rx) > 24 or abs(float(p_now[2]) - rz) > 24):
+                        ty = int(reg.targets[0]["y"]) + int(self._strip_stand_offset)
+                        await self.client.move_to(rx, ty, rz, max_offset=2, timeout_ms=120000)
+                except Exception:
+                    pass
                 await self._strip_residual_pass(reg, unplaced, timeout_s=120.0)
                 left = await asyncio.to_thread(self._db_unplaced_targets, reg)
                 got = max(0, len(unplaced) - len(left))
