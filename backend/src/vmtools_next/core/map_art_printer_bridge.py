@@ -339,6 +339,23 @@ async def _fetch_bot_inventory(client, bot_id: str, bot_name: str = "") -> Optio
 
 
 # ────────────────────────────── 4) 平面移动驱动协调器（B-移动-1） ──────────────────────────────
+
+
+def _select_hole_region_ids(db_stats: dict) -> list:
+    """2026-12-21 补坑优先：从 count_placed_by_region 统计选出「已开工但有缺口」的区号。
+
+    0 < placed < total → 该区建过（不是未开工的新区）但还有 placed=False 的未建造格。
+    只选这些区做补坑优先，未开工区（placed=0）不选。
+    """
+    try:
+        return sorted(
+            int(i) for i, (p, t) in (db_stats or {}).items()
+            if int(t or 0) > 0 and 0 < int(p or 0) < int(t)
+        )
+    except Exception:
+        return []
+
+
 class MapArtSweeperCoordinator:
     """单 bot 打印机承接协调器：引擎放置 + Python 前沿爬行 + 进度桥接。
 
@@ -3370,7 +3387,8 @@ class MapArtSweeperCoordinator:
             await self._sleep(self.poll_ms / 1000.0)
         return st
 
-    async def _strip_residual_pass(self, reg, unplaced: list) -> None:
+    async def _strip_residual_pass(self, reg, unplaced: list,
+                                   timeout_s: Optional[float] = None) -> None:
         """区末漏块残差兜底：把剩余目标作为「生产前沿补放」作业（autoAdvance=False，
         引擎在范围内放置 + Python 前沿爬行 move_to），绕开 strip 爬层问题的边角/边界漏块。
 
@@ -3418,7 +3436,9 @@ class MapArtSweeperCoordinator:
                 except Exception:
                     pass
             # 残差兜底为「小而快」：默认 45s 上限（防个别边界格反复抖动拖慢整任务；strip 主扫掠通常已铺 ~98%+）。
-            deadline = time.monotonic() + float(os.environ.get("VMT_STRIP_RESIDUAL_TIMEOUT", "45"))
+            deadline = time.monotonic() + float(
+                timeout_s if timeout_s is not None
+                else os.environ.get("VMT_STRIP_RESIDUAL_TIMEOUT", "45"))
             no_gain = 0
             last_remaining = len(targets)
             while not self._stop.is_set() and time.monotonic() < deadline:
@@ -3459,6 +3479,103 @@ class MapArtSweeperCoordinator:
             self._region_pattern = _old_pattern
             self.move_interval_ms = _old_move_interval
 
+    def _db_unplaced_targets(self, reg) -> list:
+        """从 DB 的 placed 标记筛出该区「未建造」的 targets（不依赖世界扫描/区块已加载）。
+
+        2026-12-21：补坑优先的取数口径。block_states.placed=False 就是「后端知道没建」
+        的权威事实；即使该区早已不在 Bot 视距内，也能完整列出还缺的格。
+        """
+        if self._store is None:
+            return []
+        try:
+            placed_rows = self._store.query_cells(
+                (int(reg.x0), int(reg.x1), int(reg.z0), int(reg.z1)),
+                placed_only=True,
+            )
+            placed_keys = {(int(r[0]), int(r[1]), int(r[2])) for r in placed_rows}
+            return [
+                t for t in (reg.targets or [])
+                if (int(t["x"]), int(t["y"]), int(t["z"])) not in placed_keys
+            ]
+        except Exception:
+            return []
+
+    async def _fill_known_holes(self, db_stats: dict) -> int:
+        """2026-12-21 补坑优先：DB 已知的「已开工缺口区」先回填，再继续建新区。
+
+        背景（用户反馈）：建造过的地方有坑（建漏了），后端 block_states 已标 placed=False
+        「未建造」；strip 主循环却是单程向前的——残差补放 45s 超时后就继续下一区，
+        从来不回头看，于是坑永远留着一直建新的。
+        做法：用 count_placed_by_region 的统计找 0 < placed < total 的缺口区（已建过但不完整），
+        按 DB placed 标记筛出缺失 targets → 先回填 → 成功则加入 _db_done_regions 并累计基线。
+        """
+        try:
+            hole_ids = _select_hole_region_ids(db_stats)
+        except Exception:
+            hole_ids = []
+        if not hole_ids:
+            return 0
+        try:
+            total_missing = sum(
+                max(0, int(db_stats[i][1]) - int(db_stats[i][0])) for i in hole_ids)
+        except Exception:
+            total_missing = 0
+        self.activity.push(
+            "info",
+            f"补坑优先：DB 已知 {len(hole_ids)} 个缺口区（{total_missing} 块未建造），先回填再建新区")
+        filled_total = 0
+        for i in hole_ids:
+            if self._stop.is_set() or getattr(self, "_paused_by_user", False):
+                break
+            if i < 0 or i >= len(self._regions):
+                continue
+            reg = self._regions[i]
+            try:
+                ok_load = await self._ensure_region_loaded(reg)
+                if getattr(self, "_streaming", False) and not ok_load:
+                    continue
+                unplaced = await asyncio.to_thread(self._db_unplaced_targets, reg)
+                if not unplaced:
+                    self._db_done_regions.add(reg.index)
+                    continue
+                # 先做本缺口区的精准补货（只按真正缺的色/量），再走残差前沿补放
+                try:
+                    from vmtools_next.core.map_art_restock import RestockPlanner as _RP
+                    need: dict = {}
+                    for t in unplaced:
+                        nk = _RP.normalize(t.get("item") or t.get("block") or "")
+                        if nk and nk != "air":
+                            need[nk] = need.get(nk, 0) + 1
+                    if need and self._supply_boxes:
+                        await self._ensure_region_restock(reg, need)
+                        if self._stop.is_set() or getattr(self, "_paused_by_env_guard", False):
+                            break
+                except Exception as exc:
+                    logger.debug("[%s] 缺口区#%s 补货异常：%s", self.task_id, i, exc)
+                self._strip_cur_region = reg
+                try:
+                    await self._strip_region_reset(reg)
+                except Exception:
+                    pass
+                await self._strip_residual_pass(reg, unplaced, timeout_s=120.0)
+                left = await asyncio.to_thread(self._db_unplaced_targets, reg)
+                got = max(0, len(unplaced) - len(left))
+                filled_total += got
+                if not left:
+                    self._db_done_regions.add(reg.index)
+                    self.activity.push("info", f"补坑完成：区#{reg.index} 已补齐（补 {got} 块）")
+                else:
+                    self.activity.push(
+                        "warn", f"补坑未齐：区#{reg.index} 仍差 {len(left)} 块（已补 {got}）")
+            except Exception as exc:
+                logger.debug("[%s] 补坑区#%s 异常：%s", self.task_id, i, exc)
+        if filled_total:
+            try:
+                await asyncio.to_thread(self._flush_placed_now)
+            except Exception:
+                pass
+        return filled_total
+
     async def _run_strip_regions(self) -> None:
         """逐区 strip 扫掠主循环：装载本区 → 轮询终态 → 世界真值复核 → 残差补放 → 下一区。"""
         try:
@@ -3478,6 +3595,7 @@ class MapArtSweeperCoordinator:
             # 2026-12-20 断点秒跳 Stage 1：启动时先用 DB「坐标级 placed=True」一次性跳过已建区，
             # 彻底避免重启后因为前面区块不在 Bot 视距内而被误判未建、又从头走一遍！
             self._db_done_regions = set()
+            db_stats = {}
             if self._persist and self._store is not None and self._regions:
                 try:
                     db_stats = await asyncio.to_thread(
@@ -3511,6 +3629,18 @@ class MapArtSweeperCoordinator:
                         self._strip_base_done = base
             except Exception as exc:
                 logger.debug("[%s] 启动大范围视野扫描失败（忽略）：%s", self.task_id, exc)
+            # 2026-12-21 补坑优先（用户反馈）：DB 已标 placed=False 的「已开工缺口区」不能
+            # 被单程向前的 strip 主循环甩在身后。用 count_placed_by_region 找 0 < placed < total
+            # 的缺口区，先把坑回填完，再进入正常的「建新区」流程（_fill_known_holes）。
+            if db_stats:
+                try:
+                    _hole_filled = await self._fill_known_holes(db_stats)
+                    if _hole_filled > 0:
+                        base += _hole_filled
+                        self._done_baseline = int(self._done_baseline or 0) + _hole_filled
+                        self._strip_base_done = base
+                except Exception as exc:
+                    logger.debug("[%s] 补坑优先异常（忽略，按原流程继续）：%s", self.task_id, exc)
             for reg in self._regions:
                 # 2026-12-20：进入本轮就把「当前扫描带」置为本段（含开工前补货/复位期间），
                 # 避免上一段的 band 残留在新段装载前；_load_and_start_strip_region 成功后同样为 reg。
@@ -3627,7 +3757,9 @@ class MapArtSweeperCoordinator:
                     # 区末立刻固化已放置方块到 DB，保证「建好一区、永久保存一区」
                     if self._placed_dirty:
                         await asyncio.to_thread(self._flush_placed_now)
-                    if not unplaced:
+                    # 2026-12-21 修复：原来用 unplaced（残差前的旧列表）判完成 → 残差已补齐也不入
+                    # _db_done_regions。改用残差后的真实剩余。
+                    if not (unplaced2 if unplaced else unplaced):
                         self._db_done_regions.add(reg.index)
                 finally:
                     self._release_region(reg)
@@ -3640,6 +3772,26 @@ class MapArtSweeperCoordinator:
                     return
                 await self._finalize(final_status="cancelled", reason="用户停止")
                 return
+            # 2026-12-21 收尾补坑兜底：主循环逐区单程扫完后，DB 凡 placed=False 的都是「走过但
+            # 漏掉」的坑（前面 report 的残差超时/缺料遗留）。再按 DB 统计找缺口区反复回填，
+            # 直到无缺口/无进展，再进终态判定——避免 99% 有坑就直接判 failed。
+            if self._persist and self._store is not None and self._regions:
+                for _hole_round in range(3):
+                    try:
+                        _st2 = await asyncio.to_thread(
+                            self._store.count_placed_by_region, self._regions)
+                        _remain = sum(
+                            max(0, int(t or 0) - int(p or 0)) for p, t in _st2.values())
+                        if _remain <= 0:
+                            break
+                        self.activity.push(
+                            "info", f"收尾补坑第 {_hole_round + 1}/3 轮：DB 仍缺 {_remain} 块")
+                        _got2 = await self._fill_known_holes(_st2)
+                        if _got2 <= 0:
+                            break
+                    except Exception as exc:
+                        logger.debug("[%s] 收尾补坑异常：%s", self.task_id, exc)
+                        break
             await self._finalize(final_status="completed", reason="strip_sweep 逐区完成")
         except asyncio.CancelledError:
             pass
