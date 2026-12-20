@@ -3579,7 +3579,19 @@ class MapArtSweeperCoordinator:
                     pass
                 await self._strip_residual_pass(reg, unplaced, timeout_s=120.0)
                 # 2026-12-21：引擎 reconcile 直接报 completed（done=4）时不会带 placed_cells →
-                # _placed_dirty 为空。再用世界真值 _region_unplaced 复核一次（命中会 _record_placed）。
+                # _placed_dirty 为空。以引擎终态 done>=len(unplaced) 为准，把 unplaced 全部
+                # 记入 _done_cache+_placed_dirty 再 flush（否则 DB 永远仍 placed=False）。
+                try:
+                    st_after = await self._status()
+                    if (str(st_after.get("state") or "").lower() == "completed"
+                            and int(st_after.get("done") or 0) >= len(unplaced)):
+                        for t in unplaced:
+                            key = (int(t["x"]), int(t["y"]), int(t["z"]))
+                            self._done_cache.add(key)
+                            self._record_placed(key, t.get("block"))
+                except Exception:
+                    pass
+                # 2026-12-21：再用世界真值 _region_unplaced 复核一次（命中会 _record_placed）。
                 try:
                     await self._region_unplaced(reg)
                 except Exception:
