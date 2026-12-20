@@ -3406,6 +3406,12 @@ class MapArtSweeperCoordinator:
             cfg = dict(self._strip_engine_config)
             cfg["stripSweep"] = False          # 本步用普通放置循环（引擎在范围内放，Python 驱动移动）
             cfg["autoAdvance"] = False
+            # 2026-12-21：残差补放/补坑时，从远处走回可站位置可能 >20s，引擎默认 stallTimeoutMs
+            # =20s 会在到达前就判 failed（r1041:fix 07:19:03 20s 即 failed）。给足 120s。
+            try:
+                cfg["stallTimeoutMs"] = max(int(cfg.get("stallTimeoutMs") or 0), 120000)
+            except Exception:
+                cfg["stallTimeoutMs"] = 120000
             try:
                 await self.client.printer_unload()
             except Exception:
