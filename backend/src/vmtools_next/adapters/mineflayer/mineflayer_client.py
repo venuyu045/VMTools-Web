@@ -427,6 +427,30 @@ class MineflayerBridgeClient(AbstractBotAgent):
     async def printer_unload(self) -> dict:
         return await self._send_request(METHOD_PRINTER_UNLOAD, {}, timeout=DEFAULT_CMD_TIMEOUT)
 
+    # ── AI 冰船（iceboat_*）──
+    async def iceboat_load_plan(self, plan: dict) -> dict:
+        return await self._send_request("iceboat_load_plan", {"plan": plan}, timeout=60.0)
+
+    async def iceboat_start(self, laps: int = 1, wait_for_gate: bool = True,
+                            mode: str = "mpc", auto_mount: bool = True,
+                            mount_radius: float = 5.0) -> dict:
+        return await self._send_request("iceboat_start", {
+            "laps": int(laps),
+            "wait_for_gate": bool(wait_for_gate),
+            "mode": str(mode),
+            "auto_mount": bool(auto_mount),
+            "mount_radius": float(mount_radius),
+        }, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def iceboat_stop(self) -> dict:
+        return await self._send_request("iceboat_stop", {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def iceboat_status(self) -> dict:
+        return await self._send_request("iceboat_status", {}, timeout=DEFAULT_CMD_TIMEOUT)
+
+    async def iceboat_unload(self) -> dict:
+        return await self._send_request("iceboat_unload", {}, timeout=DEFAULT_CMD_TIMEOUT)
+
     async def dig_block(self, x: int, y: int, z: int) -> dict:
         return await self._send_request(METHOD_DIG_BLOCK, {
             "x": x, "y": y, "z": z,
@@ -843,10 +867,13 @@ class MineflayerBridgeClient(AbstractBotAgent):
     # ── 容器 ──
 
     async def open_container_at(self, x: int, y: int, z: int,
-                                 timeout_ms: int = 5000) -> dict:
-        return await self._send_request(METHOD_OPEN_CONTAINER_AT, {
-            "x": x, "y": y, "z": z,
-        }, timeout=timeout_ms / 1000 + 5.0)
+                                 timeout_ms: int = 5000,
+                                 allow_nearby_fallback: bool | None = None) -> dict:
+        params: dict[str, Any] = {"x": x, "y": y, "z": z}
+        if allow_nearby_fallback is not None:
+            params["allow_nearby_fallback"] = bool(allow_nearby_fallback)
+        return await self._send_request(METHOD_OPEN_CONTAINER_AT, params,
+                                        timeout=timeout_ms / 1000 + 5.0)
 
     async def close_container(self, container_id: str,
                                timeout_ms: int = 5000) -> dict:
@@ -878,11 +905,13 @@ class MineflayerBridgeClient(AbstractBotAgent):
     # ── 背包管理（与 MCC /mcc-bots/{id}/inventory 系列接口对齐） ──
 
     async def drop_inventory_item(self, item_type: str, count: int = 64,
-                                  inventory_id: int = 0, slot_id: int | None = None) -> dict:
+                                  inventory_id: int = 0, slot_id: int | None = None,
+                                  throw_away: bool | None = None) -> dict:
         """丢弃背包中的物品（MF: bot.toss/tossStack；inventory_id 仅为兼容 MCC 接口签名）。
 
         slot_id 为前端标准槽位（可选）：指定时精确丢弃该槽位（修复按类型全局
         findItemRange 找第一个槽位导致丢错槽位的问题）；不指定时按类型全局丢弃。
+        throw_away 为 True 时自动朝开阔方向微仰平视抛出，避免看脚下丢完又捡起来。
         """
         params: dict[str, Any] = {
             "item_type": item_type,
@@ -890,6 +919,8 @@ class MineflayerBridgeClient(AbstractBotAgent):
         }
         if slot_id is not None:
             params["slot"] = self._frontend_to_node_slot(slot_id)
+        if throw_away is not None:
+            params["throw_away"] = bool(throw_away)
         return await self._send_request(METHOD_DROP_ITEM, params,
                                         timeout=DEFAULT_CMD_TIMEOUT)
 

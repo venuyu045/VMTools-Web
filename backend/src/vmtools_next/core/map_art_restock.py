@@ -276,7 +276,10 @@ class ShulkerRestocker:
         self._move_to_cb = move_to_cb                # async (x, y, z) -> bool
         self._activity = activity_cb or (lambda lv, msg: None)
         self._prefix = log_prefix
-        self._drained: set[tuple[int, int, int]] = set()  # 本轮已判定无货坐标
+        self._drained: set[tuple[int, int, int]] = set()  # 本轮已判定无货/放错坐标
+        # 2026-12-20：区分「确认无货/放错料」原因与每个材料最近一次失败详情（供上层暂停告警展示）
+        self._drained_reasons: dict[tuple[int, int, int], str] = {}
+        self._item_error_details: dict[str, str] = {}
         # 2026-12-13：取货途中的「实时环境守卫」（async (where) -> bool）。
         # 为 None 表示不启用（向后兼容）；启用后每次逐箱寻路前都会校验 bot 是否仍在世
         # 且仍在仓库维度，一旦为 False 立即置 _aborted 并中止整趟取货（防跨维度寻路死循环）。
@@ -284,9 +287,27 @@ class ShulkerRestocker:
         self._aborted: bool = False
 
     def reset_drained(self) -> None:
-        """新一次补货旅程开始时清空取空记忆与中止标志。"""
+        """新一次补货旅程开始时清空取空记忆、失败详情与中止标志。"""
         self._drained.clear()
+        self._drained_reasons.clear()
+        self._item_error_details.clear()
         self._aborted = False
+
+    @property
+    def item_error_details(self) -> dict[str, str]:
+        """返回本轮各材料最近一次取货失败的中文原因详情。"""
+        return dict(self._item_error_details)
+
+    @property
+    def drained_reasons(self) -> dict[tuple[int, int, int], str]:
+        """返回本轮已标记跳过的坐标及其原因。"""
+        return dict(self._drained_reasons)
+
+    def has_confirmed_miss(self, boxes: list) -> bool:
+        """检查给定坐标列表是否已全部被确认为「空盒/放错物品」。"""
+        if not boxes:
+            return True
+        return all(tuple(b) in self._drained for b in boxes)
 
     @property
     def aborted(self) -> bool:
@@ -377,6 +398,8 @@ class ShulkerRestocker:
                 return 0
         container_id = await self._open_box(bx, by, bz)
         if not container_id:
+            detail = f"({bx},{by},{bz}) 开箱失败"
+            self._item_error_details[clean_id] = detail
             return 0
 
         have_before = await self._check_inventory(clean_id)
@@ -388,71 +411,152 @@ class ShulkerRestocker:
         )
         withdraw_ok_any = False
         taken_stacks = 0
+        last_wd_info: dict = {}
         try:
             for _ in range(want_stacks):
                 if not await self._has_free_slot():
                     self._activity("warn", "背包无空槽，停止连续取货")
+                    logger.warning("[%s] 补货 %s 时背包无空槽，停止连续取货（%d,%d,%d）",
+                                   self._prefix, clean_id, bx, by, bz)
                     break
-                ok = await self._withdraw_once(clean_id, container_id, bx, by, bz)
+                ok, wd_info = await self._withdraw_once_ex(clean_id, container_id, bx, by, bz)
                 if not ok:
+                    last_wd_info = wd_info or {}
                     break
                 withdraw_ok_any = True
                 taken_stacks += 1
         finally:
             await self._close_box(container_id)
-        # 关箱后（Via/服务端同步背包）轮询确认
+        # 关箱后（Via/服务端同步背包）轮询确认：
+        # 2026-12-20 修复：旧逻辑 `have > 0` 在原本已有余料时会第 1 轮立刻退出，
+        # 导致没等到新取出的物品同步而误判缺料。现在必须等到 `have > have_before`
+        # 且达到 expected_min（或超时）。
         await asyncio.sleep(0.8)
-        if withdraw_ok_any:
-            for _i in range(CONFIRM_ROUNDS):
-                if await self._check_inventory(clean_id) > 0:
-                    break
-                await asyncio.sleep(CONFIRM_INTERVAL_S)
+        expected_min = min(int(target_count), int(have_before) + taken_stacks * STACK_SIZE)
         have = await self._check_inventory(clean_id)
-        if have > 0 and (withdraw_ok_any or have > have_before):
+        if withdraw_ok_any and have < expected_min:
+            for _i in range(CONFIRM_ROUNDS):
+                await asyncio.sleep(CONFIRM_INTERVAL_S)
+                have = await self._check_inventory(clean_id)
+                if have >= expected_min:
+                    break
+                # 已经观察到增量且超过半程仍不再增长，允许提前退出避免无谓等待
+                if have > have_before and _i >= 3:
+                    break
+        if have > have_before:
+            self._item_error_details.pop(clean_id, None)
             self._activity(
-                "info", f"取到 {clean_id} ×{have}（本次 {taken_stacks} 组，{bx},{by},{bz}）")
+                "info", f"取到 {clean_id} ×{have}（新增 +{have - have_before}，本次 {taken_stacks} 组，{bx},{by},{bz}）")
+            return have
+        if withdraw_ok_any:
+            # withdraw 指令已返回成功但背包未见增量（可能是高延迟或背包刚满/异常）
+            detail = f"({bx},{by},{bz}) 取货指令成功但背包未见增量（前={have_before}，后={have}，{taken_stacks}组）"
+            self._item_error_details[clean_id] = detail
+            logger.warning("[%s] %s：%s", self._prefix, clean_id, detail)
+            self._activity("warn", f"{clean_id} 在 {detail}")
             return have
 
-        # 关箱后确认仍无 → 判定该坐标无货（dryTicks 记忆，本轮跳过）
-        self._drained.add((bx, by, bz))
-        self._activity("warn", f"{clean_id} 在 ({bx},{by},{bz}) 未取到（可能取空/放错/坐标不符），标记跳过")
+        # 关箱后确认仍未取到：若是明确「空容器/装错物品」则标记 _drained，并把容器实际物品写入警告日志（落盘 journalctl）
+        reason = str(last_wd_info.get("reason") or "")
+        c_items = last_wd_info.get("container_items") or []
+        if reason == "wrong_item_in_container":
+            summary = "，".join(c_items[:10]) if c_items else "未知物品"
+            detail = f"({bx},{by},{bz}) 箱子放错物品（实际：{summary}）"
+            self._drained.add((bx, by, bz))
+            self._drained_reasons[(bx, by, bz)] = detail
+        elif reason == "empty_container":
+            detail = f"({bx},{by},{bz}) 箱子为空"
+            self._drained.add((bx, by, bz))
+            self._drained_reasons[(bx, by, bz)] = detail
+        else:
+            err = str(last_wd_info.get("error") or "未取到")
+            detail = f"({bx},{by},{bz}) 取货失败：{err}"
+            if c_items:
+                detail += f"（实际：{'，'.join(c_items[:10])}）"
+            # 非明确空/错盒也保留兼容的 _drained 语义（防止同轮重复开同一坏箱），但记录明确原因
+            self._drained.add((bx, by, bz))
+            self._drained_reasons[(bx, by, bz)] = detail
+        self._item_error_details[clean_id] = detail
+        logger.warning("[%s] %s 在 %s，本轮标记跳过", self._prefix, clean_id, detail)
+        self._activity("warn", f"{clean_id} 在 {detail}，本轮标记跳过")
         return 0
 
     async def _open_box(self, bx: int, by: int, bz: int) -> str:
-        """开箱（失败重试 1 次）。返回 container_id（空=失败）。"""
+        """开箱（禁用邻近串箱兜底，失败重试 1 次）。返回 container_id（空=失败）。"""
+        last_err = ""
         for attempt in range(2):
             try:
-                open_result = await self._mcp.open_container_at(bx, by, bz, timeout_ms=15000)
+                try:
+                    open_result = await self._mcp.open_container_at(
+                        bx, by, bz, timeout_ms=15000, allow_nearby_fallback=False)
+                except TypeError:
+                    # 兼容未支持 allow_nearby_fallback 参数的旧客户端/测试 mock
+                    open_result = await self._mcp.open_container_at(bx, by, bz, timeout_ms=15000)
             except Exception as e:
-                self._activity("debug", f"open_container_at 抛异常：{e}")
+                last_err = str(e)
+                logger.warning("[%s] open_container_at(%d,%d,%d) 抛异常：%s", self._prefix, bx, by, bz, e)
+                self._activity("warn", f"开箱异常（{bx},{by},{bz}）：{e}")
                 return ""
             data = open_result.get("data", open_result) if isinstance(open_result, dict) else {}
             cid = (data or {}).get("container_id") or ""
             if cid:
+                # 串箱校验：若返回了实际打开坐标且与请求坐标不一致，立即关箱拒用
+                pos = (data or {}).get("position")
+                fallback_used = bool((data or {}).get("fallback_used"))
+                if fallback_used or (
+                    isinstance(pos, dict)
+                    and ("x" in pos and "y" in pos and "z" in pos)
+                    and (int(pos["x"]), int(pos["y"]), int(pos["z"])) != (int(bx), int(by), int(bz))
+                ):
+                    actual_xyz = (pos.get("x"), pos.get("y"), pos.get("z")) if isinstance(pos, dict) else "?"
+                    logger.warning("[%s] 开箱坐标不符：请求(%d,%d,%d)，实际打开%s，拒用防串箱",
+                                   self._prefix, bx, by, bz, actual_xyz)
+                    self._activity("warn", f"开箱防串箱拦截：请求 ({bx},{by},{bz}) 实际打开 {actual_xyz}")
+                    await self._close_box(cid)
+                    last_err = f"opened wrong container {actual_xyz}"
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    return ""
                 self._activity("debug",
                                f"开箱成功：{data.get('block_name', '?')} container_id={cid[:8]}.. 槽位={data.get('slot_count', '?')}")
                 return cid
+            last_err = str((data or {}).get("error") or "?")
             if attempt == 0:
-                self._activity("debug", f"开箱失败：{(data or {}).get('error', '?')}，等 1s 重试")
+                self._activity("debug", f"开箱失败：{last_err}，等 1s 重试")
                 await asyncio.sleep(1.0)
-        self._activity("warn", f"开箱失败（潜影盒 {bx},{by},{bz}），尝试下一个")
+        logger.warning("[%s] 开箱失败（潜影盒 %d,%d,%d）：%s", self._prefix, bx, by, bz, last_err)
+        self._activity("warn", f"开箱失败（潜影盒 {bx},{by},{bz}）：{last_err}，尝试下一个")
         return ""
 
     async def _withdraw_once(self, clean_id: str, container_id: str, bx: int, by: int, bz: int) -> bool:
-        """取一组；成功（背包确认到该材料）返回 True。"""
+        """取一组；成功返回 True（兼容旧调用签名）。"""
+        ok, _info = await self._withdraw_once_ex(clean_id, container_id, bx, by, bz)
+        return ok
+
+    async def _withdraw_once_ex(self, clean_id: str, container_id: str, bx: int, by: int, bz: int) -> tuple[bool, dict]:
+        """取一组并返回 (成功与否, 诊断详情字典)。"""
         try:
             wd = await self._mcp.withdraw_container_item(clean_id, STACK_SIZE, container_id)
         except Exception as e:
-            self._activity("warn", f"开箱后取货失败：{e}")
-            return False
+            logger.warning("[%s] withdraw_container_item(%s, %d,%d,%d) 异常：%s",
+                           self._prefix, clean_id, bx, by, bz, e)
+            self._activity("warn", f"开箱后取货异常：{e}")
+            return False, {"reason": "withdraw_error", "error": str(e)}
         if isinstance(wd, dict) and wd.get("success") is False:
             err = wd.get("error", "?")
             c_items = wd.get("container_items") or []
+            reason = wd.get("reason") or ("wrong_item_in_container" if c_items else "withdraw_error")
             if c_items:
-                self._activity("debug", f"容器内物品（{wd.get('item_count', len(c_items))}种）：{'，'.join(c_items[:15])}")
+                preview = "，".join(c_items[:15])
+                logger.warning("[%s] 取货失败 %s (%d,%d,%d)：%s；容器内物品(%d种)：%s",
+                               self._prefix, clean_id, bx, by, bz, err, wd.get("item_count", len(c_items)), preview)
+                self._activity("warn", f"容器({bx},{by},{bz})内物品（{wd.get('item_count', len(c_items))}种）：{preview}")
+            else:
+                logger.warning("[%s] 取货失败 %s (%d,%d,%d)：%s", self._prefix, clean_id, bx, by, bz, err)
             self._activity("warn", f"取货失败：{err}，尝试下一个坐标")
-            return False
-        return True
+            return False, {"reason": reason, "error": err, "container_items": c_items}
+        return True, wd if isinstance(wd, dict) else {}
 
     async def _close_box(self, container_id: str) -> None:
         try:
@@ -598,4 +702,67 @@ def select_junk_to_drop(
             rec["slot"] = it.get("slot")
         out.append(rec)
     return out
+
+
+def plan_slot_compaction(
+    inventory: list[dict],
+    default_max_stack: int = STACK_SIZE,
+    max_moves: int = 24,
+) -> list[tuple[int, int]]:
+    """规划背包同类碎片槽位合并（纯函数，不依赖网络）。
+
+    仅操作主背包 + 快捷栏归一化槽位（0..35），绝不碰盔甲(36-39)/副手(40)/合成(41-45)。
+    策略：按物品分组，跳过已满堆叠；把数量少的未满槽移向数量多的未满槽（mineflayer 的
+    moveSlotItem 会把同类源槽合并进目标槽），用模拟计数避免单轮产生无效/溢出移动。
+
+    Returns: ``[(src_slot, dst_slot), ...]``，最多 ``max_moves`` 步。
+    """
+    groups: dict[str, list[dict]] = {}
+    for it in (inventory or []):
+        slot = it.get("slot")
+        if not isinstance(slot, int) or not (0 <= slot < 36):
+            continue
+        raw = it.get("item") or it.get("type") or it.get("name") or ""
+        norm = _norm_item(raw)
+        if not norm:
+            continue
+        try:
+            cnt = int(it.get("count", 0) or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        try:
+            mx = int(it.get("maxStackSize") or it.get("max_stack_size") or default_max_stack)
+        except (TypeError, ValueError):
+            mx = default_max_stack
+        if mx <= 1 or cnt <= 0 or cnt >= mx:
+            continue
+        groups.setdefault(norm, []).append({"slot": slot, "count": cnt, "max": mx})
+
+    moves: list[tuple[int, int]] = []
+    for norm in sorted(groups.keys()):
+        slots = sorted(groups[norm], key=lambda s: (s["count"], s["slot"]))
+        if len(slots) < 2:
+            continue
+        # 双指针：左端最小往右端最大合并（最小化移动次数并尽快释放完整空槽）
+        left = 0
+        right = len(slots) - 1
+        while left < right and len(moves) < max_moves:
+            src = slots[left]
+            dst = slots[right]
+            space = dst["max"] - dst["count"]
+            if space <= 0:
+                right -= 1
+                continue
+            if src["count"] <= 0:
+                left += 1
+                continue
+            moves.append((src["slot"], dst["slot"]))
+            moved = min(src["count"], space)
+            src["count"] -= moved
+            dst["count"] += moved
+            if src["count"] <= 0:
+                left += 1
+            if dst["count"] >= dst["max"]:
+                right -= 1
+    return moves
 

@@ -59,11 +59,15 @@ from typing import Iterator, Optional
 from vmtools_next.core.map_art.region_planner import (
     DEFAULT_REGION_SIZE,
     DEFAULT_SLOT_BUDGET,
+    DEFAULT_STRIP_BAND_WIDTH,
+    DEFAULT_STRIP_SEGMENT_LEN,
     STACK_SIZE,
     Region,
     _snake_grid_indices,
+    _strip_snake_indices,
     normalize_item,
     partition_batches,
+    resolve_strip_axes,
     slots_for_need,
 )
 
@@ -381,6 +385,98 @@ def plan_regions_from_db(
     return regions
 
 
+def plan_strip_regions_from_db(
+    db,
+    task_id: str,
+    band_width: int = DEFAULT_STRIP_BAND_WIDTH,
+    segment_length: int = DEFAULT_STRIP_SEGMENT_LEN,
+    walk_axis: str = "auto",
+    slot_budget: int = DEFAULT_SLOT_BUDGET,
+    stack: int = STACK_SIZE,
+    batch_size: Optional[int] = None,
+) -> list:
+    """仅凭 DB 生成「长条带切片」轻量 Region 计划（targets 留空），与 plan_strip_regions 同构。"""
+    bw = max(1, int(band_width))
+    sl = max(1, int(segment_length))
+    bs = batch_size or stream_batch_size()
+    M = _model()
+
+    # 第 1 趟：求非空目标 x/z 极值
+    minx = maxx = minz = maxz = None
+    for _id, x, z, eb in _scan_rows(db, task_id, [M.x, M.z, M.expected_block], bs):
+        if _is_air_expected(eb):
+            continue
+        xi, zi = int(x), int(z)
+        if minx is None:
+            minx = maxx = xi
+            minz = maxz = zi
+        else:
+            if xi < minx: minx = xi
+            if xi > maxx: maxx = xi
+            if zi < minz: minz = zi
+            if zi > maxz: maxz = zi
+    if minx is None:
+        return []
+
+    b_axis, w_axis = resolve_strip_axes(minx, maxx, minz, maxz, walk_axis)
+    b_min, b_max = (minx, maxx) if b_axis == "x" else (minz, maxz)
+    w_min, w_max = (minx, maxx) if w_axis == "x" else (minz, maxz)
+    n_band = (b_max - b_min) // bw + 1
+    n_seg = (w_max - w_min) // sl + 1
+
+    # 第 2 趟：按 (ib, iseg) 分桶统计计数 + need
+    counts: dict = {}
+    needs: dict = {}
+    for _id, x, z, eb in _scan_rows(db, task_id, [M.x, M.z, M.expected_block], bs):
+        if _is_air_expected(eb):
+            continue
+        xi, zi = int(x), int(z)
+        bc = xi if b_axis == "x" else zi
+        wc = xi if w_axis == "x" else zi
+        ib = (bc - b_min) // bw
+        iseg = (wc - w_min) // sl
+        key = (ib, iseg)
+        counts[key] = counts.get(key, 0) + 1
+        name, _props = _bridge()._split_block_state(eb)
+        try:
+            item = _item_fn()(eb)
+        except Exception:
+            item = name
+        nk = normalize_item(item or name)
+        if nk and nk != "air":
+            bucket = needs.get(key)
+            if bucket is None:
+                bucket = Counter()
+                needs[key] = bucket
+            bucket[nk] += 1
+
+    # 收尾：S 型顺序 + 互斥边界 + need/slots/batches
+    regions: list = []
+    for ib, iseg, direction in _strip_snake_indices(n_band, n_seg):
+        if (ib, iseg) not in counts:
+            continue
+        b0 = b_min + ib * bw
+        b1 = min(b_max, b0 + bw - 1)
+        w0 = w_min + iseg * sl
+        w1 = min(w_max, w0 + sl - 1)
+        if b_axis == "x":
+            x0, x1, z0, z1 = b0, b1, w0, w1
+            ix, iz = ib, iseg
+        else:
+            x0, x1, z0, z1 = w0, w1, b0, b1
+            ix, iz = iseg, ib
+        b_center = (b0 + b1) // 2
+        need = dict(needs.get((ib, iseg), {}))
+        slots = slots_for_need(need, stack)
+        batches = partition_batches(need, slot_budget, stack)
+        regions.append(Region(
+            index=len(regions), ix=ix, iz=iz, x0=x0, x1=x1, z0=z0, z1=z1,
+            targets=[], need=need, slots=slots, batches=batches,
+            walk_axis=w_axis, band_axis=b_axis, direction=direction, band_center=b_center,
+        ))
+    return regions
+
+
 def plan_global_need(regions) -> dict:
     """把一份 Region 计划的各桶 need 汇总成全局 need（颜色→总块数）。
 
@@ -547,6 +643,7 @@ __all__ = [
     "bounds",
     "should_stream",
     "plan_regions_from_db",
+    "plan_strip_regions_from_db",
     "plan_global_need",
     "iter_region_targets",
     "iter_targets_stream",

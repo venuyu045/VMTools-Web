@@ -145,6 +145,11 @@ class BotRuntime:
         self._min_restock_interval_s: float = self.settings.min_restock_interval_s
         self._last_restock_at: float = 0.0
         self._no_gain_cycles: int = 0
+        # 2026-12-20：区分「冷却跳过」与「确认耗尽/放错箱」并暴露给协调器暂停告警
+        self._last_restock_skipped_cooldown: bool = False
+        self._restock_exhausted: bool = False
+        self._restock_exhausted_items: list[str] = []
+        self._restock_exhausted_detail: dict[str, str] = {}
         # 2026-12-14：逐色补货传送后等待 chunk 加载/落地的秒数（全量补货逐色路径用；测试可置 0）。
         self._item_teleport_wait_s: float = 2.0
 
@@ -2352,9 +2357,53 @@ class BotRuntime:
             logger.warning("[%s] drop_junk_items 异常：%s", self.bot_id, e)
             return 0
 
-    async def _free_slots_if_needed(self, free_threshold: Optional[int] = None) -> int:
-        """补货前腾挪空间（替代旧 `/clear @s`）：差额补货 + 必要时丢杂物，绝不清空背包。"""
+    async def compact_inventory_slots(self, free_threshold: Optional[int] = None) -> int:
+        """合并背包内同类未满堆叠碎片，释放空闲槽位（如 20+8+35 → 63 省出 2 槽）。
+
+        仅当 free_slots < threshold 时执行；跳过盔甲/副手/合成槽位；客户端不支持
+        ``move_inventory_item`` 时静默返回 0（保持向后兼容）。
+        """
+        mover = getattr(self.mcp, "move_inventory_item", None)
+        if mover is None:
+            return 0
+        threshold = (self._junk_drop_free_threshold
+                     if free_threshold is None else int(free_threshold))
         try:
+            free_before = await self.count_free_slots()
+            if free_before >= threshold:
+                return 0
+            from vmtools_next.core.map_art_restock import plan_slot_compaction
+            snap = await self.mcp.get_inventory_snapshot(inventory_id=0)
+            items = (snap.get("data", snap)).get("items", [])
+            moves = plan_slot_compaction(items)
+            if not moves:
+                return 0
+            done = 0
+            for src, dst in moves:
+                if self._stopped:
+                    break
+                try:
+                    res = await mover(src, dst)
+                    if not (isinstance(res, dict) and res.get("success") is False):
+                        done += 1
+                    await asyncio.sleep(0.08)
+                except Exception as e:
+                    logger.debug("[%s] 合并槽位 %s->%s 失败：%s", self.bot_id, src, dst, e)
+            if done:
+                free_after = await self.count_free_slots()
+                self._activity("info",
+                               f"背包碎片合并完成：执行 {done} 次合并，空槽 {free_before}→{free_after}")
+                logger.info("[%s] 背包碎片合并 %d 次，空槽 %d->%d",
+                            self.bot_id, done, free_before, free_after)
+            return done
+        except Exception as e:
+            logger.debug("[%s] compact_inventory_slots 异常：%s", self.bot_id, e)
+            return 0
+
+    async def _free_slots_if_needed(self, free_threshold: Optional[int] = None) -> int:
+        """补货前腾挪空间（替代旧 `/clear @s`）：先合并碎片槽位，仍不足再丢杂物，绝不清空背包。"""
+        try:
+            await self.compact_inventory_slots(free_threshold=free_threshold)
             n = await self.drop_junk_items(free_threshold=free_threshold)
             return n
         except Exception:
@@ -2419,11 +2468,13 @@ class BotRuntime:
         # B1 修复：最小补货间隔（历史只写不读 → 缺料时高频往返传送）
         _now = time.monotonic()
         if self._last_restock_at > 0 and (_now - self._last_restock_at) < self._min_restock_interval_s:
+            self._last_restock_skipped_cooldown = True
             self._activity(
                 "debug",
                 f"距上次补货 {_now - self._last_restock_at:.0f}s < "
                 f"{self._min_restock_interval_s:.0f}s，跳过本次补货")
             return False
+        self._last_restock_skipped_cooldown = False
         self._last_restock_at = _now
 
         # 1) 区域材料需求 + 背包现状（target/have 模型；区域需求缓存一次）
@@ -2551,7 +2602,16 @@ class BotRuntime:
                     if have < need.target:
                         next_round.append(need)
                 need_with_boxes = next_round
-                if need_with_boxes:
+                # 2026-12-20：第 2 轮仅重试尚未全部被确认为「空盒/放错」的项，避免无意义空转
+                _has_cm = getattr(restocker, "has_confirmed_miss", None)
+                if need_with_boxes and _round == 0:
+                    retryable = (
+                        [n for n in need_with_boxes if not _has_cm(n.boxes)]
+                        if callable(_has_cm) else list(need_with_boxes)
+                    )
+                    if not retryable:
+                        break
+                    need_with_boxes = retryable
                     self._activity("warn",
                                    f"第一轮补货后仍缺：{'，'.join(n.item_id for n in need_with_boxes)}，再补一轮")
             # 2026-12-13 修复（跨维度寻路死循环）：取货途中因死亡/维度丢失被守卫中止 →
@@ -2568,12 +2628,18 @@ class BotRuntime:
                 self.progress.state = "placing"
                 return False
             still_missing = [n.item_id for n in need_with_boxes]
+            err_details = dict(getattr(restocker, "item_error_details", None) or {})
 
             # 5) 返回建造点（报告最终缺失 + 零收获总闸）
             if still_missing:
+                detail_str = "；".join(
+                    f"{mid}: {err_details[mid]}" if mid in err_details else mid
+                    for mid in still_missing
+                )
                 self._activity("warn",
-                               f"补货结束仍有缺失（{len(still_missing)}种）：{'，'.join(still_missing)}——"
-                               f"可能是潜影盒取空/坐标不符，回建造点后再试")
+                               f"补货结束仍有缺失（{len(still_missing)}种）：{detail_str}——"
+                               f"可能是潜影盒取空/放错物品/坐标不符，回建造点后再试")
+                logger.warning("[%s] 全量补货后仍缺(%d种)：%s", self.bot_id, len(still_missing), detail_str)
                 # 本次有收获判定（2026-10-28 修正）：只要**任一材料数量比补货前增加**
                 # 就算有收获。旧口径「至少一种补到 target」在 B2 修复后会把
                 # 「部分有货（have=32/target=64）且潜影盒已空」误判成零收获，
@@ -2589,14 +2655,36 @@ class BotRuntime:
                         break
                 if not gained:
                     self._no_gain_cycles += 1
-                    if self._no_gain_cycles >= 3:
+                    all_confirmed = (
+                        callable(_has_cm)
+                        and all(
+                            _has_cm(n.boxes)
+                            for n in needs if n.item_id in still_missing and n.boxes
+                        )
+                    )
+                    # 2026-12-20：连续 3 轮零收获，或全部缺失箱子已确认为空/放错物品 → 置耗尽标志联动协调器暂停
+                    if self._no_gain_cycles >= 3 or (all_confirmed and self._no_gain_cycles >= 1):
+                        self._restock_exhausted = True
+                        self._restock_exhausted_items = list(still_missing)
+                        self._restock_exhausted_detail = {
+                            mid: err_details.get(mid, "未取到（可能为空盒或坐标错误）")
+                            for mid in still_missing
+                        }
                         self._activity("error",
-                                       "连续 3 轮补货零收获，判定材料严重不足，终止本 bot 区域")
-                        self._stopped = True  # 主循环将退出（防缺料死循环）
+                                       f"补货中止（不再空转）：{detail_str}")
+                        logger.error("[%s] 补货耗尽中止(rounds=%d, all_confirmed=%s)：%s",
+                                     self.bot_id, self._no_gain_cycles, all_confirmed, detail_str)
+                        self._stopped = True  # 兼容独立 BotBuildLoop 主循环退出
                 else:
                     self._no_gain_cycles = 0
+                    self._restock_exhausted = False
+                    self._restock_exhausted_items = []
+                    self._restock_exhausted_detail = {}
             else:
                 self._no_gain_cycles = 0
+                self._restock_exhausted = False
+                self._restock_exhausted_items = []
+                self._restock_exhausted_detail = {}
                 self._activity("info", f"全部补齐（{len(needs)}种材料均已确认在背包）")
             self._activity("info", f"传送返回建造点（{self._supply_cfg.get('return', '/ehomes dth')}）")
             try:
@@ -2786,10 +2874,12 @@ class BotRuntime:
         if self._use_item_commands and self._item_commands:
             per_color = True
         # +1 组/色缓冲（Lead 建议，防收尾差 2 块缺料）：在槽位预算余量内，给每个待补颜色多备 1 组(64)，
-        # 吸收「放置重试/边界取整」耗材，减少建造中 top-up。余量不足则少加。
+        # 吸收「放置重试/边界取整」耗材，减少建造中 top-up。
+        # 2026-12-20 修复：缓冲计算预留安全空槽（默认 4），避免 16 色×2 槽 + 碎片 + 食物撑爆 36 槽。
         try:
             from vmtools_next.core.map_art.region_planner import slots_for_need, slots_for_count
-            headroom = int(slot_budget) - slots_for_need(to_fetch, stack)
+            safe_buf_budget = max(0, min(int(slot_budget), 32))
+            headroom = safe_buf_budget - slots_for_need(to_fetch, stack)
             for c in sorted(to_fetch.keys(), key=lambda k: -to_fetch[k]):
                 if headroom <= 0:
                     break
@@ -2850,12 +2940,13 @@ class BotRuntime:
                                 r_go = await self.mcp.send_chat(cmd)
                                 if isinstance(r_go, dict) and r_go.get("success") is False:
                                     self._activity("warn", f"逐色传送 {cmd} 失败：{r_go.get('error','?')}")
-                                else:
-                                    stat["used_homes"].append(f"{color}->{cmd}")
-                                    self._activity("info", f"缺 {color} → 传送补货指令 {cmd}")
+                                    continue
+                                stat["used_homes"].append(f"{color}->{cmd}")
+                                self._activity("info", f"缺 {color} → 传送补货指令 {cmd}")
                                 await asyncio.sleep(2.0)
                             except Exception as e:
                                 self._activity("warn", f"逐色传送 {cmd} 异常：{e}")
+                                continue
                         else:
                             # M1：该色未配逐色指令/home → 回退仓库锚点 go（每批只发一次），
                             # 不能 skip（全局 16 色兜底下，非 16 色材料如 stone 否则永远补不到货）。
@@ -2929,10 +3020,30 @@ class BotRuntime:
             self._last_pos = None
 
             short = [c for c in to_fetch if stat["have_after"].get(c, 0) < norm_need[c]]
+            stat["short"] = list(short)
+            err_details = dict(getattr(restocker, "item_error_details", None) or {})
+            _has_cm = getattr(restocker, "has_confirmed_miss", None)
+            confirmed_miss = (
+                [c for c in short if _has_cm(self._supply_boxes_for(c))]
+                if callable(_has_cm) else []
+            )
+            stat["exhausted"] = bool(confirmed_miss)
+            stat["exhausted_detail"] = {c: err_details.get(c, "未取到（可能为空盒或坐标错误）") for c in confirmed_miss}
             stat["ok"] = not short
             if short:
-                self._activity("warn", f"小区补货后仍缺：{'，'.join(short)}")
+                detail_str = "；".join(
+                    f"{c}: {err_details[c]}" if c in err_details else c for c in short
+                )
+                self._activity("warn", f"小区补货后仍缺：{detail_str}")
+                logger.warning("[%s] 小区补货后仍缺：%s", self.bot_id, detail_str)
+                if confirmed_miss:
+                    self._restock_exhausted = True
+                    self._restock_exhausted_items = list(confirmed_miss)
+                    self._restock_exhausted_detail = dict(stat["exhausted_detail"])
             else:
+                self._restock_exhausted = False
+                self._restock_exhausted_items = []
+                self._restock_exhausted_detail = {}
                 self._activity("info", f"小区批量补货完成（{len(norm_need)} 色已备齐）")
         except Exception as e:
             logger.warning("[%s] ensure_region_supply failed: %s", self.bot_id, e)

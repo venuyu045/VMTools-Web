@@ -620,9 +620,16 @@ function safeNum(v: unknown): number {
 
 function formatTime(secs: unknown): string {
   const total = Math.max(0, Math.floor(safeNum(secs)))
-  const m = Math.floor(total / 60)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
   const s = total % 60
-  return `${m}分 ${s}秒`
+  if (h > 0) {
+    return `${h}小时 ${m}分钟`
+  }
+  if (m > 0) {
+    return `${m}分钟 ${s}秒`
+  }
+  return `${s}秒`
 }
 
 /** 速率展示：>=0 保留一位小数；非法/负数按 0 显示 */
@@ -680,10 +687,20 @@ function mergeBots(incoming?: MapArtTaskBot[] | null, allowEmpty = false) {
 
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 
-/** 解析 ISO 时间戳为毫秒；无效/空 → null */
+/** 解析 ISO 时间戳为毫秒；后端返回的无时区后缀字符串均为 UTC，补 Z 防止东八区多算 8 小时。 */
 function parseTsMs(s?: string | null): number | null {
   if (!s) return null
-  const t = Date.parse(s)
+  let raw = String(s).trim()
+  if (!raw) return null
+  // 统一把空格分隔转为 ISO 'T'
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw)) {
+    raw = raw.replace(' ', 'T')
+  }
+  // 无时区标识（末尾既非 Z/z 也非 ±HH:MM / ±HHMM）时按 UTC 解析
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(raw) && !/(Z|z|[+-]\d{2}:?\d{2})$/.test(raw)) {
+    raw += 'Z'
+  }
+  const t = Date.parse(raw)
   return Number.isFinite(t) ? t : null
 }
 
@@ -702,19 +719,23 @@ function applyRestStatsFallback(d: MapArtTaskDetail) {
   // 已耗时：优先 started_at → completed_at/now；无 started_at 的终态用 created_at → completed_at
   const startedMs = parseTsMs(d.started_at) ?? (terminal ? parseTsMs(d.created_at) : null)
   if (startedMs !== null) {
-    const endedMs = parseTsMs(d.completed_at) ?? Date.now()
+    const endedMs = terminal ? (parseTsMs(d.completed_at) ?? Date.now()) : Date.now()
     elapsed.value = Math.max(0, Math.round((endedMs - startedMs) / 1000))
   }
 
-  // 平均速率兜底（socket 的 net_rate 会覆盖）
+  // 平均速率兜底（仅用有效数据，socket 的 net_rate 会覆盖）
   if (elapsed.value > 0 && placed > 0) {
     avgRate.value = placed / (elapsed.value / 60)
   }
 
-  // 剩余时间：终态 → 0（formatEta → 已完成）；运行中无 socket 时用平均速率估算
+  // 剩余时间：终态 → 0（formatEta → 已完成/已结束）；非终态无 socket 时用平均速率估算
   if (terminal) {
     eta.value = 0
     netEta.value = 0
+  } else if (d.status === 'paused') {
+    // 暂停态若尚未收到 socket 净速率估算，不显示基于暂停总时长拉低的失真 ETA
+    eta.value = null
+    netEta.value = null
   } else if (avgRate.value > 0 && remaining > 0) {
     eta.value = (remaining / avgRate.value) * 60
     netEta.value = (remaining / avgRate.value) * 60

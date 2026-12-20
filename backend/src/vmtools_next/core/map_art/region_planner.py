@@ -74,12 +74,21 @@ class Region:
     need: dict = field(default_factory=dict)          # 归一化颜色 -> 块数
     slots: int = 0                                     # need 占用的背包槽数
     batches: list = field(default_factory=list)        # 按槽位预算拆分后的 [{颜色:块数}]
+    # 条带切片规划可选元数据（正方形分区保持默认值，零影响）
+    walk_axis: str = ""                                # "x" / "z" / ""
+    band_axis: str = ""                                # "z" / "x" / ""
+    direction: int = 1                                 # +1 沿行走轴正向，-1 反向
+    band_center: Optional[int] = None                  # 条带中线坐标（沿 band_axis）
 
     @property
     def blocks(self) -> int:
         return len(self.targets)
 
     def label(self) -> str:
+        if self.walk_axis in ("x", "z"):
+            arrow = "+" if self.direction >= 0 else "-"
+            return (f"带#{self.index}({self.ix},{self.iz},沿{self.walk_axis}{arrow}) "
+                    f"x{self.x0}-{self.x1} z{self.z0}-{self.z1} {self.blocks}块/{self.slots}槽")
         return f"区#{self.index}({self.ix},{self.iz}) x{self.x0}-{self.x1} z{self.z0}-{self.z1} {self.blocks}块/{self.slots}槽"
 
 
@@ -314,4 +323,107 @@ def band_bounds_at(x: float, bands: list[Band]) -> Optional[tuple[int, int, int,
     """返回给定世界 x 所属扫描带的包围盒 (x0,z0,x1,z1)；不在任何带内 → None。"""
     b = _dc.band_for_x(int(round(float(x))), bands or [])
     return b.bounds() if b is not None else None
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 长条带切片规划（宽度对齐打印机覆盖宽 + 长度按背包容量切段 + S 型往返）
+#   解决 16×16/32×32 正方形小区「带宽不对齐、区内兜圈、频繁复位切换」的效率问题：
+#     - 短轴按 band_width（如 R=4 取 8 留物理半格重叠，或取 9 满宽）严格互斥分带；
+#     - 长轴按 segment_length（默认 64，一趟背包通常刚好一次装下）分段；
+#     - 偶数带沿行走轴正向推进、奇数带从末端直接反向折返（零跨图空跑）。
+# ──────────────────────────────────────────────────────────────────────────
+DEFAULT_STRIP_BAND_WIDTH = 8      # R=4（物理 9 格）时逻辑带宽 8 格，兼顾覆盖与防边角漏块
+DEFAULT_STRIP_SEGMENT_LEN = 64    # 默认段长 64 格（8×64=512 块，通常一趟背包轻松装下）
+
+
+def resolve_strip_axes(min_x: int, max_x: int, min_z: int, max_z: int,
+                       walk_axis: str = "auto") -> tuple[str, str]:
+    """决定 (band_axis, walk_axis)：默认选较长边作行走轴，转弯/折返最少。"""
+    wa = str(walk_axis or "auto").strip().lower()
+    if wa == "x":
+        return "z", "x"
+    if wa == "z":
+        return "x", "z"
+    span_x = int(max_x) - int(min_x)
+    span_z = int(max_z) - int(min_z)
+    # 较长边作为行走轴；相等时默认沿 X 行走、沿 Z 分带
+    return ("z", "x") if span_x >= span_z else ("x", "z")
+
+
+def _strip_snake_indices(n_band: int, n_seg: int) -> list[tuple[int, int, int]]:
+    """条带网格的 S 型顺序：返回 [(band_idx, seg_idx, direction)]。"""
+    out: list[tuple[int, int, int]] = []
+    for ib in range(n_band):
+        direction = 1 if ib % 2 == 0 else -1
+        segs = range(n_seg) if direction > 0 else range(n_seg - 1, -1, -1)
+        for iseg in segs:
+            out.append((ib, iseg, direction))
+    return out
+
+
+def plan_strip_regions(
+    targets: list[dict],
+    band_width: int = DEFAULT_STRIP_BAND_WIDTH,
+    segment_length: int = DEFAULT_STRIP_SEGMENT_LEN,
+    walk_axis: str = "auto",
+    slot_budget: int = DEFAULT_SLOT_BUDGET,
+    stack: int = STACK_SIZE,
+) -> list[Region]:
+    """把世界坐标 targets 切成「宽度=band_width × 长度=segment_length」的 S 型长条带段。
+
+    保证：
+      - 严格互斥划分：每个 target 只归属唯一一个 Region（sum(blocks) == len(targets)）；
+      - 偶数条带正向、奇数条带反向，相邻段首尾相接，bot 沿中线直走不转圈；
+      - 每段预计算 need / slots / batches，供补货按段批量取料；
+      - 若 band_width=8 且打印机半径 R=4（物理覆盖 9 格），每条带两侧天然有余量，大幅降低漏边角。
+    """
+    ts = [t for t in (targets or []) if "x" in t and "z" in t]
+    if not ts:
+        return []
+    bw = max(1, int(band_width))
+    sl = max(1, int(segment_length))
+    xs = [int(t["x"]) for t in ts]
+    zs = [int(t["z"]) for t in ts]
+    minx, maxx = min(xs), max(xs)
+    minz, maxz = min(zs), max(zs)
+    b_axis, w_axis = resolve_strip_axes(minx, maxx, minz, maxz, walk_axis)
+
+    b_min, b_max = (minx, maxx) if b_axis == "x" else (minz, maxz)
+    w_min, w_max = (minx, maxx) if w_axis == "x" else (minz, maxz)
+    n_band = (b_max - b_min) // bw + 1
+    n_seg = (w_max - w_min) // sl + 1
+
+    buckets: dict[tuple[int, int], list] = {}
+    for t in ts:
+        bc = int(t["x"]) if b_axis == "x" else int(t["z"])
+        wc = int(t["x"]) if w_axis == "x" else int(t["z"])
+        ib = (bc - b_min) // bw
+        iseg = (wc - w_min) // sl
+        buckets.setdefault((ib, iseg), []).append(t)
+
+    regions: list[Region] = []
+    for ib, iseg, direction in _strip_snake_indices(n_band, n_seg):
+        bucket = buckets.get((ib, iseg))
+        if not bucket:
+            continue
+        b0 = b_min + ib * bw
+        b1 = min(b_max, b0 + bw - 1)
+        w0 = w_min + iseg * sl
+        w1 = min(w_max, w0 + sl - 1)
+        if b_axis == "x":
+            x0, x1, z0, z1 = b0, b1, w0, w1
+            ix, iz = ib, iseg
+        else:
+            x0, x1, z0, z1 = w0, w1, b0, b1
+            ix, iz = iseg, ib
+        b_center = (b0 + b1) // 2
+        need = _region_need(bucket)
+        slots = slots_for_need(need, stack)
+        batches = partition_batches(need, slot_budget, stack)
+        regions.append(Region(
+            index=len(regions), ix=ix, iz=iz, x0=x0, x1=x1, z0=z0, z1=z1,
+            targets=list(bucket), need=need, slots=slots, batches=batches,
+            walk_axis=w_axis, band_axis=b_axis, direction=direction, band_center=b_center,
+        ))
+    return regions
 

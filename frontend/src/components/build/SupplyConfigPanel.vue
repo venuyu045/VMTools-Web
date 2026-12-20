@@ -6,10 +6,11 @@
         <el-form-item label="推进模式">
           <el-select v-model="cfg.pathMode" style="width: 100%">
             <el-option value="region" label="默认（区域前沿爬行 · 稳）" />
-            <el-option value="strip_sweep" label="条带扫掠（最快 · 多 Bot 可并行）" />
+            <el-option value="strip_band" label="长条带直走（推荐 · 带宽8×段长64 S型往返）" />
+            <el-option value="strip_sweep" label="条带扫掠（16×16 小区 · 多 Bot 可并行）" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="cfg.pathMode === 'strip_sweep'" label="每区复位方式">
+        <el-form-item v-if="cfg.pathMode === 'strip_sweep' || cfg.pathMode === 'strip_band'" label="每区复位方式">
           <el-select v-model="cfg.stripResetMode" style="width: 100%">
             <el-option value="" label="跟随全局（默认 /ehomes dth）" />
             <el-option value="ehomes" label="/ehomes dth 锚点复位（无 /tp 服推荐）" />
@@ -20,7 +21,7 @@
         <el-form-item>
           <el-button type="primary" size="small" :loading="savingCfg" @click="saveCfg">保存推进模式</el-button>
           <span class="cfg-hint">
-            默认 region 稳定；strip_sweep 条带扫掠速度更快，且任务分配 2+ 个 Bot 时自动并行作业。
+            推荐 strip_band（单 Bot 沿打印机带宽中线 S 型直走，少转圈/少复位）；多 Bot 并行请选 strip_sweep。
           </span>
         </el-form-item>
       </el-form>

@@ -123,14 +123,16 @@ class MapArtSettings:
     auto_fix_max_rounds: int = 2
     auto_fix_batch: int = 256
     # ── 寻路/建造推进模式（2026-12-12 条带扫掠接入生产）──
-    #   region（默认，现有行为）/ strip_sweep（逐区 strip 扫掠）。
+    #   region（现有前沿爬行）/ strip_sweep（正方形小区 strip）/ strip_band（长条带直走 S 型切片）。
     path_mode: str = "region"
     strip_workers: int = 1
     strip_region_size: int = 16
-    strip_band_radius: int = 3
-    strip_band_step: int = 6
+    strip_band_width: int = 8
+    strip_segment_length: int = 64
+    strip_band_radius: int = 4
+    strip_band_step: int = 8
     strip_band_axis: str = "auto"
-    strip_advance: int = 2
+    strip_advance: int = 3
     strip_stand_offset: int = 1
     strip_move_timeout_ms: int = 10000
     # ── 杂项 ──
@@ -199,10 +201,12 @@ class MapArtSettings:
             path_mode=(_s(cfg, "map_art_path_mode", "region").strip().lower() or "region"),
             strip_workers=_i(cfg, "map_art_strip_workers", 1, lo=1, hi=8),
             strip_region_size=_i(cfg, "map_art_strip_region_size", 16, lo=8, hi=32),
-            strip_band_radius=_i(cfg, "map_art_strip_band_radius", 3, lo=1, hi=6),
-            strip_band_step=_i(cfg, "map_art_strip_band_step", 6, lo=0, hi=16),
+            strip_band_width=_i(cfg, "map_art_strip_band_width", 8, lo=3, hi=12),
+            strip_segment_length=_i(cfg, "map_art_strip_segment_length", 64, lo=16, hi=256),
+            strip_band_radius=_i(cfg, "map_art_strip_band_radius", 4, lo=1, hi=6),
+            strip_band_step=_i(cfg, "map_art_strip_band_step", 8, lo=0, hi=16),
             strip_band_axis=(_s(cfg, "map_art_strip_band_axis", "auto").strip().lower() or "auto"),
-            strip_advance=_i(cfg, "map_art_strip_advance", 2, lo=0, hi=64),
+            strip_advance=_i(cfg, "map_art_strip_advance", 3, lo=0, hi=64),
             strip_stand_offset=_i(cfg, "map_art_strip_stand_offset", 1, lo=0, hi=2),
             strip_move_timeout_ms=_i(cfg, "map_art_strip_move_timeout_ms", 10000, lo=100, hi=120000),
             warehouse_home=_s(cfg, "map_art_warehouse_home", "mdssj"),

@@ -374,7 +374,23 @@ function createInventoryHandlers(bot, opts = {}) {
       if (match) {
         // 计算快捷栏索引 (slot 36-44 → index 0-8)
         const hotbarIndex = match.slot - 36;
+        // 2026-12-20 优化：已在目标快捷栏且手持匹配时 0ms 直接返回
+        if (bot.quickBarSlot === hotbarIndex && bot.heldItem && itemMatches(bot.heldItem, item_type)) {
+          return {
+            success: true,
+            slot: hotbarIndex,
+            item: { name: match.name, count: match.count },
+          };
+        }
         bot.setQuickBarSlot(hotbarIndex);
+        // mineflayer 通常同步更新 bot.heldItem，先零等待检查一次，未同步再进 15ms 轮询
+        if (bot.heldItem && itemMatches(bot.heldItem, item_type)) {
+          return {
+            success: true,
+            slot: hotbarIndex,
+            item: { name: match.name, count: match.count },
+          };
+        }
         // 2026-12-12：轮询 heldItem 直到匹配（上限 500ms，命中即返回），替代固定 500ms 等待。
         const heldOk = await waitHeldMatch(item_type);
         if (!heldOk) {
@@ -498,9 +514,11 @@ function createInventoryHandlers(bot, opts = {}) {
 
   // ── 打开容器 ──
   // 距离超过 3 格时自动寻路靠近（2 格）再打开——支持前端「前往打开」一键操作
-  async function open_container_at({ x, y, z } = {}) {
+  async function open_container_at({ x, y, z, allow_nearby_fallback = true } = {}) {
     try {
+      const reqPos = new Vec3(x, y, z);
       const pos = new Vec3(x, y, z);
+      let fallbackUsed = false;
 
       // 2026-08-14 修复③：先显式寻路到坐标附近（触发 chunk 加载），再查方块。
       // 原逻辑 blockAt 在传送后 chunk 未加载时返回 null → scanContainerNear 也扫不到
@@ -524,14 +542,30 @@ function createInventoryHandlers(bot, opts = {}) {
       let block = bot.blockAt(pos);
 
       // 2026-08-14 修复①：blockAt 可能因 chunk 未加载/非容器返回无效
-      // （实测 bot 距目标 3.5 格仍拿到无效方块）→ 在目标附近扫描容器兜底
+      // （实测 bot 距目标 3.5 格仍拿到无效方块）→ 在目标附近扫描容器兜底。
+      // 2026-12-20 修复（串箱 & pos.copy 崩溃）：
+      //   1) vec3.Vec3 没有 .copy() 方法，原 pos.copy(nearby.pos) 必抛 TypeError；改为 pos.set(...)；
+      //   2) 补货仓库潜影盒紧挨摆放（x=126..138 连排），allow_nearby_fallback=false 时严禁串箱；
+      //   3) 允许兜底时返回真实打开坐标 position 与 fallback_used=true，供上层校验。
       if (!block || block.type === 0 || !isContainerBlockName(block.name)) {
+        if (!allow_nearby_fallback) {
+          return {
+            success: false,
+            error: `No container at exact (${x},${y},${z}) (found: ${block ? block.name : 'unloaded'})`,
+            requested_position: { x: reqPos.x, y: reqPos.y, z: reqPos.z },
+          };
+        }
         const nearby = scanContainerNear(pos, 3);
         if (!nearby) {
-          return { success: false, error: `No container near (${x},${y},${z})` };
+          return {
+            success: false,
+            error: `No container near (${x},${y},${z})`,
+            requested_position: { x: reqPos.x, y: reqPos.y, z: reqPos.z },
+          };
         }
         block = nearby.block;
-        pos.copy(nearby.pos);
+        pos.set(nearby.pos.x, nearby.pos.y, nearby.pos.z);
+        fallbackUsed = true;
       }
 
       const containerId = uuidv4();
@@ -554,7 +588,9 @@ function createInventoryHandlers(bot, opts = {}) {
       openContainers.set(containerId, {
         window: container,
         openedAt: Date.now(),
-        position: { x, y, z },
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        requestedPosition: { x: reqPos.x, y: reqPos.y, z: reqPos.z },
+        fallbackUsed,
         blockName: block.name,
         auto: false,
       });
@@ -568,7 +604,9 @@ function createInventoryHandlers(bot, opts = {}) {
         slot_count: typeof container.inventoryStart === 'number'
           ? container.inventoryStart
           : (container.slots ? container.slots.length : 27),
-        position: { x, y, z },
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        requested_position: { x: reqPos.x, y: reqPos.y, z: reqPos.z },
+        fallback_used: fallbackUsed,
       };
     } catch (err) {
       return { success: false, error: err.message };
@@ -668,17 +706,17 @@ function createInventoryHandlers(bot, opts = {}) {
     try {
       const entry = openContainers.get(container_id);
       if (!entry) {
-        return { success: false, error: `Container ${container_id} not found` };
+        return { success: false, reason: 'container_not_found', error: `Container ${container_id} not found` };
       }
       const container = entry.window;
 
       // 2026-08-14 修复④：openBlock 只等 windowOpen（窗口 ID 分配），不等
       // window_items 包（slots 填充）→ 刚打开时 containerItems() 为空，立即取货
       // 会报 "Item not found"（用户反馈"挥手瞬间被传回"的根因）。这里轮询等待
-      // slots 加载（最多 2s），消除时序问题。
+      // slots 加载（最多 2.5s），消除时序问题。
       let items = container.containerItems();
       const waitStart = Date.now();
-      while (items.length === 0 && Date.now() - waitStart < 2000) {
+      while (items.length === 0 && Date.now() - waitStart < 2500) {
         await new Promise(r => setTimeout(r, 150));
         items = container.containerItems();
       }
@@ -689,18 +727,21 @@ function createInventoryHandlers(bot, opts = {}) {
         // 2026-08-14 诊断增强：失败时附带容器内容摘要（前端详细模式显示"容器里有
         // 什么"，用于定位坐标配置错/盒子放错/已取空）
         const summary = items.map(i => `${i.name}×${i.count}`).slice(0, 30);
+        const reason = items.length === 0 ? 'empty_container' : 'wrong_item_in_container';
         return {
           success: false,
+          reason,
           error: `Item ${item_type} not found in container`,
           container_items: summary,
           item_count: items.length,
+          position: entry.position || null,
         };
       }
 
       await container.withdraw(match.type, null, Math.min(count, match.count));
       return { success: true, item: match.name, count: Math.min(count, match.count) };
     } catch (err) {
-      return { success: false, error: err.message };
+      return { success: false, reason: 'withdraw_error', error: err.message };
     }
   }
 
@@ -726,12 +767,51 @@ function createInventoryHandlers(bot, opts = {}) {
     }
   }
 
+  // ── 寻找开阔的丢弃朝向（避免贴墙弹回脚下） ──
+  function pickDropYaw(baseYaw) {
+    try {
+      const p = bot.entity && bot.entity.position;
+      if (!p || typeof bot.blockAt !== 'function') return baseYaw;
+      const isOpenAt = (yaw, dist) => {
+        // Mineflayer 坐标系：yaw=0 朝向 -Z，yaw 逆时针增加（forward = (-sin(yaw), -cos(yaw))）
+        const tx = p.x - Math.sin(yaw) * dist;
+        const tz = p.z - Math.cos(yaw) * dist;
+        const eyeY = Math.floor(p.y + 1.5);
+        const feetY = Math.floor(p.y + 0.5);
+        const bEye = bot.blockAt(new Vec3(Math.floor(tx), eyeY, Math.floor(tz)));
+        const bFeet = bot.blockAt(new Vec3(Math.floor(tx), feetY, Math.floor(tz)));
+        const solid = (b) => b && b.boundingBox === 'block';
+        return !solid(bEye) && !solid(bFeet);
+      };
+      // 优先检查当前朝向，其次左右/后方等 8 个方向
+      const offsets = [0, Math.PI / 2, -Math.PI / 2, Math.PI, Math.PI / 4, -Math.PI / 4, (3 * Math.PI) / 4, (-3 * Math.PI) / 4];
+      for (const dist of [3, 2, 1]) {
+        for (const off of offsets) {
+          const cand = baseYaw + off;
+          if (dist === 3) {
+            if (isOpenAt(cand, 1) && isOpenAt(cand, 2) && isOpenAt(cand, 3)) return cand;
+          } else if (dist === 2) {
+            if (isOpenAt(cand, 1) && isOpenAt(cand, 2)) return cand;
+          } else if (isOpenAt(cand, 1)) {
+            return cand;
+          }
+        }
+      }
+      return baseYaw;
+    } catch (e) {
+      return baseYaw;
+    }
+  }
+
   // ── 丢弃背包物品 ──
   // 支持两种模式：
   //   1) 指定 slot（精确槽位丢弃）：只丢该槽位的物品（tossStack 整组 / 窗口点击精确数量）。
   //      ——修复「按类型全局 findItemRange 找第一个槽位」导致丢错槽位的问题。
   //   2) 仅 item_type（批量丢弃语义）：按类型在背包中查找凑足数量（保持原逻辑）。
-  async function drop_item({ item_type, count = 64, slot = null } = {}) {
+  // 2026-12-20 修复（丢弃后又自己捡起来）：
+  //   throw_away=true（默认）时，丢物品前自动转向开阔方向并略微抬头平视（pitch=-0.25 rad，约仰角 14°），
+  //   等待服务端同步朝向后再抛出，避免看着脚下或贴墙反弹导致 2s 拾取冷却后自己捡回。
+  async function drop_item({ item_type, count = 64, slot = null, throw_away = true, yaw = null, pitch = null } = {}) {
     try {
       let match = null;
       if (slot !== null && slot !== undefined && slot !== '') {
@@ -754,6 +834,22 @@ function createInventoryHandlers(bot, opts = {}) {
         }
         if (!match) {
           return { success: false, error: `Item ${item_type} not found in inventory` };
+        }
+      }
+
+      // 丢弃前调整视线到开阔方向 + 微仰角平视抛出，防止落在脚下被自己捡回
+      if (throw_away && typeof bot.look === 'function' && bot.entity) {
+        try {
+          const targetYaw = (typeof yaw === 'number' && Number.isFinite(yaw))
+            ? yaw
+            : pickDropYaw(typeof bot.entity.yaw === 'number' ? bot.entity.yaw : 0);
+          const targetPitch = (typeof pitch === 'number' && Number.isFinite(pitch))
+            ? pitch
+            : -0.25; // 约仰角 14°，平视偏上抛出距离最远
+          await bot.look(targetYaw, targetPitch, true);
+          await new Promise(r => setTimeout(r, 80));
+        } catch (lookErr) {
+          // 调整视角失败不阻塞丢弃
         }
       }
 

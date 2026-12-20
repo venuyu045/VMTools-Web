@@ -48,26 +48,45 @@ function createPrinterHandlers(bot, deps = {}) {
     return Math.max(lo, Math.min(hi, Math.round(n)));
   }
 
+  function clampFloat(v, lo, hi, dflt) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return dflt;
+    return Math.max(lo, Math.min(hi, n));
+  }
+
   /** 规整化外部传入的 config（防止非法值把引擎搞崩） */
   function sanitizeConfig(config) {
     const c = config && typeof config === 'object' ? { ...config } : {};
-    if ('range' in c) c.range = clampInt(c.range, 1, 6, 4);
+    // 2026-12-20 修复：range 支持浮点（如 4.5 格），不再强转整数 4 导致 9 格宽最外列漏放
+    if ('range' in c) c.range = clampFloat(c.range, 1, 6, 4.5);
     // S 型带状扫描参数（需求 1.1）
     if ('bandScan' in c) c.bandScan = !!c.bandScan;
     if ('bandRadius' in c) c.bandRadius = clampInt(c.bandRadius, 1, 6, 4);
     if ('bandStep' in c) {
       if (c.bandStep === null || c.bandStep === undefined || c.bandStep === '') c.bandStep = null;
-      else c.bandStep = clampInt(c.bandStep, 1, 16, 2 * (clampInt(c.bandRadius, 1, 6, 4)) );
+      else c.bandStep = clampInt(c.bandStep, 1, 32, 2 * (clampInt(c.bandRadius, 1, 6, 4)) );
     }
     if ('bandMargin' in c) c.bandMargin = clampInt(c.bandMargin, 0, 64, 0);
-    // 条带扫掠 S 型（strip_sweep）
+    // 条带扫掠 S 型（strip_sweep / strip_band）
     if ('stripSweep' in c) c.stripSweep = !!c.stripSweep;
     if ('stripBandAxis' in c) c.stripBandAxis = (c.stripBandAxis === 'x' || c.stripBandAxis === 'z') ? c.stripBandAxis : 'auto';
+    if ('stripStartDirection' in c) {
+      const sd = Number(c.stripStartDirection);
+      c.stripStartDirection = sd > 0 ? 1 : (sd < 0 ? -1 : 0);
+    }
+    if ('stripBandCenter' in c) {
+      if (c.stripBandCenter === null || c.stripBandCenter === undefined || c.stripBandCenter === '') c.stripBandCenter = null;
+      else {
+        const bc = Number(c.stripBandCenter);
+        c.stripBandCenter = Number.isFinite(bc) ? Math.round(bc) : null;
+      }
+    }
     if ('stripStandOffset' in c) c.stripStandOffset = clampInt(c.stripStandOffset, 0, 2, 1);
     if ('stripAdvance' in c) c.stripAdvance = clampInt(c.stripAdvance, 0, 64, 0);
     if ('stripMoveMaxOffset' in c) c.stripMoveMaxOffset = clampInt(c.stripMoveMaxOffset, 0, 3, 1);
     if ('stripMoveTimeoutMs' in c) c.stripMoveTimeoutMs = clampInt(c.stripMoveTimeoutMs, 100, 120000, 10000);
     if ('stripSettleMs' in c) c.stripSettleMs = clampInt(c.stripSettleMs, 0, 5000, 30);
+    if ('verifyEarlyExitMs' in c) c.verifyEarlyExitMs = clampInt(c.verifyEarlyExitMs, 0, 5000, 180);
     if ('blocksPerTick' in c) c.blocksPerTick = clampInt(c.blocksPerTick, 1, 64, 8);
     if ('placeIntervalMs' in c) c.placeIntervalMs = clampInt(c.placeIntervalMs, 0, 2000, 0);
     // Phase3 批量流水线 / 安全限速参数

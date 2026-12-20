@@ -728,7 +728,7 @@ async function testCase(name, fn) {
     job.addTargets([[0, 64, 0, 'minecraft:stone'], [1, 64, 0, 'minecraft:stone']]);
     job.finalize();
     const engine = new PrinterEngine(bot, io, {
-      range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false, fastLook: true, referenceAware: false,
+      range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false, fastLook: true, placeInAir: false, referenceAware: false,
       verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false, tickIntervalMs: 5,
     });
     engine.loadJob(job);
@@ -892,6 +892,76 @@ async function testCase(name, fn) {
       await runUntilComplete(engine);
       assert.ok(captured.length >= 1, '应有放置调用');
       assert.ok(captured.every((p) => p.place_in_air === false), 'placeInAir=false 应透传 place_in_air=false');
+    }
+  });
+
+  // ── T29：2026-12-20 性能优化回归（placeInAir 跳过批前 lookAt / 手持粘性 / 显式条带方向 / 批量校验提前收敛）──
+  await testCase('T29 placeInAir 跳过 lookAt + 手持粘性 + 显式条带方向 + 批量校验提前收敛', async () => {
+    // 1) placeInAir=true + 简单整块：跳过批前 lookAt
+    {
+      const world = makeWorld({});
+      const log = [];
+      const io = makeIo(world, new Set(['stone']), log);
+      let lookAtCalls = 0;
+      const bot = { entity: { position: { x: 0, y: 64, z: 0 } }, look: async () => {}, lookAt: async () => { lookAtCalls++; } };
+      const job = new PrinterJob('T29a');
+      job.addTargets([[0, 64, 0, 'minecraft:stone'], [1, 64, 0, 'minecraft:stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(bot, io, {
+        range: 8, blocksPerTick: 8, batchSize: 8, batchVerify: true, safeMode: false,
+        fastLook: true, placeInAir: true, referenceAware: false,
+        verify: true, verifyPollMs: 1, verifyTimeoutMs: 20, reconcileOnStart: false, tickIntervalMs: 5,
+      });
+      engine.loadJob(job);
+      const s = await runUntilComplete(engine, 2000);
+      assert.strictEqual(s.done, 2, '应完成 2 块');
+      assert.strictEqual(lookAtCalls, 0, 'placeInAir=true 简单整块应跳过批前 lookAt');
+    }
+    // 2) 手持粘性：当前手持红方块(1个)优先于白方块(3个)先放
+    {
+      const world = makeWorld({});
+      const io = makeIo(world, new Set(['red_concrete', 'white_concrete']), []);
+      io.getHeldItemName = () => 'red_concrete';
+      const bot = { entity: { position: { x: 0, y: 64, z: 0 } } };
+      const engine = new PrinterEngine(bot, io, { bandScan: false });
+      const ordered = engine._orderWithinBatch([
+        { target: { x: 0, y: 64, z: 0 }, item: 'white_concrete' },
+        { target: { x: 1, y: 64, z: 0 }, item: 'white_concrete' },
+        { target: { x: 2, y: 64, z: 0 }, item: 'white_concrete' },
+        { target: { x: 3, y: 64, z: 0 }, item: 'red_concrete' },
+      ], 1);
+      assert.strictEqual(ordered[0].item, 'red_concrete', '应优先放置当前手持材料减少换手');
+    }
+    // 3) 显式 stripStartDirection=-1 + stripBandCenter 保留条带方向与中线
+    {
+      const bot = { entity: { position: { x: 10, y: 65, z: 5 } } };
+      const engine = new PrinterEngine(bot, makeIo(makeWorld({}), new Set(['stone']), []), {
+        stripSweep: true, stripBandAxis: 'z', stripStartDirection: -1, stripBandCenter: 4,
+      });
+      const job = new PrinterJob('T29c');
+      job.addTargets([[0, 64, 1, 'stone'], [10, 64, 7, 'stone']]);
+      job.finalize();
+      engine.loadJob(job);
+      assert.strictEqual(engine.strips.length, 1, '显式单段应生成 1 条带');
+      assert.strictEqual(engine.strips[0].direction, -1, '应保持显式方向 -1');
+      assert.strictEqual(engine.strips[0].center, 4, '应保持显式带中线 4');
+    }
+    // 4) _batchVerify 提前收敛：第 1 块立即确认，第 2 块永不确认 → 不等满 600ms 超时
+    {
+      const world = makeWorld({});
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), {
+        readBlock: (x) => (x === 0 ? { name: 'stone', props: {} } : { name: 'air', props: {} }),
+        emit: () => {},
+      }, { verifyPollMs: 10, verifyTimeoutMs: 600, verifyEarlyExitMs: 80 });
+      const t1 = { key: '0,64,0', x: 0, y: 64, z: 0, block: 'stone', item: 'stone' };
+      const t2 = { key: '1,64,0', x: 1, y: 64, z: 0, block: 'stone', item: 'stone' };
+      engine.remaining.set(t1.key, t1);
+      engine.remaining.set(t2.key, t2);
+      const t0 = Date.now();
+      const okCount = await engine._batchVerify([{ cand: { target: t1 }, target: t1 }, { cand: { target: t2 }, target: t2 }]);
+      const elapsed = Date.now() - t0;
+      assert.strictEqual(okCount, 1, '应确认 1 块');
+      assert.ok(elapsed < 400, `应提前收敛而非等满 600ms，实际 ${elapsed}ms`);
     }
   });
 
