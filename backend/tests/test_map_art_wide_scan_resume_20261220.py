@@ -1,0 +1,254 @@
+"""2026-12-20 断点秒跳 + 大范围视野扫描 + 防倒退落库单元测试。
+
+覆盖：
+1. store.count_placed_by_region 按世界坐标区间聚合 (placed, total)，过滤 air，切换分区尺寸/模式不错位；
+2. store.sync_task_placed_from_db 权威校准 MapArtTask.placed_blocks；
+3. _wide_scan_sync_regions 使用 skip_unloaded=True 一次扫完视野内已建区并落库；
+4. _run_strip_regions 启动时通过 DB 断点快跳直接跳过已建区（不加载目标、不重置、不重复走）；
+5. _sync_db 不会把 MapArtTask.placed_blocks 从高值覆写倒退到低值。
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from vmtools_next.core.map_art.region_planner import plan_regions, plan_strip_regions
+from vmtools_next.core.map_art.store import MapArtStore
+from vmtools_next.core.map_art_printer_bridge import MapArtSweeperCoordinator
+from vmtools_next.data.db import Base
+import vmtools_next.data.models.build_map_art as _m  # noqa: F401
+
+
+def _make_db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'resume.db'}")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    return engine, Session
+
+
+def test_count_placed_by_region_survives_mode_change(tmp_path, monkeypatch):
+    engine, Session = _make_db(tmp_path)
+    try:
+        db = Session()
+        db.add(_m.MapArtTask(
+            task_id="t-resume", name="r", projection_file_path="x",
+            total_blocks=256, placed_blocks=0,
+        ))
+        rows = []
+        targets = []
+        for x in range(16):
+            for z in range(16):
+                # 前半 x=0..7 全部已放，后半 x=8..15 未放
+                placed = x < 8
+                rows.append({
+                    "task_id": "t-resume", "x": x, "y": 64, "z": z,
+                    "expected_block": "minecraft:stone", "placed": placed,
+                })
+                targets.append({"x": x, "y": 64, "z": z, "block": "minecraft:stone", "item": "minecraft:stone"})
+        rows.append({
+            "task_id": "t-resume", "x": 100, "y": 64, "z": 100,
+            "expected_block": "minecraft:air", "placed": False,
+        })
+        db.execute(_m.MapArtBlockState.__table__.insert(), rows)
+        db.commit()
+        db.close()
+
+        monkeypatch.setattr("vmtools_next.core.map_art.store._session", lambda: Session())
+        store = MapArtStore("t-resume")
+
+        # 用「带宽 8 × 段长 16」切分：第 0 段 x=0..7 全建完(128/128)，第 1 段 x=8..15 未建(0/128)
+        strip_regs = plan_strip_regions(targets, band_width=8, segment_length=16, walk_axis="z")
+        stats = store.count_placed_by_region(strip_regs)
+        assert stats[0] == (128, 128)
+        assert stats[1] == (0, 128)
+
+        # 切换到「正方形 16×16」：同一个坐标集合精确统计为 (128, 256)
+        sq_regs = plan_regions(targets, region_size=16)
+        stats_sq = store.count_placed_by_region(sq_regs)
+        assert stats_sq[0] == (128, 256)
+
+        # 校准聚合计数
+        assert store.sync_task_placed_from_db() == 128
+        db2 = Session()
+        assert db2.query(_m.MapArtTask).filter(_m.MapArtTask.task_id == "t-resume").first().placed_blocks == 128
+        db2.close()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wide_scan_skips_completed_and_persists():
+    targets = [
+        {"x": x, "y": 64, "z": z, "block": "minecraft:stone", "item": "minecraft:stone"}
+        for x in range(16)
+        for z in range(16)
+    ]
+    regs = plan_strip_regions(targets, band_width=8, segment_length=16, walk_axis="z")
+    flushed = []
+
+    class _FakeStore:
+        def count_placed_by_region(self, _regs):
+            # 假设 DB 还没记录任何完成
+            return {r.index: (0, len(r.targets)) for r in _regs}
+
+        def flush_placed(self, rows, bot_id):
+            flushed.extend(rows)
+            return len(rows)
+
+    class _FakeClient:
+        def __init__(self):
+            self.scan_calls = []
+            self.loaded_jobs = []
+
+        def is_connected(self):
+            return True
+
+        async def get_player_state(self):
+            return {
+                "success": True,
+                "location": {"x": 8.0, "y": 65.0, "z": 8.0},
+                "health": 20, "food": 20, "dimension": "overworld",
+            }
+
+        async def scan_region_blocks(self, x_start, x_end, z_start, z_end, y, max_count=200000, skip_unloaded=False):
+            self.scan_calls.append((x_start, x_end, z_start, z_end, y, skip_unloaded))
+            blocks = []
+            for x in range(int(x_start), int(x_end) + 1):
+                for z in range(int(z_start), int(z_end) + 1):
+                    # 前半 x=0..7 世界真值已建好，后半 x=8..15 还是空气
+                    nm = "stone" if x < 8 else "air"
+                    blocks.append({"x": x, "z": z, "block": nm})
+            return {"success": True, "count": len(blocks), "blocks": blocks}
+
+    client = _FakeClient()
+    coord = MapArtSweeperCoordinator(
+        task_id="t-wide", task=SimpleNamespace(total_blocks=256),
+        targets=targets, bot_id="mf-001", bot_name="B1", client=client,
+        persist=True, path_mode="strip_band",
+    )
+    coord._store = _FakeStore()
+    coord._regions = regs
+
+    skipped_regs, skipped_blocks, newly = await coord._wide_scan_sync_regions(regs, force=True)
+    assert skipped_regs == 1
+    assert skipped_blocks == 128
+    assert newly == 128
+    assert 0 in coord._db_done_regions
+    assert 1 not in coord._db_done_regions
+    assert len(flushed) == 128
+    # 确认使用了 skip_unloaded=True 大范围扫描
+    assert any(c[5] is True for c in client.scan_calls)
+
+
+@pytest.mark.asyncio
+async def test_run_strip_regions_db_fast_skip_never_revisits_built_region():
+    targets = [
+        {"x": x, "y": 64, "z": z, "block": "minecraft:stone", "item": "minecraft:stone"}
+        for x in range(16)
+        for z in range(16)
+    ]
+    regs = plan_strip_regions(targets, band_width=8, segment_length=16, walk_axis="z")
+
+    class _FakeStore:
+        def count_placed_by_region(self, _regs):
+            # 第 0 段 DB 已 100% 完成，第 1 段未完成
+            return {0: (128, 128), 1: (0, 128)}
+
+        def flush_placed(self, rows, bot_id):
+            return len(rows)
+
+    class _FakeClient:
+        def __init__(self):
+            self.placed = {(x, 64, z) for x in range(8) for z in range(16)}
+            self.jobs_loaded = []
+            self._job_targets = []
+            self._job_done = 0
+
+        def is_connected(self):
+            return True
+
+        async def get_player_state(self):
+            return {"success": True, "location": {"x": 8.0, "y": 65.0, "z": 0.0},
+                    "health": 20, "food": 20, "dimension": "overworld"}
+
+        async def scan_region_blocks(self, x_start, x_end, z_start, z_end, y, max_count=200000, skip_unloaded=False):
+            return {"success": True, "count": 0, "blocks": [
+                {"x": x, "z": z, "block": "stone" if (x, int(y), z) in self.placed else "air"}
+                for x in range(int(x_start), int(x_end) + 1)
+                for z in range(int(z_start), int(z_end) + 1)
+            ]}
+
+        async def move_to(self, x, y, z, max_offset=0, timeout_ms=8000):
+            return {"success": True}
+
+        async def send_chat(self, msg):
+            return {"success": True}
+
+        async def printer_unload(self):
+            return {"success": True}
+
+        async def printer_load_job(self, targets=None, name="", begin=True, append=False, commit=True, config=None):
+            self.jobs_loaded.append(name)
+            self._job_targets = list(targets or [])
+            for t in self._job_targets:
+                self.placed.add((int(t["x"]), int(t["y"]), int(t["z"])))
+            self._job_done = len(self._job_targets)
+            return {"success": True, "status": {"state": "idle", "total": len(self._job_targets), "done": 0}}
+
+        async def printer_start(self, config=None):
+            return {"success": True}
+
+        async def printer_status(self, drain_placed=False):
+            return {"success": True, "status": {
+                "state": "completed", "total": len(self._job_targets),
+                "done": self._job_done, "remaining": 0,
+            }}
+
+    client = _FakeClient()
+    coord = MapArtSweeperCoordinator(
+        task_id="t-fast-skip", task=SimpleNamespace(total_blocks=256),
+        targets=targets, bot_id="mf-001", bot_name="B1", client=client,
+        persist=True, path_mode="strip_band", poll_ms=80, sleep=lambda s: asyncio.sleep(0),
+    )
+    coord._store = _FakeStore()
+    coord._strip_band_width = 8
+    coord._strip_segment_length = 16
+    coord._strip_band_axis = "z"
+    await coord.start({})
+    await asyncio.wait_for(coord._run_task, timeout=10)
+
+    # 关键断言：第 0 段已被 DB 秒跳，只装载了第 1 段 r1！
+    assert client.jobs_loaded == ["mapart:t-fast-skip:r1"]
+    assert coord._done_baseline == 128
+    assert coord._final_status == "completed"
+
+
+def test_sync_db_never_regresses_placed_blocks(tmp_path, monkeypatch):
+    engine, Session = _make_db(tmp_path)
+    try:
+        db = Session()
+        db.add(_m.MapArtTask(
+            task_id="t-mono", name="m", projection_file_path="x",
+            total_blocks=1000, placed_blocks=500,
+        ))
+        db.commit()
+        db.close()
+
+        monkeypatch.setattr("vmtools_next.data.db.get_session_factory", lambda: Session)
+        coord = MapArtSweeperCoordinator(
+            task_id="t-mono", task=SimpleNamespace(total_blocks=1000),
+            targets=[], bot_id="mf-001", bot_name="B1", client=SimpleNamespace(is_connected=True),
+            persist=True,
+        )
+        coord._placed_dirty = []
+        coord._sync_db({"done": 120})  # 模拟重启后会话刚数到 120
+
+        db2 = Session()
+        assert db2.query(_m.MapArtTask).filter(_m.MapArtTask.task_id == "t-mono").first().placed_blocks == 500
+        db2.close()
+    finally:
+        engine.dispose()

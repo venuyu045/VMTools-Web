@@ -344,6 +344,97 @@ class MapArtStore:
             logger.warning("[%s] flush_placed failed (%d rows): %s", self.task_id, len(params), e)
             return 0
 
+    def count_placed_by_region(self, regions: Iterable) -> dict[int, tuple[int, int]]:
+        """按「世界坐标闭区间 [x0,x1]×[z0,z1]」一次流式扫描聚合每个区的 (placed, total)。
+
+        2026-12-20 断点秒跳关键优化：
+          - 不按 region.index 存储完成状态（切换 strip_sweep/strip_band 或改段长绝不错位）；
+          - 用主键 keyset 分页单趟读取 (x, z, expected_block, placed)，常驻内存 O(区数)，
+            对 73 万行大图也仅占几百 KB，彻底替代重启后逐区 load + 逐区小范围扫描；
+          - 自动过滤 air 行，确保 total 与 build_targets / stream_targets 口径一致。
+        """
+        reg_list = list(regions or [])
+        if not reg_list:
+            return {}
+        try:
+            m = _models()
+            tbl = m.MapArtBlockState
+            # 构造空间索引：按 x/z 桶映射到可能相交的 region 列表，O(1) 匹配
+            cell_size = 16
+            grid: dict[tuple[int, int], list] = {}
+            stats: dict[int, list[int]] = {}
+            for r in reg_list:
+                idx = int(r.index)
+                stats[idx] = [0, 0]  # [placed, total]
+                gx0 = int(r.x0) // cell_size
+                gx1 = int(r.x1) // cell_size
+                gz0 = int(r.z0) // cell_size
+                gz1 = int(r.z1) // cell_size
+                for gx in range(gx0, gx1 + 1):
+                    for gz in range(gz0, gz1 + 1):
+                        grid.setdefault((gx, gz), []).append(r)
+
+            db = _session()
+            try:
+                last_id = 0
+                batch_size = 10000
+                while True:
+                    rows = (
+                        db.query(tbl.id, tbl.x, tbl.z, tbl.expected_block, tbl.placed)
+                        .filter(tbl.task_id == self.task_id, tbl.id > last_id)
+                        .order_by(tbl.id)
+                        .limit(batch_size)
+                        .all()
+                    )
+                    if not rows:
+                        break
+                    for _id, x, z, eb, placed in rows:
+                        eb_s = str(eb or "").strip().lower()
+                        if (not eb_s) or eb_s.endswith("air"):
+                            continue
+                        xi, zi = int(x), int(z)
+                        cands = grid.get((xi // cell_size, zi // cell_size))
+                        if not cands:
+                            continue
+                        for r in cands:
+                            if int(r.x0) <= xi <= int(r.x1) and int(r.z0) <= zi <= int(r.z1):
+                                pair = stats[int(r.index)]
+                                pair[1] += 1
+                                if placed:
+                                    pair[0] += 1
+                                break
+                    last_id = int(rows[-1][0])
+            finally:
+                db.close()
+            return {idx: (pair[0], pair[1]) for idx, pair in stats.items()}
+        except Exception as e:
+            logger.warning("[%s] count_placed_by_region failed: %s", self.task_id, e)
+            return {}
+
+    def sync_task_placed_from_db(self) -> int:
+        """以 MapArtBlockState 中 placed=True 的权威行数校准 MapArtTask.placed_blocks。"""
+        try:
+            from sqlalchemy import func
+
+            m = _models()
+            db = _session()
+            try:
+                cnt = db.query(func.count()).select_from(m.MapArtBlockState).filter(
+                    m.MapArtBlockState.task_id == self.task_id,
+                    m.MapArtBlockState.placed.is_(True),
+                ).scalar()
+                val = int(cnt or 0)
+                task = db.query(m.MapArtTask).filter(m.MapArtTask.task_id == self.task_id).first()
+                if task is not None:
+                    task.placed_blocks = val
+                    db.commit()
+                return val
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug("[%s] sync_task_placed_from_db failed: %s", self.task_id, e)
+            return 0
+
     def _sync_task_counter(self, db) -> None:
         """同步 map_art_tasks.placed_blocks 聚合计数（索引 COUNT，毫秒级）。"""
         try:

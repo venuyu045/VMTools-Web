@@ -631,6 +631,12 @@ class MapArtSweeperCoordinator:
         self._strip_cur_region = None
         self._strip_region_stats: list = []  # 每区 {index, blocks, done, elapsed_s}
         self._strip_region_moves = 0
+        # 2026-12-20：坐标级 DB 秒跳 + 大范围视野扫描缓存（避免重启后把已建区域从头跑一遍）
+        self._db_done_regions: set = set()
+        self._wide_scan_map: dict = {}
+        self._wide_scan_ts: float = 0.0
+        self._wide_scan_radius: int = max(32, min(512, int(os.environ.get("VMT_MAPART_WIDE_SCAN_RADIUS", "160") or 160)))
+        self._wide_scan_y: Optional[int] = None
 
         # 2026-12-12：strip 每区开工复位方式。芒果生产无 /tp 权限 → 默认 ehomes：
         #   建开始时 /esethome dth 存动态锚点，区切换时 /ehomes dth 传回锚点再寻路到本区起点。
@@ -2251,11 +2257,13 @@ class MapArtSweeperCoordinator:
     def _matches(self, t: dict, world_name: str) -> bool:
         return _norm(world_name) == _norm(t.get("block"))
 
-    async def _scan_region_world(self, x0: int, x1: int, z0: int, z1: int, y: int):
+    async def _scan_region_world(self, x0: int, x1: int, z0: int, z1: int, y: int,
+                                 *, skip_unloaded: bool = False, max_count: int = 200000):
         """批量读一片世界的 y 层方块（一次 WS 往返），返回 {(x,z): name}。
 
         用 client.scan_region_blocks（Node 侧一次遍历该片返回）替代逐格 get_world_block_at，
         大幅降低区末/残差/终态复核的 WS 往返开销（实测 32×32 复核从数百次往返降到每区 1 次）。
+        skip_unloaded=True 时 Node 按 chunk 整块跳过未加载区块，适合大范围视野扫描。
         未加载 chunk 的格 block=None → 不计入（视为「未知」，由调用方按未确认处理，绝不误判完成）。
         客户端不支持（如单测 FakeClient）时返回 None，调用方回退逐格读。
         """
@@ -2263,7 +2271,11 @@ class MapArtSweeperCoordinator:
         if fn is None:
             return None
         try:
-            r = await fn(int(x0), int(x1), int(z0), int(z1), int(y))
+            if skip_unloaded:
+                r = await fn(int(x0), int(x1), int(z0), int(z1), int(y),
+                             max_count=int(max_count), skip_unloaded=True)
+            else:
+                r = await fn(int(x0), int(x1), int(z0), int(z1), int(y))
         except TypeError:
             try:
                 r = await fn(x_start=int(x0), x_end=int(x1), z_start=int(z0), z_end=int(z1), y=int(y))
@@ -2283,6 +2295,103 @@ class MapArtSweeperCoordinator:
             except Exception:
                 continue
         return out
+
+    def _flush_placed_now(self) -> int:
+        """同步把 _placed_dirty 批量落库（供区完成/大范围扫描后立刻固化断点）。"""
+        if not self._persist or not self._placed_dirty or self._store is None:
+            return 0
+        dirty = list(self._placed_dirty)
+        try:
+            norm_dirty = [
+                (int(item[0]), int(item[1]), int(item[2]),
+                 str(item[3]) if len(item) > 3 else self._target_block_by_key.get((int(item[0]), int(item[1]), int(item[2])), "placed"))
+                for item in dirty
+            ]
+            n = self._store.flush_placed(norm_dirty, self.bot_id)
+            if n and n > 0:
+                del self._placed_dirty[:len(dirty)]
+                return int(n)
+        except Exception as exc:
+            logger.debug("[%s] _flush_placed_now failed: %s", self.task_id, exc)
+        return 0
+
+    async def _wide_scan_sync_regions(self, pending_regions: list, *, force: bool = False) -> tuple[int, int, int]:
+        """大范围视野扫描对账：一次扫完 Bot 当前已加载的全部区块，把已建好的方块立刻落库并跳过对应区。
+
+        返回 (新跳过区数, 新跳过区总块数, 新落库方块数)。仅在单层地图画且客户端支持 scan_region_blocks 时生效。
+        """
+        if not pending_regions or self._bounds is None:
+            return 0, 0, 0
+        x0_all, x1_all, y0_all, y1_all, z0_all, z1_all = self._bounds
+        if int(y0_all) != int(y1_all):
+            return 0, 0, 0  # 多层结构不做单平面大范围跳过
+        now = time.monotonic()
+        if not force and self._wide_scan_map and (now - self._wide_scan_ts) < 15.0:
+            return 0, 0, 0
+        env = await self._player_env(fresh=True)
+        pos = env.get("pos")
+        if pos is None:
+            return 0, 0, 0
+        rad = int(self._wide_scan_radius)
+        sx0 = max(int(x0_all), int(math.floor(pos[0])) - rad)
+        sx1 = min(int(x1_all), int(math.ceil(pos[0])) + rad)
+        sz0 = max(int(z0_all), int(math.floor(pos[2])) - rad)
+        sz1 = min(int(z1_all), int(math.ceil(pos[2])) + rad)
+        if sx0 > sx1 or sz0 > sz1:
+            return 0, 0, 0
+        y = int(y0_all)
+        scan = await self._scan_region_world(
+            sx0, sx1, sz0, sz1, y, skip_unloaded=True, max_count=250000)
+        if not scan:
+            return 0, 0, 0
+        self._wide_scan_map = scan
+        self._wide_scan_ts = now
+        self._wide_scan_y = y
+
+        skipped_regs = 0
+        skipped_blocks = 0
+        newly_recorded = 0
+        for reg in pending_regions:
+            if reg.index in self._db_done_regions:
+                continue
+            rx0, rx1, rz0, rz1 = int(reg.x0), int(reg.x1), int(reg.z0), int(reg.z1)
+            # 仅对「完全落在大范围扫描包围盒内」的区尝试判定完成，避免边缘未加载误判
+            if rx0 < sx0 or rx1 > sx1 or rz0 < sz0 or rz1 > sz1:
+                continue
+            # 快速探测四角是否都在已加载扫描结果中（降低无谓加载开销）
+            if (rx0, rz0) not in scan or (rx1, rz1) not in scan:
+                continue
+            loaded_here = await self._ensure_region_loaded(reg)
+            if not loaded_here or not reg.targets:
+                continue
+            all_done = True
+            reg_total = len(reg.targets)
+            for t in reg.targets:
+                tx, ty, tz = int(t["x"]), int(t["y"]), int(t["z"])
+                key = (tx, ty, tz)
+                if key in self._done_cache:
+                    continue
+                nm = scan.get((tx, tz))
+                if nm is not None and self._matches(t, nm):
+                    self._done_cache.add(key)
+                    self._record_placed(key, t.get("block"))
+                    newly_recorded += 1
+                else:
+                    all_done = False
+            if all_done:
+                self._db_done_regions.add(reg.index)
+                skipped_regs += 1
+                skipped_blocks += reg_total
+            self._release_region(reg)
+
+        if newly_recorded > 0:
+            await asyncio.to_thread(self._flush_placed_now)
+        if skipped_regs > 0 or newly_recorded > 0:
+            self.activity.push(
+                "info",
+                f"大范围视野扫描（覆盖 {len(scan)} 格，半径 {rad}）：确认并保存 {newly_recorded} 块，"
+                f"直接跳过 {skipped_regs} 个已完成区（{skipped_blocks} 块）")
+        return skipped_regs, skipped_blocks, newly_recorded
 
     async def _status(self) -> dict:
         try:
@@ -3190,6 +3299,43 @@ class MapArtSweeperCoordinator:
                 await self._strip_save_anchor()
             except Exception as exc:
                 logger.debug("[%s] strip 锚点保存失败（忽略）：%s", self.task_id, exc)
+            # 2026-12-20 断点秒跳 Stage 1：启动时先用 DB「坐标级 placed=True」一次性跳过已建区，
+            # 彻底避免重启后因为前面区块不在 Bot 视距内而被误判未建、又从头走一遍！
+            self._db_done_regions = set()
+            if self._persist and self._store is not None and self._regions:
+                try:
+                    db_stats = await asyncio.to_thread(
+                        self._store.count_placed_by_region, self._regions)
+                    db_skip_cnt = 0
+                    db_skip_blocks = 0
+                    for _r in self._regions:
+                        _p_cnt, _t_cnt = db_stats.get(int(_r.index), (0, 0))
+                        if _t_cnt > 0 and _p_cnt >= _t_cnt:
+                            self._db_done_regions.add(_r.index)
+                            db_skip_cnt += 1
+                            db_skip_blocks += _t_cnt
+                    if db_skip_cnt > 0:
+                        base += db_skip_blocks
+                        self._done_baseline = int(self._done_baseline or 0) + db_skip_blocks
+                        self._strip_base_done = base
+                        self.activity.push(
+                            "info",
+                            f"DB 断点快跳：已跳过 {db_skip_cnt}/{len(self._regions)} 个已建区"
+                            f"（{db_skip_blocks}/{total} 块），直接从首个未完成区继续")
+                except Exception as exc:
+                    logger.debug("[%s] DB 断点快跳失败（回退世界扫描）：%s", self.task_id, exc)
+            # Stage 2：原地发 1 次「大范围视野扫描」，把当前已加载区块里已建但 DB 未记录的区一次全存库跳过
+            try:
+                _pending_init = [r for r in self._regions if r.index not in self._db_done_regions]
+                if _pending_init and self._is_client_connected():
+                    _w_skipped, _w_blocks, _ = await self._wide_scan_sync_regions(_pending_init, force=True)
+                    if _w_blocks > 0:
+                        base += _w_blocks
+                        self._done_baseline = int(self._done_baseline or 0) + _w_blocks
+                        self._strip_base_done = base
+            except Exception as exc:
+                logger.debug("[%s] 启动大范围视野扫描失败（忽略）：%s", self.task_id, exc)
+            _last_wide_pos: Optional[tuple[float, float]] = None
             for reg in self._regions:
                 if self._stop.is_set():
                     break
@@ -3197,6 +3343,27 @@ class MapArtSweeperCoordinator:
                     await self._sleep(0.1)
                 if self._stop.is_set():
                     break
+                if reg.index in self._db_done_regions:
+                    continue
+                # 移动到新区域（距上次大范围扫描 > 80 格）时顺手做一次大范围视野扫描，一次扫完整片
+                try:
+                    _env_cur = await self._player_env()
+                    _p_cur = _env_cur.get("pos")
+                    if _p_cur is not None and (
+                        _last_wide_pos is None
+                        or math.hypot(_p_cur[0] - _last_wide_pos[0], _p_cur[2] - _last_wide_pos[1]) > 80.0
+                    ):
+                        _rem_regs = [r for r in self._regions if r.index not in self._db_done_regions]
+                        _ws_skip, _ws_blocks, _ = await self._wide_scan_sync_regions(_rem_regs, force=True)
+                        _last_wide_pos = (float(_p_cur[0]), float(_p_cur[2]))
+                        if _ws_blocks > 0:
+                            base += _ws_blocks
+                            self._done_baseline = int(self._done_baseline or 0) + _ws_blocks
+                            self._strip_base_done = base
+                        if reg.index in self._db_done_regions:
+                            continue
+                except Exception:
+                    pass
                 # 流式（§4.10.4 + §4.5 加固）：进入每区第一件事先懒加载本区真值，再判完成。
                 _ok_load = await self._ensure_region_loaded(reg)
                 if getattr(self, "_streaming", False) and not _ok_load:
@@ -3215,7 +3382,10 @@ class MapArtSweeperCoordinator:
                             base += done_reg
                             self._done_baseline = int(self._done_baseline or 0) + done_reg
                             self._strip_base_done = base
-                            self.activity.push("info", f"区#{reg.index} 世界真值已完成，跳过（{base}/{total}）")
+                            self._db_done_regions.add(reg.index)
+                            if self._placed_dirty:
+                                await asyncio.to_thread(self._flush_placed_now)
+                            self.activity.push("info", f"区#{reg.index} 世界真值已完成，跳过并已存库（{base}/{total}）")
                             continue
                     except Exception:
                         pass
@@ -3291,6 +3461,11 @@ class MapArtSweeperCoordinator:
                             stats["done"] = placed_region2
                             stats["unplaced"] = len(unplaced2)
                             self._strip_base_done = base
+                    # 区末立刻固化已放置方块到 DB，保证「建好一区、永久保存一区」
+                    if self._placed_dirty:
+                        await asyncio.to_thread(self._flush_placed_now)
+                    if not unplaced:
+                        self._db_done_regions.add(reg.index)
                 finally:
                     self._release_region(reg)
 
@@ -3418,7 +3593,10 @@ class MapArtSweeperCoordinator:
             try:
                 t = s.query(MapArtTask).filter(MapArtTask.task_id == self.task_id).first()
                 if t is not None:
-                    t.placed_blocks = int(st.get("done") or 0)
+                    # 2026-12-20 修复：禁止重启后用局部会话 done 覆写倒退 MapArtTask.placed_blocks
+                    # （实测 DB 明明有 191,663 格，却被重启后的 29,056 覆写）
+                    new_placed = int(st.get("done") or 0)
+                    t.placed_blocks = max(int(t.placed_blocks or 0), new_placed)
                     s.commit()
             finally:
                 s.close()

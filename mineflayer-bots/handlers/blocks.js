@@ -466,7 +466,7 @@ function createBlockHandlers(bot) {
   // ⚠️ 2026-08-18 修复：未加载 chunk 的坐标 block 返回 null（而非 'air'）——
   // 此前统一返回 'air' 导致「启动对账 → 补放」在 chunk 未加载时把整片区域误判为
   // 缺口（实测 60 格全 air→补放 0 成功）。Python 端对 null 跳过（运行中 _verify_block 兜底）。
-  function scan_region_blocks({ x_start, x_end, z_start, z_end, y, max_count = 200000 } = {}) {
+  function scan_region_blocks({ x_start, x_end, z_start, z_end, y, max_count = 200000, skip_unloaded = false } = {}) {
     try {
       if (x_start == null || x_end == null || z_start == null || z_end == null || y == null) {
         return { success: false, error: 'x_start/x_end/z_start/z_end/y required' };
@@ -474,6 +474,41 @@ function createBlockHandlers(bot) {
       const blocks = [];
       const x0 = Math.min(x_start, x_end), x1 = Math.max(x_start, x_end);
       const z0 = Math.min(z_start, z_end), z1 = Math.max(z_start, z_end);
+      let loadedChunks = 0;
+      let skippedUnloadedChunks = 0;
+      // 2026-12-20 优化：大范围视野扫描模式（skip_unloaded=true）按 16×16 chunk 对齐遍历，
+      // 未加载区块整块跳过、不再逐格推送 null，避免超大地图产生百万级空对象撑爆 WS 帧与内存。
+      if (skip_unloaded) {
+        const cx0 = Math.floor(x0 / 16), cx1 = Math.floor(x1 / 16);
+        const cz0 = Math.floor(z0 / 16), cz1 = Math.floor(z1 / 16);
+        const yi = Math.floor(y);
+        for (let cx = cx0; cx <= cx1 && blocks.length < max_count; cx++) {
+          for (let cz = cz0; cz <= cz1 && blocks.length < max_count; cz++) {
+            let col = null;
+            try { col = bot.world.getColumn(cx, cz); } catch (e) { col = null; }
+            if (!col) {
+              skippedUnloadedChunks++;
+              continue;
+            }
+            loadedChunks++;
+            const bx0 = Math.max(x0, cx * 16), bx1 = Math.min(x1, cx * 16 + 15);
+            const bz0 = Math.max(z0, cz * 16), bz1 = Math.min(z1, cz * 16 + 15);
+            for (let x = bx0; x <= bx1 && blocks.length < max_count; x++) {
+              for (let z = bz0; z <= bz1 && blocks.length < max_count; z++) {
+                const b = bot.blockAt(new Vec3(x, yi, z));
+                blocks.push({ x, z, block: (b && b.name) ? b.name : 'air' });
+              }
+            }
+          }
+        }
+        return {
+          success: true,
+          count: blocks.length,
+          blocks,
+          loaded_chunks: loadedChunks,
+          skipped_unloaded_chunks: skippedUnloadedChunks,
+        };
+      }
       for (let x = x0; x <= x1 && blocks.length < max_count; x++) {
         for (let z = z0; z <= z1 && blocks.length < max_count; z++) {
           // chunk 未加载：blockAt 返回的也是 air（旧数据/占位），无法区分「真空气」与
