@@ -370,3 +370,91 @@ def test_iter_region_targets_hits_coord_index(tmp_path):
             db.close()
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pause_and_stop_abort_active_restock_and_pathing():
+    """暂停/取消必须立即中止补货守卫、取消 pathfinder 寻路，且 stop() 取消主协程。"""
+    from vmtools_next.core.map_art.runtime import BotRuntime
+
+    calls = []
+
+    class _FakeClient:
+        is_connected = True
+
+        async def printer_pause(self):
+            calls.append("printer_pause")
+
+        async def printer_resume(self):
+            calls.append("printer_resume")
+
+        async def printer_stop(self):
+            calls.append("printer_stop")
+
+        async def cancel_pathing(self):
+            calls.append("cancel_pathing")
+
+        async def get_player_state(self):
+            calls.append("get_player_state")
+            return {
+                "success": True,
+                "location": {"x": 0.0, "y": 65.0, "z": 0.0},
+                "health": 20, "food": 20, "dimension": "world_the_end",
+            }
+
+        async def printer_status(self, drain_placed=False):
+            return {"success": True, "status": {"state": "stopped", "total": 10, "done": 0}}
+
+        def off_event(self, fn):
+            pass
+
+    client = _FakeClient()
+    coord = MapArtSweeperCoordinator(
+        task_id="t-abort", task=SimpleNamespace(total_blocks=10),
+        targets=[], bot_id="mf-001", bot_name="B1", client=client,
+        persist=False,
+    )
+    rt = BotRuntime(
+        bot_id="mf-001", bot_name="B1", task_id="t-abort",
+        block_matrix={}, origin_x=0, origin_y=64, origin_z=0,
+        mcp=client, enable_death_handler=False,
+    )
+    restocker = SimpleNamespace(_aborted=False)
+    rt._restocker = restocker
+    coord._runtime = rt
+
+    # 模拟主协程卡在补货 sleep 中
+    cancelled_flag = {"hit": False}
+
+    async def _stuck_restock():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_flag["hit"] = True
+            raise
+
+    coord._run_task = asyncio.create_task(_stuck_restock())
+    await asyncio.sleep(0)
+
+    # 1) pause：立刻置暂停标志、设 restocker._aborted=True、调 cancel_pathing，且不杀主协程
+    await coord.pause()
+    assert not rt._paused.is_set()
+    assert restocker._aborted is True
+    assert "cancel_pathing" in calls
+    assert not coord._run_task.done()
+    # 守卫必须瞬间返回 False（不再读取玩家状态）
+    assert await rt._guard_restock_env("paused_check") is False
+    assert "get_player_state" not in calls
+
+    # 2) resume：恢复暂停与 aborted 标志
+    await coord.resume()
+    assert rt._paused.is_set()
+    assert restocker._aborted is False
+
+    # 3) stop：置 _stopped、中止 restocker、cancel_pathing 并立即取消主协程
+    await coord.stop()
+    assert rt._stopped is True
+    assert restocker._aborted is True
+    assert cancelled_flag["hit"] is True
+    assert coord._run_task.done()
+    assert await rt._guard_restock_env("stopped_check") is False

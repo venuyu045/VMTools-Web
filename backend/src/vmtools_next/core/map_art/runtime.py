@@ -3234,6 +3234,16 @@ class BotRuntime:
           · 死亡/重生瞬间 bot 位置/维度会突变，旧的「只在传送后校验一次」无法覆盖取货途中；
           · 一旦判定不在世或不在仓库维度，立即收手，把复位让给上层 _recover_after_death。
         """
+        # 2026-12-20 修复：任务已暂停/停止时立刻熔断补货，禁止继续开箱或寻路
+        _stop_ev = getattr(self, "_stop_requested", None)
+        _paused_ev = getattr(self, "_paused", None)
+        if (
+            getattr(self, "_stopped", False)
+            or (_stop_ev is not None and _stop_ev.is_set())
+            or (_paused_ev is not None and not _paused_ev.is_set())
+        ):
+            self._activity("info", f"补货守卫检测到任务已暂停/停止（{where}），立即中止取货")
+            return False
         try:
             st = await self.mcp.get_player_state()
             d = (st.get("data", st) if isinstance(st, dict) else {}) or {}

@@ -2131,6 +2131,42 @@ class MapArtSweeperCoordinator:
         except Exception as exc:
             logger.debug("[%s] write checkpoint failed: %s", self.task_id, exc)
 
+    async def _abort_active_io(self, *, stop_permanent: bool = False) -> None:
+        """立即中止正在进行中的补货开箱、寻路与主循环（避免暂停/取消后 bot 仍继续动作）。"""
+        rt = self._runtime
+        if rt is not None:
+            try:
+                if stop_permanent:
+                    rt._stopped = True
+                    ev = getattr(rt, "_stop_requested", None)
+                    if ev is not None:
+                        ev.set()
+                else:
+                    pev = getattr(rt, "_paused", None)
+                    if pev is not None:
+                        pev.clear()
+                restocker = getattr(rt, "_restocker", None)
+                if restocker is not None:
+                    restocker._aborted = True
+            except Exception as exc:
+                logger.debug("[%s] abort runtime flags failed: %s", self.task_id, exc)
+        # 取消正在执行的 pathfinder 寻路（若 bot 正在 move_to，立即原地停下）
+        cancel_fn = getattr(self.client, "cancel_pathing", None)
+        if callable(cancel_fn):
+            try:
+                await cancel_fn()
+            except Exception as exc:
+                logger.debug("cancel_pathing failed: %s", exc)
+        # 停止时直接取消主协程，立即打断仍在 await 开箱/传送/等待的补货流程
+        if stop_permanent and self._run_task is not None and not self._run_task.done():
+            cur = asyncio.current_task()
+            if self._run_task is not cur:
+                self._run_task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._run_task), timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+
     async def pause(self) -> None:
         self._paused_by_user = True
         self._paused.clear()
@@ -2138,11 +2174,23 @@ class MapArtSweeperCoordinator:
             await self.client.printer_pause()
         except Exception as exc:
             logger.debug("printer_pause failed: %s", exc)
-        self.activity.push("info", "已暂停打印")
+        await self._abort_active_io(stop_permanent=False)
+        self.activity.push("info", "已暂停打印（并中止当前寻路/补货）")
 
     async def resume(self) -> None:
         self._paused_by_user = False
         self._last_progress_ts = time.monotonic()
+        rt = self._runtime
+        if rt is not None:
+            try:
+                pev = getattr(rt, "_paused", None)
+                if pev is not None:
+                    pev.set()
+                restocker = getattr(rt, "_restocker", None)
+                if restocker is not None:
+                    restocker._aborted = False
+            except Exception:
+                pass
         self._paused.set()
         try:
             await self.client.printer_resume()
@@ -2158,6 +2206,7 @@ class MapArtSweeperCoordinator:
             await self.client.printer_stop()
         except Exception as exc:
             logger.debug("printer_stop failed: %s", exc)
+        await self._abort_active_io(stop_permanent=True)
         await self._finalize(final_status="cancelled", reason="用户手动停止")
 
     async def force_sleep(self, bot_id: str) -> dict:
