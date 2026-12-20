@@ -374,9 +374,12 @@ class FoodConfigRequest(BaseModel):
     item_id: str = "minecraft:cooked_porkchop"
     go_command: str = "/res tp lixiangxiang.qwp"
     wait_after_go_ms: int = 5000
-    # 自动补猪排/自动进食独立开关（2026-12-10 Phase2，前端 SupplyConfigPanel 绑定
-    # foodCfg.auto_food_enabled）。None = 未显式传 → 保存时回退全局默认（保持现状）。
+    # 2026-12-20：拆分为两个独立开关（兼容旧字段 auto_food_enabled）
+    # auto_eat_enabled：低于阈值时吃副手/背包里的食物
+    # auto_food_restock_enabled：副手与背包都没有食物时去猪排仓库补货
     auto_food_enabled: Optional[bool] = None
+    auto_eat_enabled: Optional[bool] = None
+    auto_food_restock_enabled: Optional[bool] = None
     eat_threshold_food: int = 15
     eat_threshold_health: int = 15
 
@@ -469,11 +472,14 @@ def _default_food_config() -> dict:
     from vmtools_next.config import get_config as _cfg
     try:
         mf = _cfg().mineflayer
+        af = bool(getattr(mf, "map_art_auto_food_enabled", False))
         return {
             "item_id": getattr(mf, "map_art_food_item", "minecraft:cooked_porkchop"),
             "go_command": getattr(mf, "map_art_food_go_command", "/res tp lixiangxiang.qwp"),
             "wait_after_go_ms": int(getattr(mf, "map_art_food_wait_after_go_ms", 5000)),
-            "auto_food_enabled": bool(getattr(mf, "map_art_auto_food_enabled", False)),
+            "auto_food_enabled": af,
+            "auto_eat_enabled": bool(getattr(mf, "map_art_auto_eat_enabled", af)),
+            "auto_food_restock_enabled": bool(getattr(mf, "map_art_auto_food_restock_enabled", af)),
             "eat_threshold_food": int(getattr(mf, "map_art_eat_threshold_food", 15)),
             "eat_threshold_health": int(getattr(mf, "map_art_eat_threshold_health", 15)),
         }
@@ -483,6 +489,8 @@ def _default_food_config() -> dict:
             "go_command": "/res tp lixiangxiang.qwp",
             "wait_after_go_ms": 5000,
             "auto_food_enabled": False,
+            "auto_eat_enabled": False,
+            "auto_food_restock_enabled": False,
             "eat_threshold_food": 15,
             "eat_threshold_health": 15,
         }
@@ -499,12 +507,16 @@ def _parse_food_config(raw: Optional[str]) -> dict:
             return default
         # ⚠️ bool 陷阱：不能用 `data.get('auto_food_enabled') or default`——
         # False 会被 `or` 吃成 True（关闭开关失效）。必须显式判键存在与否。
-        _af = data["auto_food_enabled"] if "auto_food_enabled" in data else default["auto_food_enabled"]
+        _af = bool(data["auto_food_enabled"] if "auto_food_enabled" in data else default["auto_food_enabled"])
+        _eat = bool(data["auto_eat_enabled"] if "auto_eat_enabled" in data else _af)
+        _restock = bool(data["auto_food_restock_enabled"] if "auto_food_restock_enabled" in data else _af)
         return {
             "item_id": str(data.get("item_id") or default["item_id"]),
             "go_command": str(data.get("go_command") or default["go_command"]),
             "wait_after_go_ms": int(data.get("wait_after_go_ms") or default["wait_after_go_ms"]),
-            "auto_food_enabled": bool(_af),
+            "auto_food_enabled": bool(_eat or _restock),
+            "auto_eat_enabled": _eat,
+            "auto_food_restock_enabled": _restock,
             "eat_threshold_food": int(data.get("eat_threshold_food") or default["eat_threshold_food"]),
             "eat_threshold_health": int(data.get("eat_threshold_health") or default["eat_threshold_health"]),
         }
@@ -1747,12 +1759,16 @@ def _load_global_food_config(db: Session) -> dict:
         try:
             data = json.loads(row.config_json)
             if isinstance(data, dict):
-                _af = data["auto_food_enabled"] if "auto_food_enabled" in data else _default["auto_food_enabled"]
+                _af = bool(data["auto_food_enabled"] if "auto_food_enabled" in data else _default["auto_food_enabled"])
+                _eat = bool(data["auto_eat_enabled"] if "auto_eat_enabled" in data else _af)
+                _restock = bool(data["auto_food_restock_enabled"] if "auto_food_restock_enabled" in data else _af)
                 result = {
                     "item_id": str(data.get("item_id") or _default["item_id"]),
                     "go_command": str(data.get("go_command") or _default["go_command"]),
                     "wait_after_go_ms": int(data.get("wait_after_go_ms") or _default["wait_after_go_ms"]),
-                    "auto_food_enabled": bool(_af),
+                    "auto_food_enabled": bool(_eat or _restock),
+                    "auto_eat_enabled": _eat,
+                    "auto_food_restock_enabled": _restock,
                     "eat_threshold_food": int(data.get("eat_threshold_food") or _default["eat_threshold_food"]),
                     "eat_threshold_health": int(data.get("eat_threshold_health") or _default["eat_threshold_health"]),
                     "food_boxes": [
@@ -1838,17 +1854,28 @@ def put_food_config(task_id: str, data: FoodConfigRequest, db: Session = Depends
         raise HTTPException(status_code=404, detail="任务不存在")
     _default = _default_food_config()
     _cur = _load_global_food_config(db)  # 保留现有 food_boxes
-    # 自动补猪排开关：显式传了才改（None → 沿用当前值，缺省回退全局默认）。
-    # ⚠️ 不能写 `data.auto_food_enabled or _cur[...]`——False 会被 or 吃成 True。
-    if data.auto_food_enabled is not None:
-        _auto_food = bool(data.auto_food_enabled)
+    # 双开关解析（兼容只传旧字段 auto_food_enabled 的旧客户端）
+    # ⚠️ 不能写 `data.x or _cur[...]`——False 会被 or 吃成 True。
+    _cur_af = bool(_cur.get("auto_food_enabled", _default["auto_food_enabled"]))
+    if data.auto_eat_enabled is not None:
+        _auto_eat = bool(data.auto_eat_enabled)
+    elif data.auto_food_enabled is not None:
+        _auto_eat = bool(data.auto_food_enabled)
     else:
-        _auto_food = bool(_cur.get("auto_food_enabled", _default["auto_food_enabled"]))
+        _auto_eat = bool(_cur.get("auto_eat_enabled", _cur_af))
+    if data.auto_food_restock_enabled is not None:
+        _auto_restock = bool(data.auto_food_restock_enabled)
+    elif data.auto_food_enabled is not None:
+        _auto_restock = bool(data.auto_food_enabled)
+    else:
+        _auto_restock = bool(_cur.get("auto_food_restock_enabled", _cur_af))
     cfg = {
         "item_id": (data.item_id or "").strip() or _default["item_id"],
         "go_command": (data.go_command or "").strip() or _default["go_command"],
         "wait_after_go_ms": data.wait_after_go_ms or _default["wait_after_go_ms"],
-        "auto_food_enabled": _auto_food,
+        "auto_food_enabled": bool(_auto_eat or _auto_restock),
+        "auto_eat_enabled": _auto_eat,
+        "auto_food_restock_enabled": _auto_restock,
         "eat_threshold_food": data.eat_threshold_food or _default["eat_threshold_food"],
         "eat_threshold_health": data.eat_threshold_health or _default["eat_threshold_health"],
         "food_boxes": _cur.get("food_boxes") or [],

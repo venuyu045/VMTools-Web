@@ -250,6 +250,35 @@ class MapArtStore:
             logger.debug("[%s] load_supply_config_only failed: %s", self.task_id, e)
         return out
 
+    def load_food_config_only(self) -> dict:
+        """只读全局食物配置（轻量，供运行中热加载自动进食/自动补猪排开关）。"""
+        try:
+            m = _models()
+            db = _session()
+            try:
+                gc = db.query(m.MapArtGlobalConfig).filter(m.MapArtGlobalConfig.id == 1).first()
+                if gc is None or not gc.config_json:
+                    return {}
+                d = json.loads(gc.config_json)
+                if not isinstance(d, dict):
+                    return {}
+                out: dict = {}
+                for k in ("item_id", "go_command"):
+                    if d.get(k):
+                        out[k] = str(d[k])
+                for k in ("wait_after_go_ms", "eat_threshold_food", "eat_threshold_health"):
+                    if d.get(k) is not None:
+                        out[k] = int(d[k])
+                for k in ("auto_food_enabled", "auto_eat_enabled", "auto_food_restock_enabled"):
+                    if k in d:
+                        out[k] = bool(d[k])
+                return out
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug("[%s] load_food_config_only failed: %s", self.task_id, e)
+            return {}
+
     def bot_sleep_point(self, bot_id: str, fallback: Optional[tuple[int, int, int]] = None):
         """per-bot 睡觉点（mcc_bots.sleep_x/y/z 优先，回退任务级）。"""
         try:

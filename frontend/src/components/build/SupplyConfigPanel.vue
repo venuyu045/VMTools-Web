@@ -125,9 +125,15 @@
           <el-input-number v-model="foodCfg.eat_threshold_health" :min="1" :max="20" :controls="false" />
           <span class="cfg-hint">低于该值吃副手猪排</span>
         </el-form-item>
-        <el-form-item label="自动补猪排 / 自动进食">
-          <el-switch v-model="foodCfg.auto_food_enabled" active-text="开启" inactive-text="关闭" />
-          <span class="cfg-hint">关闭后不再自动去猪排仓库补货、也不自动进食（其它材料补货不受影响）</span>
+        <el-form-item label="自动进食">
+          <el-switch v-model="foodCfg.auto_eat_enabled" active-text="开启" inactive-text="关闭" />
+          <span class="cfg-hint">开启后，饱食度/血量低于阈值时会自动把背包里的食物装备到副手并吃掉</span>
+        </el-form-item>
+        <el-form-item label="自动补猪排">
+          <el-switch v-model="foodCfg.auto_food_restock_enabled" active-text="开启" inactive-text="关闭" />
+          <span class="cfg-hint">
+            关闭后不再自动前往猪排仓库补货；仅需「吃背包里已有猪排」时，请开启「自动进食」并关闭此项（修改约 10 秒内对运行中任务生效）
+          </span>
         </el-form-item>
         <el-form-item>
           <el-button type="primary" size="small" :loading="savingFoodCfg" @click="saveFoodCfg">保存食物配置</el-button>
@@ -237,8 +243,10 @@ const foodCfg = reactive({
   wait_after_go_ms: 5000,
   eat_threshold_food: 15,
   eat_threshold_health: 15,
-  // 2026-12-10：自动补猪排/自动进食总开关（默认开启；false=不自动补猪排、不自动进食）
-  auto_food_enabled: true,
+  // 2026-12-20：拆分为独立双开关（保留 auto_food_enabled 兼容旧后端）
+  auto_food_enabled: false,
+  auto_eat_enabled: false,
+  auto_food_restock_enabled: false,
 })
 const foodBoxes = ref<Box[]>([])
 const savingFoodCfg = ref(false)
@@ -409,8 +417,11 @@ async function load() {
     foodCfg.wait_after_go_ms = fc.wait_after_go_ms ?? 5000
     foodCfg.eat_threshold_food = fc.eat_threshold_food ?? 15
     foodCfg.eat_threshold_health = fc.eat_threshold_health ?? 15
-    // 2026-12-10：未定义（旧后端/旧数据）时按 true 兜底显示
-    foodCfg.auto_food_enabled = fc.auto_food_enabled ?? true
+    // 2026-12-20：优先读新双开关，兼容旧数据仅存在 auto_food_enabled 的情况
+    const legacyAf = fc.auto_food_enabled ?? false
+    foodCfg.auto_eat_enabled = fc.auto_eat_enabled ?? legacyAf
+    foodCfg.auto_food_restock_enabled = fc.auto_food_restock_enabled ?? legacyAf
+    foodCfg.auto_food_enabled = Boolean(foodCfg.auto_eat_enabled || foodCfg.auto_food_restock_enabled)
     foodBoxes.value = (foodBoxResp.data?.boxes || []).map((b: any) => ({ x: b.x, y: b.y, z: b.z }))
     // 睡觉点（2026-08-16）
     const sp = sleepResp.data || {}
@@ -429,8 +440,9 @@ async function load() {
 async function saveFoodCfg() {
   savingFoodCfg.value = true
   try {
+    foodCfg.auto_food_enabled = Boolean(foodCfg.auto_eat_enabled || foodCfg.auto_food_restock_enabled)
     await mapArtApi.saveFoodConfig(props.taskId, { ...foodCfg })
-    ElMessage.success('食物配置已保存')
+    ElMessage.success('食物配置已保存（运行中任务约 10 秒内生效）')
   } catch (e) {
     ElMessage.error(errMsg(e, '保存食物配置失败'))
   } finally {

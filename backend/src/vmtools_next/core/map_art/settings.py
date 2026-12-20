@@ -85,9 +85,12 @@ class MapArtSettings:
     food_item: str = "minecraft:cooked_porkchop"
     food_go_command: str = "/res tp lixiangxiang.qwp"
     food_wait_after_go_ms: int = 5000
-    # 自动补猪排/自动进食独立开关（全局默认；任务级 food_config.auto_food_enabled 可覆盖）
-    # 2026-12-11 契约五.9：默认由 True 改为 False（自动补食默认关闭，任务级仍可开）
+    # 自动进食 / 自动补猪排双开关（2026-12-20 拆分；兼容旧字段 auto_food_enabled）
+    # auto_eat_enabled：低于阈值时吃副手/背包已有食物
+    # auto_food_restock_enabled：副手与背包都没有食物时，是否传送去猪排仓库补货
     auto_food_enabled: bool = False
+    auto_eat_enabled: bool = False
+    auto_food_restock_enabled: bool = False
     eat_threshold_food: int = 15
     eat_threshold_health: int = 15
     food_restock_cooldown_s: float = 120.0
@@ -169,6 +172,8 @@ class MapArtSettings:
             food_go_command=_s(cfg, "map_art_food_go_command", "/res tp lixiangxiang.qwp"),
             food_wait_after_go_ms=_i(cfg, "map_art_food_wait_after_go_ms", 5000, lo=0),
             auto_food_enabled=_b(cfg, "map_art_auto_food_enabled", False),
+            auto_eat_enabled=_b(cfg, "map_art_auto_eat_enabled", _b(cfg, "map_art_auto_food_enabled", False)),
+            auto_food_restock_enabled=_b(cfg, "map_art_auto_food_restock_enabled", _b(cfg, "map_art_auto_food_enabled", False)),
             eat_threshold_food=_i(cfg, "map_art_eat_threshold_food", 15, lo=0, hi=20),
             eat_threshold_health=_i(cfg, "map_art_eat_threshold_health", 15, lo=0, hi=20),
             food_restock_cooldown_s=_f(cfg, "map_art_food_restock_cooldown_s", 120.0, lo=0.0),
@@ -230,6 +235,8 @@ class MapArtSettings:
             "go_command": self.food_go_command,
             "wait_after_go_ms": self.food_wait_after_go_ms,
             "auto_food_enabled": self.auto_food_enabled,
+            "auto_eat_enabled": self.auto_eat_enabled,
+            "auto_food_restock_enabled": self.auto_food_restock_enabled,
             "eat_threshold_food": self.eat_threshold_food,
             "eat_threshold_health": self.eat_threshold_health,
         }

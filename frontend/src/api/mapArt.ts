@@ -532,8 +532,12 @@ export const mapArtApi = {
   saveFoodConfig(taskId: string, cfg: {
     item_id: string; go_command: string; wait_after_go_ms: number;
     eat_threshold_food: number; eat_threshold_health: number;
-    /** 2026-12-10 新增：自动补猪排/自动进食总开关（false=不自动补猪排、不自动进食；默认 true） */
-    auto_food_enabled: boolean
+    /** 2026-12-20：旧总开关兼容字段（后端按 auto_eat_enabled || auto_food_restock_enabled 同步） */
+    auto_food_enabled?: boolean
+    /** 2026-12-20：自动进食开关（低于阈值时吃副手/背包里已有食物） */
+    auto_eat_enabled?: boolean
+    /** 2026-12-20：自动补猪排开关（副手与背包都没有食物时传送去猪排仓库补货） */
+    auto_food_restock_enabled?: boolean
   }) {
     return client.put(`/build/map-art/tasks/${taskId}/food-config`, cfg)
   },

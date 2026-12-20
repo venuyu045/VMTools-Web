@@ -133,7 +133,9 @@ class BotRuntime:
         # 补货前热加载任务级配置（运行中改暂存/前往/返回指令即时生效）的节流时间戳
         self._supply_reload_ts: float = 0.0
         self._reload_supply_derived()
-        self._food_cfg: dict = food_config or self.settings.default_food_config()
+        self._food_cfg: dict = dict(food_config or self.settings.default_food_config())
+        # 运行中热加载全局食物配置（切换自动进食/自动补猪排开关无需重启任务）
+        self._food_reload_ts: float = 0.0
         self._food_boxes: list[tuple[int, int, int]] = food_boxes or []
         self._y_whitelist: set[tuple[int, int]] = {(b[0], b[2]) for b in self._food_boxes}
         self._whitelist_dims: set[str] = set(self.settings.whitelist_dimensions)
@@ -3261,10 +3263,42 @@ class BotRuntime:
             return False
         return True
 
-    async def _ensure_food_offhand(self) -> bool:
-        """确保副手 (slot 40 归一化 = 原始45) 有食物（猪排），没有则补货。
+    def _auto_eat_enabled(self) -> bool:
+        """是否允许自动进食（优先新键 auto_eat_enabled，兼容旧键 auto_food_enabled）。"""
+        fc = self._food_cfg or {}
+        if "auto_eat_enabled" in fc:
+            return bool(fc.get("auto_eat_enabled"))
+        return bool(fc.get("auto_food_enabled", False))
 
-        返回 True 表示副手已有食物或补货成功，False 表示补货失败（不影响建造）。
+    def _auto_food_restock_enabled(self) -> bool:
+        """是否允许自动去仓库补猪排（优先新键 auto_food_restock_enabled，兼容旧键 auto_food_enabled）。"""
+        fc = self._food_cfg or {}
+        if "auto_food_restock_enabled" in fc:
+            return bool(fc.get("auto_food_restock_enabled"))
+        return bool(fc.get("auto_food_enabled", False))
+
+    async def _refresh_food_cfg(self, *, force: bool = False) -> None:
+        """每 10s 热加载一次全局食物配置，使运行中切换双开关即时生效。"""
+        now = time.monotonic()
+        if not force and (now - self._food_reload_ts) < 10.0:
+            return
+        self._food_reload_ts = now
+        fn = getattr(self.store, "load_food_config_only", None)
+        if not callable(fn):
+            return
+        try:
+            fresh = await asyncio.to_thread(fn)
+        except Exception:
+            return
+        if isinstance(fresh, dict) and fresh:
+            merged = dict(self._food_cfg or {})
+            merged.update(fresh)
+            self._food_cfg = merged
+
+    async def _ensure_food_offhand(self) -> bool:
+        """确保副手 (slot 40 归一化 = 原始45) 有食物（猪排），没有则视开关决定是否补货。
+
+        返回 True 表示副手已有食物或补货成功，False 表示当前无食物（不影响建造）。
 
         ⚠️ 2026-08-16 修复（用户实测死循环）：原 item_id 比较用 "minecraft:xxx" vs
         snapshot type（无前缀 "cooked_porkchop"）→ 永远不匹配 → 副手有猪排也检测不到
@@ -3273,8 +3307,11 @@ class BotRuntime:
         food_item = self._food_cfg.get("item_id", "minecraft:cooked_porkchop")
         food_norm = self._normalize_item_id(food_item)
 
-        # 自动补猪排独立开关（默认 True=现状）：关闭 → 不检查/不装备/不补货，直接视为就绪。
-        if not bool(self._food_cfg.get("auto_food_enabled", False)):
+        # 2026-12-20 拆分双开关：只有自动进食开启时才检查/装备副手；
+        # 关闭自动补猪排但开启自动进食时，仍会从背包拿猪排装备并吃掉，但绝不传送去仓库。
+        auto_eat = self._auto_eat_enabled()
+        auto_restock = self._auto_food_restock_enabled()
+        if not auto_eat and not auto_restock:
             return True
 
         # 检查副手是否已有食物（slot 40 = 归一化后副手；type 已归一化为 name 无前缀）
@@ -3343,7 +3380,10 @@ class BotRuntime:
         except Exception:
             pass
 
-        # 背包也没有 → 食物补货
+        # 背包也没有 → 仅在开启「自动补猪排」时才传送去仓库取货
+        if not auto_restock:
+            logger.debug("[%s] 背包无 %s 且已关闭自动补猪排，跳过仓库补货", self.bot_id, food_item)
+            return False
         logger.info("[%s] 猪排不足，开始食物补货...", self.bot_id)
         if await self._do_food_restock():
             return await self._ensure_food_offhand()  # 递归一次（补货后再次装备）
@@ -3358,7 +3398,7 @@ class BotRuntime:
         """
         self.progress.state = "restocking"
         # 自动补猪排独立开关：关闭 → 不执行食物补货（不前往猪排仓库）。
-        if not bool(self._food_cfg.get("auto_food_enabled", False)):
+        if not self._auto_food_restock_enabled():
             self.progress.state = "placing"
             return False
         food_item = self._food_cfg.get("item_id", "minecraft:cooked_porkchop")
@@ -3524,9 +3564,11 @@ class BotRuntime:
                     food = 20.0 if f_raw is None else float(f_raw)
                     if health <= 0:
                         continue
+                    await self._refresh_food_cfg()
                     threshold_food = int(self._food_cfg.get("eat_threshold_food", 15))
                     threshold_health = int(self._food_cfg.get("eat_threshold_health", 15))
-                    auto_food = bool(self._food_cfg.get("auto_food_enabled", False))
+                    auto_eat = self._auto_eat_enabled()
+                    auto_restock = self._auto_food_restock_enabled()
 
                     # 睡觉中 / 睡觉请求排队 / 正在补货 → 让位
                     if self._sleeping or self._sleep_req.is_set() or self._restock_lock.locked():
@@ -3554,7 +3596,7 @@ class BotRuntime:
                         continue
                     self._last_health = health
 
-                    if auto_food and (food < threshold_food or health < threshold_health):
+                    if auto_eat and (food < threshold_food or health < threshold_health):
                         if time.monotonic() < self._food_restock_cooldown_until:
                             continue
                         self._activity("info", f"饱食度 {food}/血量 {health} 低，准备进食")
@@ -3562,12 +3604,15 @@ class BotRuntime:
                         try:
                             has_food = await self._ensure_food_offhand()
                             if not has_food:
-                                self._food_restock_cooldown_until = (
-                                    time.monotonic() + self._food_restock_cooldown_s)
-                                logger.warning("[%s] 食物不足且补货失败（food=%s, health=%s），"
-                                               "进入 %ds 冷却",
-                                               self.bot_id, food, health,
-                                               int(self._food_restock_cooldown_s))
+                                # 已关闭自动补猪排时，短冷却 30s 以便玩家手动塞猪排后快速吃到
+                                cd = self._food_restock_cooldown_s if auto_restock else min(self._food_restock_cooldown_s, 30.0)
+                                self._food_restock_cooldown_until = time.monotonic() + cd
+                                logger.warning(
+                                    "[%s] %s（food=%s, health=%s），进入 %ds 冷却",
+                                    self.bot_id,
+                                    "食物不足且补货失败" if auto_restock else "背包无食物（已关闭自动补猪排）",
+                                    food, health, int(cd),
+                                )
                                 continue
                             try:
                                 r = await self.mcp.consume_offhand()
