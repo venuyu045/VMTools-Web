@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与网站 frontend/src/styles/variables.css 的亮色主题同源 -->
+    <color name="vm_bg_page">#ECE9E0</color>
+    <color name="vm_bg_card">#F5F3EC</color>
+    <color name="vm_bg_elevated">#FBF9F4</color>
+    <color name="vm_text_primary">#141413</color>
+    <color name="vm_text_secondary">#6B6860</color>
+    <color name="vm_text_muted">#8A877D</color>
+    <color name="vm_accent">#D97757</color>
+    <color name="vm_accent_soft">#F2DFD5</color>
+    <color name="vm_border">#D8D5CC</color>
+    <color name="vm_success">#4A7C59</color>
+    <color name="vm_success_bg">#E8EFE4</color>
+    <color name="vm_warning">#9A6B1F</color>
+    <color name="vm_warning_bg">#F5EDE2</color>
+    <color name="vm_danger">#C0453A</color>
+    <color name="vm_danger_bg">#F9E8E6</color>
+</resources>

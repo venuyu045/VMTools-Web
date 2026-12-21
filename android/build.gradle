@@ -1,0 +1,4 @@
+// VMTools 安卓 APP · 初版样品（仅演示 UI；不接后端）
+plugins {
+    id 'com.android.application' version '8.1.4' apply false
+}
