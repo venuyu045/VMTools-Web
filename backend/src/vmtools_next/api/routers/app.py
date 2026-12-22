@@ -1,6 +1,7 @@
-"""安卓 APP 第一版（v0.1.0）只读 BFF 聚合接口。
+"""安卓 APP 只读 BFF 聚合接口（v0.1.0 起，v0.2.0 增补）。
 
 契约见：_work/android_app_discussion_2026-12-21/09-安卓APP第一版-实施方案-2026-12-22.md §1
+        _work/android_app_discussion_2026-12-21/14-安卓APP第二版-需求审视与实施方案-2026-12-22.md §2
 
 设计约束（逐条照做）：
 - 全部端点 ``Depends(require_admin)``（admin / site_admin 可访问）。
@@ -12,21 +13,33 @@
 - GET /api/app/home/summary                          主页一屏
 - GET /api/app/mf-bots                               MF Bot 管理（mineflayer 引擎）
 - GET /api/app/mcc-instances                         MCC 管理（mcc 引擎，同结构）
+- GET /api/app/mf-bots/{instance_id}                 单实例详情
+- GET /api/app/mcc-instances/{instance_id}           单实例详情
+- GET /api/app/mf-bots/{instance_id}/avatar          皮肤站头像（64×64 PNG）
+- GET /api/app/mcc-instances/{instance_id}/avatar    皮肤站头像（64×64 PNG）
 - GET /api/app/map-art/tasks                         地图画任务列表（≤20 条）
 - GET /api/app/map-art/tasks/{task_id}/summary       地图画建造屏
 - GET /api/app/map-art/tasks/{task_id}/preview       2D 本地预览（降采样 + runs）
+- GET /api/app/map-art/tasks/{task_id}/logs          地图画实时日志（最近 N 条）
+- GET /api/app/map-art/tasks/{task_id}/bots/inventory 地图画 Bot 背包快照
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import inspect
 import json
 import logging
 import math
+import struct
+import threading
 import time
+import urllib.request
+import zlib
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -40,7 +53,7 @@ from vmtools_next.data.models.build_map_art import (
 )
 from vmtools_next.data.models.dispatch import DispatchTaskQueue
 from vmtools_next.data.models.logistics import MccBotModel
-from vmtools_next.data.models.mcc_remote import MccInstanceModel
+from vmtools_next.data.models.mcc_remote import MccAccountProfileModel, MccInstanceModel
 from vmtools_next.data.models.warehouse import WarehouseModel
 
 logger = logging.getLogger("vmtools.app_api")
@@ -58,6 +71,137 @@ _PREVIEW_CACHE: dict[str, tuple[tuple, dict]] = {}
 # 超过 App 8s 超时）。加 30s TTL 缓存，避免每次 5s 轮询/页面进入都全表聚合。
 _MATERIAL_PLACED_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
 _MATERIAL_PLACED_CACHE_TTL = 30.0
+
+
+# ──────────────────────────────────────────────
+# Minecraft 方块真实色板 —— 2026-12-22 v0.2.0 从
+# frontend/src/components/build/MapProgressCanvas.vue 的
+# CONCRETE_COLORS / WOOL_COLORS / TERRACOTTA_COLORS /
+# CONCRETE_POWDER_COLORS / COMMON_BLOCK_COLORS 逐项移植。
+# 生产 map_art_materials.color_hex 16 行全是空串 → 原本只剩灰度哈希，
+# App 预览「黑白」的根因。下面 _block_color_hex() 是 web defaultBlockColor 的 Python 版。
+# ──────────────────────────────────────────────
+
+_CONCRETE_COLORS: dict[str, tuple[int, int, int]] = {
+    "white": (207, 213, 214), "light_gray": (125, 125, 115), "gray": (54, 57, 61), "black": (8, 10, 15),
+    "brown": (96, 59, 31), "red": (142, 32, 32), "orange": (224, 97, 0), "yellow": (240, 175, 21),
+    "lime": (94, 168, 24), "green": (73, 91, 36), "cyan": (21, 119, 136), "light_blue": (35, 137, 198),
+    "blue": (44, 46, 143), "purple": (100, 31, 156), "magenta": (169, 48, 159), "pink": (213, 101, 142),
+}
+
+_WOOL_COLORS: dict[str, tuple[int, int, int]] = {
+    "white": (233, 236, 236), "light_gray": (142, 142, 134), "gray": (62, 68, 71), "black": (20, 21, 25),
+    "brown": (114, 71, 40), "red": (160, 39, 34), "orange": (240, 118, 19), "yellow": (248, 197, 39),
+    "lime": (112, 185, 25), "green": (84, 109, 27), "cyan": (21, 137, 145), "light_blue": (58, 175, 217),
+    "blue": (53, 57, 157), "purple": (121, 42, 172), "magenta": (189, 68, 179), "pink": (237, 141, 172),
+}
+
+_TERRACOTTA_COLORS: dict[str, tuple[int, int, int]] = {
+    "white": (209, 178, 161), "light_gray": (135, 106, 97), "gray": (57, 42, 35), "black": (37, 22, 16),
+    "brown": (77, 51, 35), "red": (143, 61, 46), "orange": (161, 83, 37), "yellow": (186, 133, 35),
+    "lime": (103, 117, 52), "green": (76, 83, 42), "cyan": (86, 91, 91), "light_blue": (113, 108, 137),
+    "blue": (74, 59, 91), "purple": (118, 70, 86), "magenta": (149, 88, 108), "pink": (161, 78, 78),
+}
+
+_CONCRETE_POWDER_COLORS: dict[str, tuple[int, int, int]] = {
+    "white": (225, 227, 227), "light_gray": (154, 154, 148), "gray": (76, 81, 84), "black": (25, 26, 31),
+    "brown": (125, 84, 53), "red": (168, 54, 50), "orange": (227, 131, 31), "yellow": (232, 199, 54),
+    "lime": (125, 189, 41), "green": (97, 119, 44), "cyan": (36, 147, 157), "light_blue": (74, 180, 213),
+    "blue": (70, 73, 166), "purple": (131, 55, 177), "magenta": (192, 83, 184), "pink": (228, 153, 181),
+}
+
+_COMMON_BLOCK_COLORS: dict[str, tuple[int, int, int]] = {
+    "stone": (125, 125, 125), "smooth_stone": (158, 158, 158), "cobblestone": (122, 122, 122),
+    "mossy_cobblestone": (110, 118, 94), "stone_bricks": (122, 121, 122), "andesite": (136, 136, 136),
+    "diorite": (188, 188, 188), "granite": (149, 103, 85), "deepslate": (80, 80, 83),
+    "cobbled_deepslate": (77, 77, 80), "blackstone": (42, 35, 40), "polished_blackstone": (53, 48, 56),
+    "basalt": (73, 72, 77), "tuff": (108, 109, 102), "calcite": (223, 224, 220), "obsidian": (15, 10, 24),
+    "crying_obsidian": (32, 10, 60), "bedrock": (85, 85, 85), "dirt": (134, 96, 67),
+    "coarse_dirt": (119, 85, 59), "grass_block": (121, 192, 90), "podzol": (122, 87, 57),
+    "mycelium": (111, 98, 101), "mud": (60, 57, 60), "packed_mud": (142, 106, 79), "mud_bricks": (137, 103, 79),
+    "sand": (219, 207, 163), "sandstone": (216, 203, 155), "red_sand": (190, 102, 33),
+    "red_sandstone": (186, 99, 29), "gravel": (131, 127, 126), "clay": (160, 166, 179),
+    "terracotta": (152, 94, 67), "bricks": (150, 97, 83), "netherrack": (97, 38, 38),
+    "nether_bricks": (44, 21, 26), "nether_wart_block": (114, 2, 2), "warped_wart_block": (22, 119, 121),
+    "soul_sand": (81, 62, 50), "soul_soil": (75, 57, 46), "magma_block": (142, 63, 31),
+    "glowstone": (171, 131, 84), "sea_lantern": (172, 199, 190), "end_stone": (219, 222, 158),
+    "purpur_block": (169, 125, 169), "quartz_block": (235, 229, 222), "smooth_quartz": (235, 229, 222),
+    "snow_block": (249, 254, 254), "snow": (249, 254, 254), "ice": (145, 183, 253),
+    "packed_ice": (141, 180, 250), "blue_ice": (116, 167, 253), "glass": (175, 213, 220),
+    "iron_block": (220, 220, 220), "gold_block": (246, 208, 61), "diamond_block": (98, 237, 228),
+    "emerald_block": (42, 203, 87), "lapis_block": (30, 67, 140), "redstone_block": (175, 24, 5),
+    "coal_block": (16, 15, 15), "copper_block": (192, 107, 79), "amethyst_block": (133, 97, 191),
+    "prismarine": (99, 156, 151), "prismarine_bricks": (99, 171, 158), "dark_prismarine": (51, 91, 75),
+    "slime_block": (111, 192, 91), "honey_block": (251, 185, 52), "sponge": (195, 192, 74),
+    "hay_block": (166, 136, 38), "melon": (111, 145, 30), "pumpkin": (198, 118, 24), "moss_block": (89, 109, 45),
+    "sculk": (12, 29, 36), "bone_block": (229, 225, 207), "oak_planks": (162, 130, 78),
+    "spruce_planks": (114, 84, 48), "birch_planks": (192, 175, 121), "jungle_planks": (160, 115, 80),
+    "acacia_planks": (168, 90, 50), "dark_oak_planks": (66, 43, 20), "mangrove_planks": (117, 54, 48),
+    "cherry_planks": (226, 178, 172), "bamboo_planks": (193, 173, 80), "crimson_planks": (101, 48, 70),
+    "warped_planks": (43, 104, 99), "pale_oak_planks": (227, 217, 212), "ochre_froglight": (250, 245, 206),
+    "verdant_froglight": (216, 245, 206), "pearlescent_froglight": (245, 216, 232),
+}
+
+# 与前端 MapProgressCanvas.vue 同名导出（便于对照 / 单测引用）
+CONCRETE_COLORS = _CONCRETE_COLORS
+WOOL_COLORS = _WOOL_COLORS
+TERRACOTTA_COLORS = _TERRACOTTA_COLORS
+CONCRETE_POWDER_COLORS = _CONCRETE_POWDER_COLORS
+COMMON_BLOCK_COLORS = _COMMON_BLOCK_COLORS
+
+# JS defaultBlockColor 的 colorOrder（light_gray / light_blue 必须在 gray / blue 前）
+_BLOCK_COLOR_ORDER = (
+    "light_gray", "light_blue",
+    "white", "gray", "black", "brown", "red", "orange", "yellow",
+    "lime", "green", "cyan", "blue", "purple", "magenta", "pink",
+)
+
+
+def _rgb_hex(rgb: tuple[int, int, int]) -> str:
+    """(r, g, b) → #RRGGBB 大写（非法 → 空串）。"""
+    try:
+        return f"#{int(rgb[0]):02X}{int(rgb[1]):02X}{int(rgb[2]):02X}"
+    except Exception:
+        return ""
+
+
+def _block_color_hex(item_id: Any) -> str:
+    """方块 ID → Minecraft 真实色板 #RRGGBB 大写；未知 → 空串。
+
+    对齐 frontend MapProgressCanvas.vue::defaultBlockColor()：
+    - 接受 ``minecraft:`` 前缀（大小写）、``[state]`` 后缀；
+    - 先查 COMMON_BLOCK_COLORS，再按 ``<color>_<suffix>`` 匹配 16 色系列。
+    """
+    try:
+        clean = str(item_id or "").split("[")[0].strip().lower()
+        if clean.startswith("minecraft:"):
+            clean = clean[len("minecraft:"):]
+        if not clean:
+            return ""
+        rgb = _COMMON_BLOCK_COLORS.get(clean)
+        if rgb is not None:
+            return _rgb_hex(rgb)
+        for color in _BLOCK_COLOR_ORDER:
+            prefix = color + "_"
+            if not clean.startswith(prefix):
+                continue
+            suffix = clean[len(prefix):]
+            if suffix == "concrete":
+                rgb = _CONCRETE_COLORS[color]
+            elif suffix == "concrete_powder":
+                rgb = _CONCRETE_POWDER_COLORS[color]
+            elif suffix in ("wool", "carpet"):
+                rgb = _WOOL_COLORS[color]
+            elif suffix in ("terracotta", "glazed_terracotta"):
+                rgb = _TERRACOTTA_COLORS[color]
+            elif suffix in ("stained_glass", "stained_glass_pane", "shulker_box", "bed", "candle"):
+                rgb = _WOOL_COLORS[color]
+            else:
+                rgb = _CONCRETE_COLORS[color]
+            return _rgb_hex(rgb)
+    except Exception:
+        pass
+    return ""
 
 
 # ──────────────────────────────────────────────
@@ -108,13 +252,18 @@ def _percent(placed: Any, total: Any) -> float:
 
 
 def _eta_seconds(placed: Any, total: Any, rate: Any) -> int:
-    """eta_seconds = int((total - placed) / rate)，rate>0 时才算；否则 0。"""
+    """eta_seconds = int((total - placed) * 60 / rate)。
+
+    2026-12-22 v0.2.0 修复（C2）：``rate`` 的单位是 **块/分钟**（web 与
+    ``live_progress()['net_rate']`` 同口径），旧实现 ``remain / rate`` 把
+    块/分钟当块/秒，ETA 少算 60 倍 → 改为 ``remain * 60 / rate``。
+    """
     try:
         r = float(rate or 0)
         if r <= 0:
             return 0
         remain = max(0, int(total or 0) - int(placed or 0))
-        return int(remain / r)
+        return int(remain * 60 / r)
     except Exception:
         return 0
 
@@ -170,6 +319,59 @@ def _live_rate(lp: dict) -> float:
     """live_progress 的 rate / net_rate，无则 0。"""
     value = _first_present(lp, ("rate", "net_rate"))
     return _as_float(value, 0.0)
+
+
+def _eta_seconds_with_live(lp: dict, placed: Any, total: Any, rate: Any) -> int:
+    """summary 的 eta_seconds：优先 live_progress 的 ``eta_sec``，否则按块/分钟算。"""
+    try:
+        raw = lp.get("eta_sec") if isinstance(lp, dict) else None
+        if raw is not None:
+            return max(0, int(float(raw)))
+    except Exception:
+        pass
+    return _eta_seconds(placed, total, rate)
+
+
+def _summary_elapsed_seconds(task: Any, lp: dict) -> float:
+    """已耗时（秒）：优先 lp['elapsed_sec']；否则 started_at → completed_at/now；无 → 0。"""
+    raw = _first_present(lp, ("elapsed_sec", "elapsed_seconds")) if isinstance(lp, dict) else None
+    if raw is not None:
+        return max(0.0, _as_float(raw, 0.0))
+    started = getattr(task, "started_at", None)
+    if not isinstance(started, datetime):
+        return 0.0
+    try:
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        end = getattr(task, "completed_at", None)
+        if not isinstance(end, datetime):
+            end = datetime.now(timezone.utc)
+        elif end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        return round(max(0.0, (end - started).total_seconds()), 1)
+    except Exception:
+        return 0.0
+
+
+def _can_restart_status(status: Any, placed: Any, total: Any) -> bool:
+    """能否「重新开始」（与 web MapArtBuildView canRestart 同口径）。"""
+    s = str(status or "").lower()
+    if s in ("failed", "cancelled"):
+        return True
+    if s == "completed":
+        return _as_int(placed) < _as_int(total)
+    return False
+
+
+def _summary_net_eta_seconds(lp: dict, placed: Any, total: Any, avg_rate: Any) -> int:
+    """净剩余时间（秒）：优先 lp['net_eta']；否则按 avg_rate 算；无 → 0。"""
+    try:
+        raw = lp.get("net_eta") if isinstance(lp, dict) else None
+        if raw is not None:
+            return max(0, int(float(raw)))
+    except Exception:
+        pass
+    return _eta_seconds(placed, total, avg_rate)
 
 
 def _blank_dicts_guard(value: Any) -> list:
@@ -321,7 +523,7 @@ def _current_task_payload(db: Session) -> Optional[dict]:
             "placed": placed,
             "total": total,
             "rate": rate,
-            "eta_seconds": _eta_seconds(placed, total, rate),
+            "eta_seconds": _eta_seconds_with_live(lp, placed, total, rate),
             "size_x": _as_int(task.projection_size_x),
             "size_z": _as_int(task.projection_size_z),
             "bot_name": _first_bot_name_for_task(db, task.task_id, lp),
@@ -512,6 +714,29 @@ def _instance_task_for_bot(task_map: dict, instance: MccInstanceModel) -> Option
     return None
 
 
+def _snapshot_inventory_items(snapshot: Optional[dict]) -> list[dict]:
+    """快照 inventory → 只含 {item,count} 两项的列表（多余字段绝不出）。"""
+    if not isinstance(snapshot, dict):
+        return []
+    raw = snapshot.get("inventory")
+    if isinstance(raw, dict):
+        raw = [{"item": k, "count": v} for k, v in raw.items()]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict] = []
+    for it in raw:
+        try:
+            if not isinstance(it, dict):
+                continue
+            name = it.get("item") or it.get("name") or it.get("type") or it.get("id") or ""
+            count = _as_int(it.get("count", it.get("amount", 0)), 0)
+            if name and count > 0:
+                out.append({"item": str(name), "count": count})
+        except Exception:
+            continue
+    return out
+
+
 def _instance_item(
     instance: MccInstanceModel,
     snapshot: Optional[dict],
@@ -558,6 +783,12 @@ def _instance_item(
     port = instance.mc_server_port if instance.mc_server_port is not None else 25565
     server = f"{host}:{port}" if host else ""
 
+    snap_dict = snapshot if isinstance(snapshot, dict) else {}
+    try:
+        pid_val = int(instance.pid) if instance.pid is not None else None
+    except Exception:
+        pid_val = None
+
     return {
         "instance_id": instance.instance_id,
         "slug": instance.slug or "",
@@ -575,6 +806,16 @@ def _instance_item(
         "food": food,
         "position": position,
         "latency_ms": snapshot.get("latency_ms") if isinstance(snapshot, dict) else None,
+        # ── v0.2.0 新增（只增不改既有字段） ──
+        "auto_reconnect": bool(getattr(instance, "auto_reconnect", False)),
+        "action": str(snap_dict.get("action") or ""),
+        "dimension": str(snap_dict.get("dimension") or ""),
+        "region_label": str(snap_dict.get("region_label") or ""),
+        "inventory_items": _snapshot_inventory_items(snapshot),
+        "last_started_at": _iso(getattr(instance, "last_started_at", None)),
+        "last_stopped_at": _iso(getattr(instance, "last_stopped_at", None)),
+        "last_heartbeat_at": _iso(getattr(instance, "last_heartbeat_at", None)),
+        "pid": pid_val,
     }
 
 
@@ -636,6 +877,524 @@ def get_mf_bots(db: Session = Depends(get_db), _user=Depends(require_admin)):
 def get_mcc_instances(db: Session = Depends(get_db), _user=Depends(require_admin)):
     """MCC 管理：只列 bot_engine == mcc 的实例（与 mf-bots 同结构）。"""
     return _instance_list_response(db, "mcc")
+
+
+def _instance_detail_response(db: Session, engine: str, instance_id: str) -> dict:
+    """单实例详情：复用列表响应后按 instance_id 过滤；找不到 → 404。"""
+    data = _instance_list_response(db, engine)
+    for item in data.get("items", []):
+        try:
+            if str(item.get("instance_id") or "") == str(instance_id):
+                return item
+        except Exception:
+            continue
+    raise HTTPException(status_code=404, detail="实例不存在")
+
+
+@router.get("/mf-bots/{instance_id}")
+def get_mf_bot_detail(
+    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """MF Bot 单实例详情（结构同列表 item）。"""
+    return _instance_detail_response(db, "mineflayer", instance_id)
+
+
+@router.get("/mcc-instances/{instance_id}")
+def get_mcc_instance_detail(
+    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """MCC 单实例详情（结构同列表 item）。"""
+    return _instance_detail_response(db, "mcc", instance_id)
+
+
+# ──────────────────────────────────────────────
+# 1.2b GET /api/app/{mf-bots|mcc-instances}/{instance_id}/avatar — 皮肤站头像（v0.2.0）
+# ──────────────────────────────────────────────
+
+_AVATAR_CACHE: dict[str, tuple[float, Optional[bytes]]] = {}
+_AVATAR_CACHE_TTL = 3600.0
+_AVATAR_NEGATIVE_TTL = 60.0
+_AVATAR_LOCK = threading.Lock()
+_AVATAR_TIMEOUT = 10.0
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_AVATAR_USER_AGENT = "Mozilla/5.0"
+
+
+def clear_avatar_cache() -> None:
+    """清空头像缓存（测试用）。"""
+    try:
+        with _AVATAR_LOCK:
+            _AVATAR_CACHE.clear()
+    except Exception:
+        pass
+
+
+def _avatar_cache_get(instance_id: str) -> tuple[bool, Optional[bytes]]:
+    """→ (是否命中, 命中值)；命中值 None 表示负缓存命中（失败尚未过期）。"""
+    now = time.time()
+    try:
+        with _AVATAR_LOCK:
+            hit = _AVATAR_CACHE.get(str(instance_id))
+            if hit is None:
+                return False, None
+            if hit[0] > now:
+                return True, hit[1]
+            _AVATAR_CACHE.pop(str(instance_id), None)
+    except Exception:
+        pass
+    return False, None
+
+
+def _avatar_cache_set(instance_id: str, data: Optional[bytes]) -> None:
+    ttl = _AVATAR_CACHE_TTL if data else _AVATAR_NEGATIVE_TTL
+    try:
+        with _AVATAR_LOCK:
+            _AVATAR_CACHE[str(instance_id)] = (time.time() + ttl, data)
+    except Exception:
+        pass
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + tag
+        + data
+        + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    )
+
+
+def _encode_png_rgba(width: int, height: int, rgbs: bytes | bytearray) -> bytes:
+    """RGBA 像素（width*height*4）→ 标准 PNG 字节（filter 0，zlib 压缩）。"""
+    w = int(width)
+    h = int(height)
+    raw = bytearray()
+    stride = w * 4
+    for y in range(h):
+        raw.append(0)  # filter type 0 (None)
+        raw.extend(rgbs[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    """PNG Paeth 预测（RFC 2083）。"""
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgba(png: bytes) -> tuple[int, int, bytes]:
+    """纯标准库解 PNG（8bit、非隔行的 0/2/3/4/6 色彩类型）→ (w, h, RGBA bytes)。
+
+    只用于头像裁剪，不做完整校验；任何不支持/损坏的输入直接抛 ValueError。
+    """
+    if not isinstance(png, (bytes, bytearray)) or png[:8] != _PNG_SIGNATURE:
+        raise ValueError("不是 PNG")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat = bytearray()
+    palette = b""
+    trns = b""
+    while pos + 8 <= len(png):
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        ctype = png[pos + 4:pos + 8]
+        cdata = png[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            if len(cdata) < 13:
+                raise ValueError("IHDR 太短")
+            width, height, bit_depth, color_type, _comp, _flt, interlace = struct.unpack(
+                ">IIBBBBB", cdata[:13]
+            )
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"PLTE":
+            palette = cdata
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IEND":
+            break
+    if not width or not height or color_type is None or bit_depth is None:
+        raise ValueError("缺 IHDR")
+    if bit_depth != 8 or interlace != 0:
+        raise ValueError("仅支持 8bit 非隔行 PNG")
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if channels is None:
+        raise ValueError("不支持的色彩类型")
+    stride = width * channels
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) < (stride + 1) * height:
+        raise ValueError("IDAT 长度不足")
+
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    off = 0
+    for _y in range(height):
+        ft = raw[off]
+        off += 1
+        cur = bytearray(raw[off:off + stride])
+        off += stride
+        if ft == 1:
+            for x in range(channels, stride):
+                cur[x] = (cur[x] + cur[x - channels]) & 0xFF
+        elif ft == 2:
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif ft == 3:
+            for x in range(stride):
+                left = cur[x - channels] if x >= channels else 0
+                cur[x] = (cur[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif ft == 4:
+            for x in range(stride):
+                left = cur[x - channels] if x >= channels else 0
+                up = prev[x]
+                ul = prev[x - channels] if x >= channels else 0
+                cur[x] = (cur[x] + _paeth(left, up, ul)) & 0xFF
+        elif ft != 0:
+            raise ValueError("未知 PNG filter")
+        rows.append(cur)
+        prev = cur
+
+    out = bytearray(width * height * 4)
+    for y in range(height):
+        row = rows[y]
+        for x in range(width):
+            di = (y * width + x) * 4
+            if color_type == 6:
+                out[di:di + 4] = row[x * 4:x * 4 + 4]
+            elif color_type == 2:
+                out[di] = row[x * 3]
+                out[di + 1] = row[x * 3 + 1]
+                out[di + 2] = row[x * 3 + 2]
+                out[di + 3] = 255
+            elif color_type == 0:
+                v = row[x]
+                out[di] = out[di + 1] = out[di + 2] = v
+                out[di + 3] = 255
+            elif color_type == 4:
+                v = row[x * 2]
+                out[di] = out[di + 1] = out[di + 2] = v
+                out[di + 3] = row[x * 2 + 1]
+            elif color_type == 3:
+                idx = row[x] * 3
+                out[di] = palette[idx] if idx + 2 < len(palette) else 0
+                out[di + 1] = palette[idx + 1] if idx + 1 < len(palette) else 0
+                out[di + 2] = palette[idx + 2] if idx + 2 < len(palette) else 0
+                out[di + 3] = trns[row[x]] if row[x] < len(trns) else 255
+    return width, height, bytes(out)
+
+
+def _avatar_from_skin_png(skin_png: bytes) -> bytes:
+    """皮肤 PNG → 头部正面 8×8 (x=8..15, y=8..15) 裁出并放大 8 倍到 64×64 PNG。"""
+    w, h, pixels = _decode_png_rgba(skin_png)
+    if w < 16 or h < 16:
+        raise ValueError("皮肤图太小")
+    out = bytearray(64 * 64 * 4)
+    for dy in range(64):
+        sy = 8 + dy // 8
+        for dx in range(64):
+            sx = 8 + dx // 8
+            si = (sy * w + sx) * 4
+            di = (dy * 64 + dx) * 4
+            out[di:di + 4] = pixels[si:si + 4]
+    return _encode_png_rgba(64, 64, out)
+
+
+def _avatar_auth_base(profile: MccAccountProfileModel) -> str:
+    """拼 Yggdrasil API base：auth_server_url + auth_api_path（与 mineflayer 启动逻辑一致）。"""
+    try:
+        base = str(getattr(profile, "auth_server_url", "") or "").strip().rstrip("/")
+        api_path = str(getattr(profile, "auth_api_path", "") or "").strip()
+        if api_path and base and not base.endswith(api_path.rstrip("/")):
+            base = base + "/" + api_path.strip("/")
+        if not base:
+            try:
+                from vmtools_next.config import get_config
+
+                base = str(getattr(get_config().mineflayer, "yggdrasil_auth_server_url", "") or "").strip().rstrip("/")
+            except Exception:
+                base = ""
+        return base.rstrip("/")
+    except Exception:
+        return ""
+
+
+def _avatar_http_json(url: str, payload: Optional[dict] = None) -> dict:
+    """带 User-Agent: Mozilla/5.0 的 JSON 请求（皮肤站无 UA 会被 403）。"""
+    headers = {
+        "User-Agent": _AVATAR_USER_AGENT,
+        "Accept": "application/json",
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    else:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=_AVATAR_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _avatar_fetch_by_profile_id(base: str, prof_id: str) -> Optional[bytes]:
+    """Yggdrasil profile uuid → sessionserver 的 textures.SKIN.url → 下载皮肤 → 裁头像。
+
+    2026-12-22 修复（v0.2.0 热修）：原 `_avatar_fetch_for_profile` 用账号密码
+    **authserver/authenticate**，会把在线 mineflayer bot 的旧 accessToken 顶掉 →
+    实测 mf-001 在 health check 被断开。现改为：在线 bot 的玩家名直接读
+    `MineflayerBridgeClient.username`（bot_ready 事件带 `username`）→
+    `POST {base}/api/profiles/minecraft [name]`（公开、**无登录**）→ uuid → 本函数取皮肤。
+    """
+    try:
+        session = _avatar_http_json(f"{base}/sessionserver/session/minecraft/profile/{prof_id}")
+        props = session.get("properties") if isinstance(session, dict) else None
+        skin_url = ""
+        if isinstance(props, list):
+            for p in props:
+                try:
+                    if not isinstance(p, dict) or str(p.get("name") or "") != "textures":
+                        continue
+                    value = str(p.get("value") or "")
+                    if not value:
+                        continue
+                    value += "=" * (-len(value) % 4)
+                    decoded = json.loads(base64.b64decode(value).decode("utf-8"))
+                    skin_url = str(
+                        ((decoded.get("textures") or {}).get("SKIN") or {}).get("url") or ""
+                    )
+                    if skin_url:
+                        break
+                except Exception:
+                    continue
+        if not skin_url:
+            return None
+        req = urllib.request.Request(skin_url, headers={"User-Agent": _AVATAR_USER_AGENT})
+        with urllib.request.urlopen(req, timeout=_AVATAR_TIMEOUT) as resp:
+            skin_png = resp.read()
+        return _avatar_from_skin_png(skin_png)
+    except Exception:
+        return None
+
+
+def _avatar_fetch_by_name(name: str, base: str) -> Optional[bytes]:
+    """玩家名 → 公开的 profiles/minecraft 查询 uuid（**不发账号密码，不冲突在线会话**）→ 头像。"""
+    try:
+        name = str(name or "").strip()
+        if not name or not base:
+            return None
+        arr = _avatar_http_json(f"{base}/api/profiles/minecraft", [name])
+        if not isinstance(arr, list) or not arr:
+            return None
+        first = arr[0] if isinstance(arr[0], dict) else {}
+        prof_id = str(first.get("id") or "").strip()
+        if not prof_id:
+            return None
+        return _avatar_fetch_by_profile_id(base, prof_id)
+    except Exception:
+        return None
+
+
+def _mineflayer_live_username(instance: Any) -> str:
+    """在线 mineflayer 的玩家名（MineflayerBridgeClient.username，bot_ready 事件写入）。
+
+    2026-12-22 修复：**只要该实例的 WS client 在线，就必须走这个名字走公开查询**，
+    绝不能走 authserver/authenticate（会顶掉在线 bot 的 accessToken → 踢下线）。
+    """
+    try:
+        from vmtools_next.main import get_pool_for_engine
+
+        pool = get_pool_for_engine("mineflayer")
+        if pool is None:
+            return ""
+        for key in (getattr(instance, "bot_id", None), getattr(instance, "slug", None)):
+            if not key:
+                continue
+            client = pool.get_client(str(key))
+            if client is not None and getattr(client, "is_connected", False):
+                name = getattr(client, "username", None)
+                if name:
+                    return str(name)
+    except Exception:
+        pass
+    return ""
+
+
+def _avatar_fetch_for_profile(profile: MccAccountProfileModel, instance_id: str) -> Optional[bytes]:
+    """按 Yggdrasil 流程取皮肤并裁头像；任何失败 → None（不抛、不打印敏感信息）。
+
+    ⚠️ 只在实例**未运行**（无在线会话）时调用——authserver/authenticate 会发新
+    accessToken 并顶掉在线 bot 的旧 token（实测 mf-001 health check 被断开）。
+    在线实例走 `_mineflayer_live_username` + `_avatar_fetch_by_name` 的公开路径。
+    """
+    try:
+        username = str(getattr(profile, "username", "") or "").strip()
+        secret = getattr(profile, "password_secret", None)
+        if not username or not secret:
+            return None
+        if str(getattr(profile, "auth_type", "") or "").lower() != "yggdrasil":
+            return None
+        from vmtools_next.core.mcc_security import reveal_secret
+
+        password = reveal_secret(secret) or ""
+        if not password:
+            return None
+        base = _avatar_auth_base(profile)
+        if not base:
+            return None
+        body = {
+            "username": username,
+            "password": password,
+            "clientToken": hashlib.sha1(f"vmtools-avatar:{instance_id}".encode("utf-8")).hexdigest(),
+            "requestUser": True,
+            "agent": {"name": "Minecraft", "version": 1},
+        }
+        auth = _avatar_http_json(f"{base}/authserver/authenticate", body)
+        selected = auth.get("selectedProfile") if isinstance(auth, dict) else None
+        if not isinstance(selected, dict):
+            return None
+        prof_id = str(selected.get("id") or "").strip()
+        if not prof_id:
+            return None
+        return _avatar_fetch_by_profile_id(base, prof_id)
+    except Exception as exc:
+        logger.debug("avatar fetch failed for %s: %s", instance_id, type(exc).__name__)
+        return None
+
+
+def _avatar_for_instance(instance_id: str) -> Optional[bytes]:
+    """实例 → 64×64 头像 PNG（进程内缓存 TTL 1h；失败负缓存 60s）。失败 → None。"""
+    hit, data = _avatar_cache_get(instance_id)
+    if hit:
+        return data
+    data = None
+    try:
+        from vmtools_next.data.db import get_session_factory
+
+        SessionLocal = get_session_factory()
+        db = SessionLocal()
+        try:
+            inst = (
+                db.query(MccInstanceModel)
+                .filter(MccInstanceModel.instance_id == instance_id)
+                .first()
+            )
+            if inst is not None:
+                # 1) 在线 mineflayer：从 WS client 的 username 拿玩家名 → 公开 profiles 查询 → 皮肤（绝不再 authenticate）。
+                live_name = _mineflayer_live_username(inst)
+                if live_name:
+                    base = ""
+                    if getattr(inst, "account_profile_id", None):
+                        prof = (
+                            db.query(MccAccountProfileModel)
+                            .filter(MccAccountProfileModel.profile_id == inst.account_profile_id)
+                            .first()
+                        )
+                        if prof is not None:
+                            base = _avatar_auth_base(prof)
+                    if not base:
+                        try:
+                            from vmtools_next.config import get_config
+                            base = str(getattr(get_config().mineflayer, "yggdrasil_auth_server_url", "") or "")
+                        except Exception:
+                            base = ""
+                    data = _avatar_fetch_by_name(live_name, base)
+                # 2) 离线实例：可用 last_login_name 公开查（不登录）；没有则 auth 拿 profile name。
+                if data is None and getattr(inst, "account_profile_id", None):
+                    profile = (
+                        db.query(MccAccountProfileModel)
+                        .filter(MccAccountProfileModel.profile_id == inst.account_profile_id)
+                        .first()
+                    )
+                    if profile is not None:
+                        saved_name = str(getattr(profile, "last_login_name", "") or "").strip()
+                        base = _avatar_auth_base(profile)
+                        if saved_name:
+                            data = _avatar_fetch_by_name(saved_name, base)
+                        # 只有实例不在运行且无在线 WS client 才允许 auth（避免顶掉在线 bot）。
+                        if data is None and str(getattr(inst, "status", "") or "") != "running":
+                            data = _avatar_fetch_for_profile(profile, instance_id)
+                # 3) mcc 实例（无账号档案）：用 mc_username 当玩家名公开查（不登录，安全）。
+                if data is None and not getattr(inst, "account_profile_id", None):
+                    mc_name = str(getattr(inst, "mc_username", "") or "").strip()
+                    if mc_name and "@" not in mc_name:
+                        base = ""
+                        try:
+                            from vmtools_next.config import get_config
+                            base = str(getattr(get_config().mineflayer, "yggdrasil_auth_server_url", "") or "")
+                        except Exception:
+                            base = ""
+                        if not base:
+                            # 生产 config.mineflayer.yggdrasil_auth_server_url 为空串 → 从任一账号档案的
+                            # auth_server_url + auth_api_path 借 base（同一皮肤站）。
+                            try:
+                                any_prof = (
+                                    db.query(MccAccountProfileModel)
+                                    .filter(MccAccountProfileModel.auth_server_url != "")
+                                    .first()
+                                )
+                                if any_prof is not None:
+                                    base = _avatar_auth_base(any_prof)
+                            except Exception:
+                                base = ""
+                        data = _avatar_fetch_by_name(mc_name, base)
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.debug("avatar lookup failed for %s: %s", instance_id, type(exc).__name__)
+        data = None
+    _avatar_cache_set(instance_id, data)
+    return data
+
+
+def _avatar_response(db: Session, engine: str, instance_id: str):
+    """头像端点公共实现：实例存在性 → 取头像 → 200 image/png / 404 JSON。"""
+    try:
+        exists = (
+            db.query(MccInstanceModel)
+            .filter(
+                MccInstanceModel.instance_id == instance_id,
+                MccInstanceModel.deleted_at.is_(None),
+                MccInstanceModel.bot_engine == engine,
+            )
+            .first()
+        )
+    except Exception:
+        exists = None
+    if exists is None:
+        raise HTTPException(status_code=404, detail="实例不存在")
+    try:
+        data = _avatar_for_instance(instance_id)
+    except Exception:
+        data = None
+    if not data:
+        raise HTTPException(status_code=404, detail="头像不可用")
+    return Response(content=data, media_type="image/png")
+
+
+@router.get("/mf-bots/{instance_id}/avatar")
+def get_mf_bot_avatar(
+    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """MF Bot 皮肤站头像（64×64 PNG；失败 404，前端回退首字母）。"""
+    return _avatar_response(db, "mineflayer", instance_id)
+
+
+@router.get("/mcc-instances/{instance_id}/avatar")
+def get_mcc_instance_avatar(
+    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """MCC 实例皮肤站头像（64×64 PNG；失败 404，前端回退首字母）。"""
+    return _avatar_response(db, "mcc", instance_id)
 
 
 # ──────────────────────────────────────────────
@@ -909,7 +1668,7 @@ def _collect_summary_materials(db: Session, task_id: str) -> list[dict]:
                 "display_name": m.display_name or item_id,
                 "required": _as_int(m.required_count),
                 "placed": int(placed_map.get(base, m.placed_count or 0)),
-                "color_hex": m.color_hex or "",
+                "color_hex": _normalize_hex_color(m.color_hex) or _block_color_hex(item_id),
             }
         )
     return out
@@ -940,10 +1699,16 @@ def get_map_art_task_summary(
         if verified is None:
             verified = task.verified_blocks or 0
 
+        status_value = lp.get("status") or task.status or ""
+        elapsed_seconds = _summary_elapsed_seconds(task, lp)
+        avg_rate = round(placed / (elapsed_seconds / 60.0), 1) if elapsed_seconds > 0 else 0.0
+        net_rate = _live_rate(lp)
+        net_eta_seconds = _summary_net_eta_seconds(lp, placed, total, avg_rate)
+
         return {
             "task_id": task.task_id,
             "name": task.name or "",
-            "status": lp.get("status") or task.status or "",
+            "status": status_value,
             "build_mode": resolve_build_mode(task),
             "pause_reason": getattr(task, "pause_reason", None),
             "error_message": task.error_message or lp.get("error_message") or "",
@@ -952,7 +1717,15 @@ def get_map_art_task_summary(
             "total": total,
             "verified": _as_int(verified),
             "rate": rate,
-            "eta_seconds": _eta_seconds(placed, total, rate),
+            "eta_seconds": _eta_seconds_with_live(lp, placed, total, rate),
+            "rotation": _as_int(getattr(task, "rotation", 0)),
+            "elapsed_seconds": elapsed_seconds,
+            "avg_rate": avg_rate,
+            "net_rate": net_rate,
+            "net_eta_seconds": net_eta_seconds,
+            "started_at": _iso(getattr(task, "started_at", None)),
+            "completed_at": _iso(getattr(task, "completed_at", None)),
+            "can_restart": _can_restart_status(status_value, placed, total),
             "size": {
                 "x": _as_int(task.projection_size_x),
                 "z": _as_int(task.projection_size_z),
@@ -982,6 +1755,16 @@ def get_map_art_task_summary(
             "verified": _as_int(task.verified_blocks),
             "rate": 0.0,
             "eta_seconds": 0,
+            "rotation": _as_int(getattr(task, "rotation", 0)),
+            "elapsed_seconds": 0.0,
+            "avg_rate": 0.0,
+            "net_rate": 0.0,
+            "net_eta_seconds": 0,
+            "started_at": _iso(getattr(task, "started_at", None)),
+            "completed_at": _iso(getattr(task, "completed_at", None)),
+            "can_restart": _can_restart_status(
+                task.status or "", _as_int(task.placed_blocks), _as_int(task.total_blocks)
+            ),
             "size": {
                 "x": _as_int(task.projection_size_x),
                 "z": _as_int(task.projection_size_z),
@@ -1108,7 +1891,7 @@ def _build_preview_payload(db: Session, task: MapArtTask) -> dict:
     palette_map: dict[str, int] = {}
 
     def _pid_for(block_key: str) -> int:
-        color = color_map.get(block_key) or _gray_hash_color(block_key)
+        color = color_map.get(block_key) or _block_color_hex(block_key) or _gray_hash_color(block_key)
         pid = palette_map.get(color)
         if pid is None:
             pid = len(palette)
@@ -1198,3 +1981,139 @@ def get_map_art_task_preview(
     except Exception:
         pass
     return payload
+
+
+# ──────────────────────────────────────────────
+# 1.6 GET /api/app/map-art/tasks/{task_id}/logs — 地图画实时日志（v0.2.0）
+# ──────────────────────────────────────────────
+
+@router.get("/map-art/tasks/{task_id}/logs")
+def get_map_art_task_logs(
+    task_id: str, limit: int = 200, _user=Depends(require_admin)
+):
+    """任务活动日志（只读，最近 limit 条；无协调器 → 空数组，绝不 500）。
+
+    复用 build_map_art._coord_logs（新引擎 coord.activity.recent / 旧 _activity_log）。
+    字段严格白名单：bot_name / level / message / ts。
+    """
+    try:
+        limit_n = max(1, min(500, int(limit)))
+    except Exception:
+        limit_n = 200
+    try:
+        coord = resolve_coordinator(task_id)
+    except Exception:
+        coord = None
+    if coord is None:
+        return {"logs": [], "count": 0}
+    try:
+        from vmtools_next.api.routers.build_map_art import _coord_logs
+
+        raw = _coord_logs(coord, limit_n) or []
+        raw = list(raw)[-limit_n:]
+    except Exception:
+        raw = []
+    logs: list[dict] = []
+    for entry in raw:
+        try:
+            if not isinstance(entry, dict):
+                continue
+            logs.append(
+                {
+                    "bot_name": str(entry.get("bot_name") or entry.get("bot_id") or ""),
+                    "level": str(entry.get("level") or ""),
+                    "message": str(entry.get("message") or ""),
+                    "ts": str(entry.get("ts") or ""),
+                }
+            )
+        except Exception:
+            continue
+    return {"logs": logs, "count": len(logs)}
+
+
+# ──────────────────────────────────────────────
+# 1.7 GET /api/app/map-art/tasks/{task_id}/bots/inventory — Bot 背包快照（v0.2.0）
+# ──────────────────────────────────────────────
+
+def _normalize_inventory_bot(raw: Any) -> Optional[dict]:
+    """coord.get_bot_inventory() 单条 → 契约结构（字段白名单，缺省补 0/None）。"""
+    if not isinstance(raw, dict):
+        return None
+    bot_id = str(raw.get("bot_id") or "")
+    if not bot_id:
+        return None
+    raw_items = raw.get("items")
+    items: list[dict] = []
+    used_slots: set[int] = set()
+    if isinstance(raw_items, (list, tuple)):
+        for it in raw_items:
+            try:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or it.get("type") or it.get("item") or "")
+                count = _as_int(it.get("count"), 0)
+                if not name or count <= 0:
+                    continue
+                slot_raw = it.get("slot")
+                slot = None
+                if slot_raw is not None:
+                    try:
+                        slot = int(slot_raw)
+                    except Exception:
+                        slot = None
+                if slot is not None and slot >= 0:
+                    used_slots.add(slot)
+                items.append({"slot": slot, "name": name, "count": count})
+            except Exception:
+                continue
+    total_items = _as_int(raw.get("total_items"), sum(i["count"] for i in items))
+    total_slots = _as_int(raw.get("total_slots"), _INVENTORY_TOTAL)
+    if total_slots <= 0:
+        total_slots = _INVENTORY_TOTAL
+    empty_slots_raw = raw.get("empty_slots")
+    if empty_slots_raw is None:
+        empty_slots = max(0, total_slots - (len(used_slots) if used_slots else min(len(items), total_slots)))
+    else:
+        empty_slots = _as_int(empty_slots_raw, 0)
+    return {
+        "bot_id": bot_id,
+        "bot_name": str(raw.get("bot_name") or bot_id),
+        "items": items,
+        "total_items": total_items,
+        "empty_slots": empty_slots,
+        "total_slots": total_slots,
+        "health": raw.get("health"),
+        "food": raw.get("food"),
+    }
+
+
+@router.get("/map-art/tasks/{task_id}/bots/inventory")
+async def get_map_art_task_bots_inventory(
+    task_id: str, _user=Depends(require_admin)
+):
+    """正在工作的 bot 背包快照（coord.get_bot_inventory()，缺方法/异常 → 空数组）。"""
+    try:
+        coord = resolve_coordinator(task_id)
+    except Exception:
+        coord = None
+    if coord is None:
+        return {"bots": []}
+    try:
+        fn = getattr(coord, "get_bot_inventory", None)
+        if not callable(fn):
+            return {"bots": []}
+        raw = fn()
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if isinstance(raw, dict):
+            raw = raw.get("bots") or []
+        if not isinstance(raw, (list, tuple)):
+            return {"bots": []}
+        bots: list[dict] = []
+        for b in raw:
+            nb = _normalize_inventory_bot(b)
+            if nb is not None:
+                bots.append(nb)
+        return {"bots": bots}
+    except Exception:
+        return {"bots": []}

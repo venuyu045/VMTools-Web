@@ -6,8 +6,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,12 +40,15 @@ import com.vmtools.app.R
 import com.vmtools.app.data.ActivityItem
 import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
+import com.vmtools.app.data.AppCache
 import com.vmtools.app.data.HomeCurrentTask
 import com.vmtools.app.data.HomeSummary
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.parseHomeSummary
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.time.LocalTime
 
 /**
@@ -59,15 +64,38 @@ fun HomeScreen(
     onOpenTasks: () -> Unit,
     onUnauthorized: (String) -> Unit,
 ) {
-    var state by remember { mutableStateOf<UiState<HomeSummary>>(UiState.Loading) }
+    val cacheKey = "home:summary"
+    // A2：先同步读本地缓存（有缓存立即显示，不闪 Loading），再后台拉新。
+    val cached = remember { AppCache.get(cacheKey)?.let { raw -> runCatching { parseHomeSummary(JSONObject(raw)) }.getOrNull() } }
+    var state by remember { mutableStateOf<UiState<HomeSummary>>(cached?.let { UiState.Success(it) } ?: UiState.Loading) }
     var reload by remember { mutableStateOf(0) }
+    var cacheShown by remember { mutableStateOf(cached != null) }
+    var cacheAt by remember { mutableStateOf(if (cached != null) AppCache.savedAt(cacheKey) else 0L) }
+    var refreshing by remember { mutableStateOf(false) }
+    var refreshErr by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(reload) {
         if (state !is UiState.Success) state = UiState.Loading
-        when (val r = withContext(Dispatchers.IO) { ApiClient.homeSummary(session.baseUrl, session.token) }) {
-            is ApiResult.Ok -> state = UiState.Success(r.data)
+        refreshing = true
+        val r = withContext(Dispatchers.IO) { ApiClient.homeSummaryRaw(session.baseUrl, session.token) }
+        refreshing = false
+        when (r) {
+            is ApiResult.Ok -> {
+                val parsed = runCatching { parseHomeSummary(JSONObject(r.data)) }.getOrNull()
+                if (parsed != null) {
+                    AppCache.put(cacheKey, r.data)
+                    state = UiState.Success(parsed)
+                    cacheShown = false
+                    cacheAt = AppCache.savedAt(cacheKey)
+                    refreshErr = null
+                } else if (state !is UiState.Success) {
+                    state = UiState.Error("数据解析失败")
+                }
+            }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                // C5：刷新失败保留旧数据，只提示小错误（不清屏）。
+                else if (state is UiState.Success) refreshErr = r.message
                 else state = UiState.Error(r.message)
             }
         }
@@ -85,6 +113,10 @@ fun HomeScreen(
                 onOpenMcc = onOpenMcc,
                 onOpenTasks = onOpenTasks,
                 onRefresh = { reload += 1 },
+                cacheShown = cacheShown,
+                cacheAt = cacheAt,
+                refreshing = refreshing,
+                refreshErr = refreshErr,
             )
         }
     }
@@ -99,11 +131,18 @@ private fun HomeContent(
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
     onRefresh: () -> Unit,
+    cacheShown: Boolean,
+    cacheAt: Long,
+    refreshing: Boolean,
+    refreshErr: String?,
 ) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(top = 10.dp, bottom = 28.dp),
     ) {
+        if (cacheShown || refreshErr != null) {
+            CacheBanner(savedAt = cacheAt, updating = refreshing, error = refreshErr)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.size(40.dp).clip(RoundedCornerShape(14.dp)).background(VmColors.Ink),
@@ -137,10 +176,11 @@ private fun HomeContent(
         }
 
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCell(Modifier.weight(1f), "${data.stats.onlineBots} / ${data.stats.totalBots}", "在线 Bot")
-            StatCell(Modifier.weight(1f), data.stats.onlinePlayers.toString(), "在线玩家")
-            StatCell(Modifier.weight(1f), data.stats.warehouses.toString(), "仓库", "物品 ${formatInt(data.stats.totalItems)}")
+        // A1：Row 取 IntrinsicSize.Min 高度，三个 StatCell fillMaxHeight → 三卡等高（「仓库」不再高一截）。
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatCell(Modifier.weight(1f).fillMaxHeight(), "${data.stats.onlineBots} / ${data.stats.totalBots}", "在线 Bot")
+            StatCell(Modifier.weight(1f).fillMaxHeight(), data.stats.onlinePlayers.toString(), "在线玩家")
+            StatCell(Modifier.weight(1f).fillMaxHeight(), data.stats.warehouses.toString(), "仓库", "物品 ${formatInt(data.stats.totalItems)}")
         }
 
         SectionTitle("快捷入口")

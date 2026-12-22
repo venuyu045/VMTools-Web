@@ -55,10 +55,14 @@ object SessionStore {
         sp(context).edit().putString("base_url", baseUrl).apply()
     }
 
-    /** 退出登录：只清 token 等会话字段，保留服务器地址与上次 Game ID，方便再次登录。 */
+    /**
+     * 退出登录：只清 token 等会话字段，保留服务器地址与上次 Game ID，方便再次登录。
+     * v0.2.0：同时清空本地数据缓存（切换账号 / 退出登录后不允许看到上一账号的缓存数据）。
+     */
     fun clearLogin(context: Context) {
         sp(context).edit()
             .remove("token").remove("user_id").remove("game_id").remove("role")
             .apply()
+        AppCache.clearAll()
     }
 }

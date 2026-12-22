@@ -10,7 +10,8 @@ fun formatInt(n: Long): String = String.format(Locale.US, "%,d", n)
 
 fun formatPercent(v: Double): String = String.format(Locale.US, "%.1f%%", v)
 
-fun formatRate(v: Double): String = String.format(Locale.US, "%.1f 块/s", v)
+// C1（v0.2.0）：后端 net_rate / rate 的单位是「块/分钟」，旧文案「块/s」是错的。
+fun formatRate(v: Double): String = String.format(Locale.US, "%.1f 块/分钟", v)
 
 fun formatEta(seconds: Long?): String {
     if (seconds == null || seconds <= 0) return "—"
@@ -73,10 +74,73 @@ fun mapStatusColors(status: String): StatusColors = when (status.lowercase()) {
 }
 
 fun botStateLabel(state: String): String = when (state.lowercase()) {
-    "building" -> "建造中"
+    "building", "placing" -> "建造中"
+    "restocking" -> "补货中"
+    "returning" -> "返回中"
+    "moving" -> "移动中"
+    "waiting" -> "等待中"
     "idle" -> "空闲"
     "paused" -> "已暂停"
+    "completed" -> "已完成"
+    "released" -> "已释放"
+    "recovering" -> "恢复中"
+    "reconnecting" -> "重连中"
     "sleeping" -> "睡觉中"
     "offline" -> "离线"
+    "afk" -> "挂机中"
+    "running" -> "运行中"
+    "error", "failed" -> "异常"
     else -> state.ifBlank { "未知" }
+}
+
+/** 已耗时（秒，Double）→ 中文短文本；0 / 空 → 「—」。 */
+fun formatElapsed(seconds: Double?): String {
+    if (seconds == null || seconds <= 0) return "—"
+    val s = seconds.toLong()
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    val sec = s % 60
+    return when {
+        h > 0 -> "${h} 小时 ${m} 分"
+        m > 0 -> "${m} 分 ${sec} 秒"
+        else -> "${sec} 秒"
+    }
+}
+
+/** 缓存时间（毫秒时间戳）→ 「MM-dd HH:mm」。 */
+fun formatCacheTime(ms: Long): String {
+    if (ms <= 0) return "—"
+    return try {
+        java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+    } catch (_: Exception) {
+        "—"
+    }
+}
+
+/** 日志时间戳 → 「HH:mm:ss」（解析失败退回原字符串截取）。 */
+fun formatClockTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return "—"
+    return try {
+        OffsetDateTime.parse(iso).format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+    } catch (_: Exception) {
+        iso.substringAfter("T", iso).take(8)
+    }
+}
+
+/** 建造模式中文名（与网页 buildModeLabel 同口径）。 */
+fun buildModeLabel(mode: String): String = when (mode.lowercase()) {
+    "printer" -> "打印机"
+    "strip" -> "分区独立"
+    "column" -> "多Bot协作（列式）"
+    else -> mode.ifBlank { "—" }
+}
+
+/** 任务朝向（0/1/2/3 四向，与网页 rotationLabel 同口径）。 */
+fun rotationLabel(rotation: Int): String = when (((rotation % 4) + 4) % 4) {
+    0 -> "0°（北）"
+    1 -> "90°（东）"
+    2 -> "180°（南）"
+    3 -> "270°（西）"
+    else -> "${rotation}°"
 }

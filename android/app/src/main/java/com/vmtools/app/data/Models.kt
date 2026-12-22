@@ -208,12 +208,63 @@ data class MfBotItem(
     val food: Double? = null,
     val position: BotPosition? = null,
     val latencyMs: Long? = null,
+    // ── v0.2.0 新增字段（GET /api/app/mf-bots 与 mcc-instances 的 item）──
+    val autoReconnect: Boolean = false,
+    val action: String = "",
+    val dimension: String = "",
+    val regionLabel: String = "",
+    val inventoryItems: List<BotInventoryItem> = emptyList(),
+    val lastStartedAt: String = "",
+    val lastStoppedAt: String = "",
+    val lastHeartbeatAt: String = "",
+    val pid: Long? = null,
+)
+
+/** 实例 item 里的背包摘要项（只有 item 名 + 数量）。 */
+data class BotInventoryItem(
+    val item: String = "",
+    val count: Int = 0,
 )
 
 data class MfBotsResponse(
     val summary: MfBotSummary = MfBotSummary(),
     val items: List<MfBotItem> = emptyList(),
 )
+
+/** 单个实例 item → 模型（列表项与详情接口共用同一结构）。 */
+fun parseMfBotItem(o: JSONObject): MfBotItem {
+    val t = o.optJSONObject("task")?.takeIf { t0 -> t0.length() > 0 }
+    val p = o.optJSONObject("position")
+    return MfBotItem(
+        instanceId = o.str("instance_id"),
+        slug = o.str("slug"),
+        displayName = o.str("display_name").ifBlank { o.str("slug") },
+        botEngine = o.str("bot_engine"),
+        status = o.str("status"),
+        online = o.bool("online"),
+        mcUsername = o.str("mc_username"),
+        server = o.str("server"),
+        mcVersion = o.str("mc_version"),
+        task = t?.let { x -> MfBotTask(x.str("task_id"), x.str("name"), x.num("progress")) },
+        inventoryUsed = o.intOrNull("inventory_used"),
+        inventoryTotal = o.intOrNull("inventory_total"),
+        health = o.numOrNull("health"),
+        food = o.numOrNull("food"),
+        position = p?.let { x -> BotPosition(x.num("x"), x.num("y"), x.num("z")) },
+        latencyMs = o.lngOrNull("latency_ms"),
+        autoReconnect = o.bool("auto_reconnect"),
+        action = o.str("action"),
+        dimension = o.str("dimension"),
+        regionLabel = o.str("region_label"),
+        inventoryItems = o.objList("inventory_items").map { x ->
+            BotInventoryItem(item = x.str("item"), count = x.int("count"))
+        },
+        lastStartedAt = o.str("last_started_at"),
+        lastStoppedAt = o.str("last_stopped_at"),
+        lastHeartbeatAt = o.str("last_heartbeat_at"),
+        pid = o.lngOrNull("pid"),
+    )
+}
 
 fun parseMfBots(o: JSONObject): MfBotsResponse {
     val sm = o.obj("summary")
@@ -224,28 +275,7 @@ fun parseMfBots(o: JSONObject): MfBotsResponse {
             offline = sm.int("offline"),
             error = sm.int("error"),
         ),
-        items = o.objList("items").map { it ->
-            val t = it.optJSONObject("task")?.takeIf { t0 -> t0.length() > 0 }
-            val p = it.optJSONObject("position")
-            MfBotItem(
-                instanceId = it.str("instance_id"),
-                slug = it.str("slug"),
-                displayName = it.str("display_name").ifBlank { it.str("slug") },
-                botEngine = it.str("bot_engine"),
-                status = it.str("status"),
-                online = it.bool("online"),
-                mcUsername = it.str("mc_username"),
-                server = it.str("server"),
-                mcVersion = it.str("mc_version"),
-                task = t?.let { x -> MfBotTask(x.str("task_id"), x.str("name"), x.num("progress")) },
-                inventoryUsed = it.intOrNull("inventory_used"),
-                inventoryTotal = it.intOrNull("inventory_total"),
-                health = it.numOrNull("health"),
-                food = it.numOrNull("food"),
-                position = p?.let { x -> BotPosition(x.num("x"), x.num("y"), x.num("z")) },
-                latencyMs = it.lngOrNull("latency_ms"),
-            )
-        },
+        items = o.objList("items").map { parseMfBotItem(it) },
     )
 }
 
@@ -324,6 +354,15 @@ data class MapArtSummary(
     val originX: Double = 0.0,
     val originY: Double = 0.0,
     val originZ: Double = 0.0,
+    // ── v0.2.0 新增 summary 字段（§2.1 契约）──
+    val rotation: Int = 0,
+    val elapsedSeconds: Double = 0.0,
+    val avgRate: Double = 0.0,
+    val netRate: Double = 0.0,
+    val netEtaSeconds: Long? = null,
+    val startedAt: String = "",
+    val completedAt: String = "",
+    val canRestart: Boolean = false,
     val bots: List<MapArtBot> = emptyList(),
     val bands: List<MapArtBand> = emptyList(),
     val materials: List<MapArtMaterial> = emptyList(),
@@ -351,6 +390,14 @@ fun parseMapArtSummary(o: JSONObject): MapArtSummary {
         originX = origin.num("x"),
         originY = origin.num("y"),
         originZ = origin.num("z"),
+        rotation = o.int("rotation"),
+        elapsedSeconds = o.num("elapsed_seconds"),
+        avgRate = o.num("avg_rate"),
+        netRate = o.num("net_rate"),
+        netEtaSeconds = o.lngOrNull("net_eta_seconds"),
+        startedAt = o.str("started_at"),
+        completedAt = o.str("completed_at"),
+        canRestart = o.bool("can_restart"),
         bots = o.objList("bots").map {
             MapArtBot(
                 botId = it.str("bot_id"),
@@ -418,3 +465,107 @@ fun parseMapArtPreview(o: JSONObject): MapArtPreview {
 }
 
 data class ControlResult(val status: String = "", val message: String = "")
+
+/* ───────────────────────── v0.2.0：地图画日志 / Bot 背包 / 实例动作 ───────────────────────── */
+
+/** GET /api/app/map-art/tasks/{id}/logs 的单条日志。 */
+data class MapArtLogEntry(
+    val botName: String = "",
+    val level: String = "",
+    val message: String = "",
+    val ts: String = "",
+)
+
+data class MapArtLogsResponse(
+    val logs: List<MapArtLogEntry> = emptyList(),
+    val count: Int = 0,
+)
+
+fun parseMapArtLogs(o: JSONObject): MapArtLogsResponse = MapArtLogsResponse(
+    logs = o.objList("logs").map {
+        MapArtLogEntry(
+            botName = it.str("bot_name"),
+            level = it.str("level"),
+            message = it.str("message"),
+            ts = it.str("ts"),
+        )
+    },
+    count = o.int("count"),
+)
+
+/** GET /api/app/map-art/tasks/{id}/bots/inventory 的单格物品。 */
+data class MapArtInventoryItem(
+    val slot: Int = 0,
+    val name: String = "",
+    val count: Int = 0,
+)
+
+/** 单个 Bot 的背包快照。 */
+data class MapArtBotInventoryBot(
+    val botId: String = "",
+    val botName: String = "",
+    val items: List<MapArtInventoryItem> = emptyList(),
+    val totalItems: Int = 0,
+    val emptySlots: Int = 0,
+    val totalSlots: Int = 0,
+    val health: Double? = null,
+    val food: Double? = null,
+)
+
+data class MapArtBotInventory(
+    val bots: List<MapArtBotInventoryBot> = emptyList(),
+)
+
+fun parseMapArtBotInventory(o: JSONObject): MapArtBotInventory = MapArtBotInventory(
+    bots = o.objList("bots").map { b ->
+        MapArtBotInventoryBot(
+            botId = b.str("bot_id"),
+            botName = b.str("bot_name"),
+            items = b.objList("items").map {
+                MapArtInventoryItem(
+                    slot = it.int("slot"),
+                    name = it.str("name"),
+                    count = it.int("count"),
+                )
+            },
+            totalItems = b.int("total_items"),
+            emptySlots = b.int("empty_slots"),
+            totalSlots = b.int("total_slots"),
+            health = b.numOrNull("health"),
+            food = b.numOrNull("food"),
+        )
+    },
+)
+
+/** GET /api/mcc/instances/{id}/terminal/history 的单行终端历史。 */
+data class TerminalLogLine(
+    val seq: Int = 0,
+    val stream: String = "",
+    val content: String = "",
+    val createdAt: String = "",
+)
+
+data class TerminalHistoryResponse(
+    val items: List<TerminalLogLine> = emptyList(),
+    val lastSeq: Int = 0,
+)
+
+fun parseTerminalHistory(o: JSONObject): TerminalHistoryResponse = TerminalHistoryResponse(
+    items = o.objList("items").map {
+        TerminalLogLine(
+            seq = it.int("seq"),
+            stream = it.str("stream"),
+            content = it.str("content"),
+            createdAt = it.str("created_at"),
+        )
+    },
+    lastSeq = o.int("last_seq"),
+)
+
+/** 实例启动 / 停止 / 重启的返回（MccStartStopResponse 的 App 侧精简）。 */
+data class InstanceActionResult(
+    val status: String = "",
+    val pid: Long? = null,
+    val mcpPort: Int = 0,
+    val message: String = "",
+)

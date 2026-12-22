@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -25,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +44,7 @@ import com.vmtools.app.data.MfBotsResponse
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class BotFilter(val label: String) {
@@ -49,8 +52,10 @@ private enum class BotFilter(val label: String) {
 }
 
 /**
- * MF Bot 管理：GET /api/app/mf-bots（另：MCC 管理 tab → GET /api/app/mcc-instances，同结构）。
- * 搜索 + 全部/在线/离线/异常 筛选；Bot 卡展示 任务/背包/生命/饱食/位置。
+ * MF Bot 管理 / MCC 管理（v0.2.0 B1-B4）：
+ * - 列表：GET /api/app/mf-bots 或 /api/app/mcc-instances
+ * - 卡片：皮肤头像（失败回退首字母）、状态、健康/饱食/位置/延迟、任务、启动/停止快捷按钮
+ * - 点卡片 → BotDetailScreen（详情 / 启停 / 重启 / 删除 / 自动重连 / 终端历史 / 背包快照 / 任务跳转）
  */
 @Composable
 fun MfBotScreen(
@@ -64,6 +69,25 @@ fun MfBotScreen(
     var reload by remember(subTab) { mutableStateOf(0) }
     var query by remember(subTab) { mutableStateOf("") }
     var filter by remember(subTab) { mutableStateOf(BotFilter.All) }
+    var refreshErr by remember(subTab) { mutableStateOf<String?>(null) }
+    var detailId by remember(subTab) { mutableStateOf<String?>(null) }
+    var quickBusyId by remember { mutableStateOf<String?>(null) }
+    var quickMsg by remember { mutableStateOf<String?>(null) }
+    var quickErr by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    // 详情页：MfBotScreen 内管理 detail state（不区分子 tab）。
+    if (detailId != null) {
+        BotDetailScreen(
+            session = session,
+            subTab = subTab,
+            instanceId = detailId ?: "",
+            onBack = { detailId = null; reload += 1 },
+            onOpenTask = onOpenTask,
+            onUnauthorized = onUnauthorized,
+        )
+        return
+    }
 
     LaunchedEffect(subTab, reload) {
         if (state !is UiState.Success) state = UiState.Loading
@@ -72,10 +96,39 @@ fun MfBotScreen(
             else ApiClient.mccInstances(session.baseUrl, session.token)
         }
         when (r) {
-            is ApiResult.Ok -> state = UiState.Success(r.data)
+            is ApiResult.Ok -> { state = UiState.Success(r.data); refreshErr = null }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else if (state is UiState.Success) refreshErr = r.message
                 else state = UiState.Error(r.message)
+            }
+        }
+    }
+
+    // B1：卡片上的启动/停止快捷按钮（online → 停止，否则 → 启动）。
+    val quickAction: (MfBotItem) -> Unit = { item ->
+        if (quickBusyId == null) {
+            quickBusyId = item.instanceId
+            quickMsg = null
+            quickErr = null
+            val act = if (item.online) "stop" else "start"
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    ApiClient.mfBotAction(session.baseUrl, session.token, item.instanceId, act)
+                }
+                quickBusyId = null
+                when (r) {
+                    is ApiResult.Ok -> {
+                        quickMsg = "${item.displayName.ifBlank { item.slug }}：${
+                            r.data.message.ifBlank { if (act == "start") "已发送启动指令" else "已发送停止指令" }
+                        }"
+                        reload += 1
+                    }
+                    is ApiResult.Err -> {
+                        if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                        else quickErr = r.message
+                    }
+                }
             }
         }
     }
@@ -98,6 +151,26 @@ fun MfBotScreen(
             SubTabPill("MCC 管理", subTab == 1) { onSubTabChange(1) }
         }
 
+        val qMsg = quickMsg
+        if (!qMsg.isNullOrBlank()) {
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
+                .background(VmColors.SuccessBg).padding(10.dp)) {
+                Text(qMsg, fontSize = 12.sp, color = VmColors.Success)
+            }
+        }
+        if (!quickErr.isNullOrBlank()) {
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
+                .background(VmColors.DangerBg).padding(10.dp)) {
+                Text("操作失败：$quickErr", fontSize = 12.sp, color = VmColors.Danger)
+            }
+        }
+        if (!refreshErr.isNullOrBlank()) {
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
+                .background(VmColors.WarningBg).padding(10.dp)) {
+                Text("刷新失败：$refreshErr（已显示旧数据）", fontSize = 12.sp, color = VmColors.Warning)
+            }
+        }
+
         when (val s = state) {
             is UiState.Loading -> LoadingView()
             is UiState.Error -> ErrorView(s.message, onRetry = { reload += 1 })
@@ -108,6 +181,11 @@ fun MfBotScreen(
                 filter = filter,
                 onFilter = { filter = it },
                 onOpenTask = onOpenTask,
+                onOpenDetail = { detailId = it.instanceId },
+                onQuickAction = quickAction,
+                quickBusyId = quickBusyId,
+                session = session,
+                subTab = subTab,
             )
         }
     }
@@ -138,6 +216,11 @@ private fun MfBotSuccess(
     filter: BotFilter,
     onFilter: (BotFilter) -> Unit,
     onOpenTask: (String) -> Unit,
+    onOpenDetail: (MfBotItem) -> Unit,
+    onQuickAction: (MfBotItem) -> Unit,
+    quickBusyId: String?,
+    session: Session,
+    subTab: Int,
 ) {
     Spacer(Modifier.height(10.dp))
     OutlinedTextField(
@@ -196,7 +279,17 @@ private fun MfBotSuccess(
     when {
         data.items.isEmpty() -> EmptyView("暂无 Bot 实例")
         filtered.isEmpty() -> EmptyView("没有匹配的 Bot")
-        else -> filtered.forEach { item -> BotCard(item, onOpenTask) }
+        else -> filtered.forEach { item ->
+            BotCard(
+                item = item,
+                session = session,
+                subTab = subTab,
+                onOpenDetail = { onOpenDetail(item) },
+                onQuickAction = { onQuickAction(item) },
+                quickBusy = quickBusyId == item.instanceId,
+                onOpenTask = onOpenTask,
+            )
+        }
     }
 }
 
@@ -218,7 +311,15 @@ private fun FilterChip(text: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BotCard(item: MfBotItem, onOpenTask: (String) -> Unit) {
+private fun BotCard(
+    item: MfBotItem,
+    session: Session,
+    subTab: Int,
+    onOpenDetail: () -> Unit,
+    onQuickAction: () -> Unit,
+    quickBusy: Boolean,
+    onOpenTask: (String) -> Unit,
+) {
     val isError = item.looksError()
     val (statusText, statusFg, statusBg) = when {
         item.online -> Triple("在线", VmColors.Success, VmColors.SuccessBg)
@@ -230,56 +331,74 @@ private fun BotCard(item: MfBotItem, onOpenTask: (String) -> Unit) {
         isError -> Color(0xFFB08D57)
         else -> Color(0xFF9A958A)
     }
-    val avatarText = item.displayName.ifBlank { item.slug }.take(4).uppercase()
     val meta = listOfNotNull(
         item.server.takeIf { it.isNotBlank() },
         item.mcVersion.takeIf { it.isNotBlank() },
         item.latencyMs?.let { "${it} ms" },
     ).joinToString(" · ").ifBlank { item.botEngine }
 
-    VmCard(padding = 14.dp, modifier = Modifier.padding(bottom = 10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(46.dp).clip(RoundedCornerShape(16.dp)).background(avatarBg),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(avatarText, color = VmColors.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    Box(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(24.dp)).clickable(onClick = onOpenDetail)) {
+        VmCard(padding = 14.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // B3：皮肤站头像（懒加载 + 内存缓存；失败回退首字母）。
+                BotAvatar(
+                    session = session,
+                    subTab = subTab,
+                    instanceId = item.instanceId,
+                    name = item.displayName.ifBlank { item.slug },
+                    size = 46.dp,
+                    corner = 16.dp,
+                    bgColor = avatarBg,
+                )
+                Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                    Text(item.displayName.ifBlank { item.slug }, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+                    Text(meta, fontSize = 11.sp, color = VmColors.Muted)
+                }
+                StatusChip(statusText, statusFg, statusBg)
             }
-            Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                Text(item.displayName.ifBlank { item.slug }, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-                Text(meta, fontSize = 11.sp, color = VmColors.Muted)
-            }
-            StatusChip(statusText, statusFg, statusBg)
-        }
 
-        Spacer(Modifier.height(8.dp))
-        Text(
-            item.task?.let { "当前任务：${it.name} · ${formatPercent(it.progress)}" } ?: "当前任务：无",
-            fontSize = 12.sp, color = VmColors.Sec,
-        )
-
-        val chips = buildList {
-            item.inventoryUsed?.let { add("背包 $it/${item.inventoryTotal ?: 36}") }
-            item.health?.let { add("生命 ${formatDecimal(it)}/20") }
-            item.food?.let { add("饱食 ${formatDecimal(it)}/20") }
-            item.position?.let { add("位置 ${formatCoord(it.x)}, ${formatCoord(it.y)}, ${formatCoord(it.z)}") }
-        }
-        if (chips.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                chips.forEach { SmallTag(it) }
-            }
-        }
-
-        if (item.task != null) {
             Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Text(
-                    "查看任务 →",
-                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Accent,
-                    modifier = Modifier.clickable { onOpenTask(item.task.taskId) }.padding(4.dp),
+            Text(
+                item.task?.let { "当前任务：${it.name} · ${formatPercent(it.progress)}" } ?: "当前任务：无",
+                fontSize = 12.sp, color = VmColors.Sec,
+            )
+
+            val chips = buildList {
+                item.inventoryUsed?.let { add("背包 $it/${item.inventoryTotal ?: 36}") }
+                item.health?.let { add("生命 ${formatDecimal(it)}/20") }
+                item.food?.let { add("饱食 ${formatDecimal(it)}/20") }
+                item.position?.let { add("位置 ${formatCoord(it.x)}, ${formatCoord(it.y)}, ${formatCoord(it.z)}") }
+                if (item.action.isNotBlank()) add("动作 ${item.action}")
+                if (item.autoReconnect) add("自动重连")
+            }
+            if (chips.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    chips.forEach { SmallTag(it) }
+                }
+            }
+
+            // B1：卡片底部 = 「查看任务 →」 + 启动/停止 快捷按钮。
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (item.task != null) {
+                    Text(
+                        "查看任务 →",
+                        fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Accent,
+                        modifier = Modifier.clickable { onOpenTask(item.task.taskId) }.padding(4.dp),
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                PillButton(
+                    text = if (item.online) "停止" else "启动",
+                    onClick = onQuickAction,
+                    modifier = Modifier.width(84.dp),
+                    bg = if (item.online) VmColors.Danger else VmColors.Success,
+                    fg = VmColors.White,
+                    enabled = !quickBusy,
+                    fontSize = 13,
                 )
             }
         }

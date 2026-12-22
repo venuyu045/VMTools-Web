@@ -1,22 +1,23 @@
-# VMTools 安卓 APP · v0.1.2（2026-12-22，第一版 + 闪退修复 + 部署修复）
+# VMTools 安卓 APP · v0.2.0（2026-12-22，第二版：地图画体验修复 + Bot 管理起步）
 
 > 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
 > 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
 > 范围契约见 `_work/android_app_discussion_2026-12-21/09-安卓APP第一版-实施方案-2026-12-22.md` §2。
 > **v0.1.1 闪退修复（2026-12-22）**：用户真机反馈 v0.1.0「登录后直接闪退，再也打不开」→ 根因 Compose BOM 2024.01.00 依赖错配（material3 1.1.2 与 animation-core 1.6.0 的 KeyframesSpec.at 字节码不兼容 → CircularProgressIndicator 首次组合 NoSuchMethodError）→ 升 BOM 2024.02.00（material3 1.2.0 + animation-core 1.6.1）修复，versionCode 3 / versionName 0.1.1 重打包。详见 `_work/android_app_discussion_2026-12-21/12-安卓APP第一版-闪退修复-2026-12-22.md`。
 > **v0.1.2 三页面加载失败修复（2026-12-22）**：上一轮 `/api/app/*` 未部署生产（404，只有走旧 `/api/auth/me` 的「我的」正常）→ 已 §11.3 部署 6 端点；另 summary 首调 9.6s > 旧 8s 超时 → 后端加 30s TTL 缓存 + App 读取超时 8s→30s（versionCode 4 / 0.1.2）。详见 `_work/android_app_discussion_2026-12-21/13-安卓APP第一版-三页面加载失败-2026-12-22.md`。
+> **v0.2.0（2026-12-22，第二版）**：主页三格等高 / AppCache 本地缓存 / 预览双指缩放拖动+色板彩色 / 材料色块 / 地图画全状态机控制+6 统计+Bot 增删+日志+背包 / Bot 详情页 + 皮肤站头像。详见 `_work/android_app_discussion_2026-12-21/14-安卓APP第二版-需求审视与实施方案-2026-12-22.md`、`15-…实施报告`、`16-…QA报告`。
 
 ## 版本与产物
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | `0.1.2` / `4` |
+| versionName / versionCode | `0.2.0` / `5` |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 签名 | Android debug 签名（apksigner v2 通过） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.1.2.apk`（8,192,185 B / 7.8 MB） |
-| APK SHA-256 | `0c3165e669ba3f6988b3ba014da364d87be88fd847c3332f9ca701c649e7a0d2` |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.2.0.apk`（8,374,045 B） |
+| APK SHA-256 | `aaf40c1d35daec6fe7040225de1916ede6478faf796897554e176a6aad63138c` |
 | 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
 ## 怎么编译
@@ -36,7 +37,7 @@ JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no
 
 ```text
 $ aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
-package: name='com.vmtools.app' versionCode='4' versionName='0.1.2' ...
+package: name='com.vmtools.app' versionCode='5' versionName='0.2.0' ...
 application-label:'VMTools'
 sdkVersion:'26'  targetSdkVersion:'34'
 uses-permission: name='android.permission.INTERNET'
@@ -44,7 +45,7 @@ $ apksigner verify --verbose app-debug.apk
 Verifies; Verified using v2 scheme (APK Signature Scheme v2): true
 ```
 
-## 已实现（v0.1.2）
+## 已实现（v0.1.2 基础 + v0.2.0 见上）
 
 | 页面 | 数据源 | 能力 |
 |---|---|---|

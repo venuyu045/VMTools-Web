@@ -72,6 +72,36 @@ fun EmptyView(text: String, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 本地缓存提示条（v0.2.0 A2）：
+ * - 正在后台更新：「缓存于 MM-dd HH:mm · 正在更新…」
+ * - 更新失败（保留旧数据）：「更新失败：xxx · 已显示缓存（缓存于 …）」
+ */
+@Composable
+fun CacheBanner(
+    savedAt: Long,
+    updating: Boolean,
+    error: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val failed = !error.isNullOrBlank()
+    val bg = if (failed) VmColors.DangerBg else VmColors.WarningBg
+    val fg = if (failed) VmColors.Danger else VmColors.Warning
+    val text = if (failed) {
+        "更新失败：$error · 已显示缓存（缓存于 ${formatCacheTime(savedAt)}）"
+    } else if (updating) {
+        "缓存于 ${formatCacheTime(savedAt)} · 正在更新…"
+    } else {
+        "缓存于 ${formatCacheTime(savedAt)}"
+    }
+    Box(
+        modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp)
+            .clip(RoundedCornerShape(10.dp)).background(bg).padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Text(text, fontSize = 11.sp, color = fg)
+    }
+}
+
 @Composable
 fun VmCard(
     modifier: Modifier = Modifier,

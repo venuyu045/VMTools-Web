@@ -160,7 +160,7 @@ object ApiClient {
             ::parseMapArtPreview,
         )
 
-    /** 地图画控制（现有接口）：action = pause | resume | stop。 */
+    /** 地图画控制（现有接口）：action = start | pause | resume | stop。 */
     fun control(baseUrl: String, token: String, taskId: String, action: String): ApiResult<ControlResult> =
         mapResult(
             request(
@@ -169,4 +169,174 @@ object ApiClient {
                 JSONObject().put("action", action), token,
             )
         ) { o -> ControlResult(status = o.str("status"), message = o.str("message")) }
+
+    /* ───────────────────────── v0.2.0 原始 JSON 文本（写本地缓存用） ───────────────────────── */
+
+    private fun rawText(r: ApiResult<JSONObject>): ApiResult<String> = when (r) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> ApiResult.Ok(r.data.toString())
+    }
+
+    fun homeSummaryRaw(baseUrl: String, token: String): ApiResult<String> =
+        rawText(request("GET", baseUrl, "/api/app/home/summary", token = token))
+
+    fun mapArtTasksRaw(baseUrl: String, token: String): ApiResult<String> =
+        rawText(request("GET", baseUrl, "/api/app/map-art/tasks", token = token))
+
+    fun mapArtSummaryRaw(baseUrl: String, token: String, taskId: String): ApiResult<String> =
+        rawText(request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/summary", token = token))
+
+    fun mapArtPreviewRaw(baseUrl: String, token: String, taskId: String): ApiResult<String> =
+        rawText(request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/preview", token = token))
+
+    /* ───────────────────────── v0.2.0 地图画：日志 / Bot 背包 / Bot 增删 ───────────────────────── */
+
+    fun mapArtLogs(
+        baseUrl: String,
+        token: String,
+        taskId: String,
+        limit: Int = 200,
+    ): ApiResult<MapArtLogsResponse> = mapResult(
+        request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/logs?limit=$limit", token = token),
+        ::parseMapArtLogs,
+    )
+
+    fun mapArtBotInventory(baseUrl: String, token: String, taskId: String): ApiResult<MapArtBotInventory> =
+        mapResult(
+            request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/bots/inventory", token = token),
+            ::parseMapArtBotInventory,
+        )
+
+    /** 地图画任务 Bot 增删：action = add | remove，bot_id 为 mineflayer 实例的 instance_id。 */
+    fun mapArtManageBot(
+        baseUrl: String,
+        token: String,
+        taskId: String,
+        action: String,
+        botId: String,
+    ): ApiResult<ControlResult> = mapResult(
+        request(
+            "POST", baseUrl,
+            "/api/build/map-art/tasks/${enc(taskId)}/bots",
+            JSONObject().put("action", action).put("bot_id", botId), token,
+        )
+    ) { o ->
+        val fallback = if (action == "add") "Bot 已添加" else "Bot 已移除"
+        ControlResult(status = o.str("status"), message = o.str("message").ifBlank { fallback })
+    }
+
+    /* ───────────────────────── v0.2.0 Bot 管理：单实例详情 / 动作 / 终端 / 头像 ───────────────────────── */
+
+    fun mfBotDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
+        mapResult(
+            request("GET", baseUrl, "/api/app/mf-bots/${enc(instanceId)}", token = token),
+            ::parseMfBotItem,
+        )
+
+    fun mccInstanceDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
+        mapResult(
+            request("GET", baseUrl, "/api/app/mcc-instances/${enc(instanceId)}", token = token),
+            ::parseMfBotItem,
+        )
+
+    /** 实例动作：POST /api/mcc/instances/{id}/{start|stop|restart}。 */
+    fun mfBotAction(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        action: String,
+    ): ApiResult<InstanceActionResult> = instanceAction(baseUrl, token, instanceId, action)
+
+    fun instanceAction(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        action: String,
+    ): ApiResult<InstanceActionResult> = mapResult(
+        request(
+            "POST", baseUrl,
+            "/api/mcc/instances/${enc(instanceId)}/${enc(action)}",
+            JSONObject(), token,
+        )
+    ) { o ->
+        InstanceActionResult(
+            status = o.str("status"),
+            pid = o.lngOrNull("pid"),
+            mcpPort = o.int("mcp_port"),
+            message = o.str("message"),
+        )
+    }
+
+    /** 自动重连开关：PATCH /api/mcc/instances/{id} body {"auto_reconnect": bool}。 */
+    fun updateInstanceAutoReconnect(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        enabled: Boolean,
+    ): ApiResult<Unit> = mapResult(
+        request(
+            "PATCH", baseUrl,
+            "/api/mcc/instances/${enc(instanceId)}",
+            JSONObject().put("auto_reconnect", enabled), token,
+        )
+    ) { Unit }
+
+    /** 删除实例：DELETE /api/mcc/instances/{id}（运行中后端会拒绝，提示照常展示）。 */
+    fun deleteInstance(baseUrl: String, token: String, instanceId: String): ApiResult<Unit> =
+        mapResult(request("DELETE", baseUrl, "/api/mcc/instances/${enc(instanceId)}", token = token)) { Unit }
+
+    /** 终端历史（只读，v0.2 只展示最近 100 行）。 */
+    fun terminalHistory(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        tail: Int = 100,
+    ): ApiResult<TerminalHistoryResponse> = mapResult(
+        request(
+            "GET", baseUrl,
+            "/api/mcc/instances/${enc(instanceId)}/terminal/history?tail=$tail",
+            token = token,
+        ),
+        ::parseTerminalHistory,
+    )
+
+    /** 终端输入（v0.2 暂不开放 UI，接口先备好；v0.3 终端交互用）。 */
+    fun terminalInput(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        input: String,
+        appendNewline: Boolean = true,
+    ): ApiResult<Unit> = mapResult(
+        request(
+            "POST", baseUrl,
+            "/api/mcc/instances/${enc(instanceId)}/terminal/input",
+            JSONObject().put("input", input).put("append_newline", appendNewline), token,
+        )
+    ) { Unit }
+
+    /**
+     * 取二进制资源（皮肤站头像）：GET path，带 Authorization: Bearer token。
+     * 成功 → ByteArray；任何失败（404/网络/解析）→ null（调用方回退首字母头像）。
+     */
+    fun fetchBytes(baseUrl: String, token: String, path: String): ByteArray? {
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL(normalizeBaseUrl(baseUrl) + path)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                useCaches = false
+                setRequestProperty("Accept", "image/png")
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            if (conn.responseCode !in 200..299) return null
+            return conn.inputStream.use { it.readBytes() }
+        } catch (_: Exception) {
+            return null
+        } finally {
+            conn?.disconnect()
+        }
+    }
 }

@@ -11,9 +11,10 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import itertools
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +37,7 @@ from vmtools_next.data.models.build_map_art import (
 )
 from vmtools_next.data.models.dispatch import BotStatusSnapshot, DispatchTaskQueue
 from vmtools_next.data.models.logistics import MccBotModel
-from vmtools_next.data.models.mcc_remote import MccInstanceModel
+from vmtools_next.data.models.mcc_remote import MccAccountProfileModel, MccInstanceModel
 from vmtools_next.data.models.warehouse import WarehouseModel
 
 API = "/api/app"
@@ -48,6 +49,13 @@ ALL_PATHS = [
     f"{API}/map-art/tasks",
     f"{API}/map-art/tasks/t1/summary",
     f"{API}/map-art/tasks/t1/preview",
+    # v0.2.0 新端点
+    f"{API}/map-art/tasks/t1/logs",
+    f"{API}/map-art/tasks/t1/bots/inventory",
+    f"{API}/mf-bots/i1",
+    f"{API}/mcc-instances/i1",
+    f"{API}/mf-bots/i1/avatar",
+    f"{API}/mcc-instances/i1/avatar",
 ]
 
 
@@ -89,10 +97,12 @@ class Env:
 
 @pytest.fixture(autouse=True)
 def _clear_preview_cache():
-    """每个测试前后清空 preview 全局缓存，避免跨测试污染。"""
+    """每个测试前后清空 preview / 头像全局缓存，避免跨测试污染。"""
     app_module.clear_preview_cache()
+    app_module.clear_avatar_cache()
     yield
     app_module.clear_preview_cache()
+    app_module.clear_avatar_cache()
 
 
 @pytest.fixture
@@ -325,7 +335,8 @@ def test_home_summary_uses_live_progress(env, monkeypatch):
     assert ct["placed"] == 300 and ct["total"] == 1000
     assert ct["percent"] == 30.0
     assert ct["rate"] == 5.0
-    assert ct["eta_seconds"] == 140
+    # v0.2.0 修复 C2：rate 是块/分钟 → 700 块 × 60 / 5 = 8400 秒
+    assert ct["eta_seconds"] == 8400
     assert ct["bot_name"] == "mf-001"
 
 
@@ -337,6 +348,9 @@ ITEM_KEYS = {
     "instance_id", "slug", "display_name", "bot_engine", "status", "online",
     "mc_username", "server", "mc_version", "task", "inventory_used", "inventory_total",
     "health", "food", "position", "latency_ms",
+    # v0.2.0 新增字段
+    "auto_reconnect", "action", "dimension", "region_label", "inventory_items",
+    "last_started_at", "last_stopped_at", "last_heartbeat_at", "pid",
 }
 
 
@@ -502,6 +516,9 @@ SUMMARY_KEYS = {
     "task_id", "name", "status", "build_mode", "pause_reason", "error_message",
     "percent", "placed", "total", "verified", "rate", "eta_seconds",
     "size", "origin", "bots", "bands", "materials", "updated_at",
+    # v0.2.0 新增字段
+    "rotation", "elapsed_seconds", "avg_rate", "net_rate", "net_eta_seconds",
+    "started_at", "completed_at", "can_restart",
 }
 
 
@@ -597,7 +614,8 @@ def test_map_art_task_summary_with_live_coordinator(env, monkeypatch):
     assert d["percent"] == 75.0
     assert d["verified"] == 600
     assert d["rate"] == 5.0
-    assert d["eta_seconds"] == 50
+    # v0.2.0 修复 C2：rate 块/分钟 → (1000-750)*60/5 = 3000 秒
+    assert d["eta_seconds"] == 3000
     assert d["bots"][0]["state"] == "building"
     assert d["bots"][0]["band"] == [10, 20, 30, 40]
     assert d["bands"] == [{"x0": 10, "z0": 20, "x1": 30, "z1": 40}]
@@ -783,6 +801,12 @@ def test_router_prefix_and_routes():
         "/api/app/map-art/tasks",
         "/api/app/map-art/tasks/{task_id}/summary",
         "/api/app/map-art/tasks/{task_id}/preview",
+        "/api/app/map-art/tasks/{task_id}/logs",
+        "/api/app/map-art/tasks/{task_id}/bots/inventory",
+        "/api/app/mf-bots/{instance_id}",
+        "/api/app/mcc-instances/{instance_id}",
+        "/api/app/mf-bots/{instance_id}/avatar",
+        "/api/app/mcc-instances/{instance_id}/avatar",
     ):
         assert p in paths, p
 
@@ -795,3 +819,455 @@ def test_main_module_registers_app_router():
     src = main_py.read_text(encoding="utf-8")
     assert "from vmtools_next.api.routers.app import router as app_router" in src
     assert "app.include_router(app_router)" in src
+
+
+# ──────────────────────────────────────────────
+# v0.2.0 新增：summary 新字段 / 色板 / logs / inventory / 单实例 / 头像
+# ──────────────────────────────────────────────
+
+def test_summary_v020_new_fields_present(env):
+    """summary v0.2.0 新字段齐全、类型正确（无协调器也可用）。"""
+    db = env.db()
+    try:
+        db.add(_task(
+            "sumv2", status="running", total=1000, placed=500, rotation=2,
+            started_at=datetime.now(timezone.utc) - timedelta(seconds=120),
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    d = env.client.get(f"{API}/map-art/tasks/sumv2/summary").json()
+    assert d["rotation"] == 2
+    assert isinstance(d["elapsed_seconds"], (int, float)) and d["elapsed_seconds"] > 0
+    assert isinstance(d["avg_rate"], (int, float)) and d["avg_rate"] > 0
+    assert d["net_rate"] == 0.0
+    assert isinstance(d["net_eta_seconds"], int) and d["net_eta_seconds"] >= 0
+    assert isinstance(d["started_at"], str) and d["started_at"].startswith("20")
+    assert d["completed_at"] == ""
+    assert d["can_restart"] is False
+
+
+def test_summary_v020_metrics_from_live_progress(env, monkeypatch):
+    """summary 新字段：elapsed_sec / avg_rate / net_rate / net_eta / eta_sec 优先 live 值。"""
+    db = env.db()
+    try:
+        db.add(_task("sumv3", status="running", total=1000, placed=0))
+        db.commit()
+    finally:
+        db.close()
+
+    class FakeCoord:
+        def live_progress(self):
+            return {
+                "status": "running", "placed": 500, "total": 1000,
+                "net_rate": 30.0, "elapsed_sec": 100.0,
+                "net_eta": 200, "eta_sec": 300,
+            }
+
+    monkeypatch.setattr(app_module, "resolve_coordinator", lambda tid: FakeCoord())
+    d = env.client.get(f"{API}/map-art/tasks/sumv3/summary").json()
+    assert d["elapsed_seconds"] == 100.0
+    assert d["avg_rate"] == 300.0  # 500 块 / (100s/60) = 300 块/分钟
+    assert d["net_rate"] == 30.0
+    assert d["net_eta_seconds"] == 200
+    assert d["eta_seconds"] == 300  # 优先 lp['eta_sec']
+
+
+def test_eta_seconds_uses_blocks_per_minute(env, monkeypatch):
+    """C2：rate 单位块/分钟 → 剩 60 块、60 块/分钟 = 60 秒（不是 1 秒）。"""
+    assert app_module._eta_seconds(0, 60, 60) == 60
+
+    db = env.db()
+    try:
+        db.add(_task("etav2", status="running", total=1000, placed=940))
+        db.commit()
+    finally:
+        db.close()
+
+    class FakeCoord:
+        def live_progress(self):
+            return {"status": "running", "placed": 940, "total": 1000, "net_rate": 60.0}
+
+    monkeypatch.setattr(app_module, "resolve_coordinator", lambda tid: FakeCoord())
+    d = env.client.get(f"{API}/map-art/tasks/etav2/summary").json()
+    assert d["eta_seconds"] == 60
+
+
+def test_summary_can_restart_rules(env):
+    """can_restart：failed/cancelled → True；completed 且未满 → True；其余 False。"""
+    cases = [
+        ("cr1", "failed", 10, 100, True),
+        ("cr2", "cancelled", 100, 100, True),
+        ("cr3", "completed", 10, 100, True),
+        ("cr4", "completed", 100, 100, False),
+        ("cr5", "running", 10, 100, False),
+        ("cr6", "pending", 10, 100, False),
+    ]
+    db = env.db()
+    try:
+        for tid, status, placed, total, _exp in cases:
+            db.add(_task(tid, status=status, total=total, placed=placed))
+        db.commit()
+    finally:
+        db.close()
+    for tid, _status, _placed, _total, expected in cases:
+        d = env.client.get(f"{API}/map-art/tasks/{tid}/summary").json()
+        assert d["can_restart"] is expected, tid
+
+
+def test_block_color_hex_concrete_16_exact_and_non_gray():
+    """_block_color_hex：16 色混凝土精确匹配 web 色板、互不相同、非灰。"""
+    colors = ["white", "light_gray", "gray", "black", "brown", "red", "orange", "yellow",
+              "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink"]
+    values = [app_module._block_color_hex(f"minecraft:{c}_concrete") for c in colors]
+    assert values[2] == "#36393D"  # web CONCRETE_COLORS.gray = [54,57,61]
+    assert len(set(values)) == 16
+    for v in values:
+        assert len(v) == 7 and v.startswith("#")
+        r, g, b = int(v[1:3], 16), int(v[3:5], 16), int(v[5:7], 16)
+        assert not (r == g == b), v
+
+
+def test_block_color_hex_normalization_and_unknown():
+    """_block_color_hex：大小写 / minecraft: 前缀 / [state] 后缀兼容；未知 → 空串。"""
+    assert app_module._block_color_hex("GRAY_CONCRETE") == "#36393D"
+    assert app_module._block_color_hex("minecraft:gray_concrete[axis=y]") == "#36393D"
+    assert app_module._block_color_hex("minecraft:white_wool") == "#E9ECEC"
+    assert app_module._block_color_hex("minecraft:stone") == "#7D7D7D"
+    assert app_module._block_color_hex("minecraft:no_such_block") == ""
+    assert app_module._block_color_hex(None) == ""
+
+
+def test_preview_palette_uses_block_palette_not_gray(env):
+    """preview 无 color_hex 时走 _block_color_hex 色板 → palette 彩色（不是灰度哈希）。"""
+    db = env.db()
+    try:
+        db.add(_task("pvcol", size_x=3, size_z=1, total=3, placed=0))
+        for x, block in enumerate(
+            ["minecraft:gray_concrete", "minecraft:red_concrete", "minecraft:white_concrete"]
+        ):
+            db.add(MapArtBlockState(task_id="pvcol", x=x, y=64, z=0, expected_block=block))
+        db.commit()
+    finally:
+        db.close()
+
+    d = env.client.get(f"{API}/map-art/tasks/pvcol/preview").json()
+    assert d["palette"] == ["#36393D", "#8E2020", "#CFD5D6"]
+    assert len(set(d["palette"])) == 3
+
+
+def test_materials_color_hex_fallback_to_block_palette(env):
+    """materials[].color_hex 为空 → 用 _block_color_hex(item_id) 回退非空。"""
+    db = env.db()
+    try:
+        db.add(_task("mcol", size_x=1, size_z=1, total=1, placed=0))
+        db.add(MapArtMaterial(task_id="mcol", item_id="minecraft:gray_concrete",
+                              display_name="灰色混凝土", required_count=1, color_hex=""))
+        db.commit()
+    finally:
+        db.close()
+
+    d = env.client.get(f"{API}/map-art/tasks/mcol/summary").json()
+    assert d["materials"][0]["color_hex"] == "#36393D"
+
+
+def test_map_art_task_logs_no_coordinator_empty(env):
+    """logs：无协调器 → 200 {"logs":[],"count":0}（不 500）。"""
+    r = env.client.get(f"{API}/map-art/tasks/no-such/logs")
+    assert r.status_code == 200
+    assert r.json() == {"logs": [], "count": 0}
+
+
+def test_map_art_task_logs_filters_fields_and_clamps_limit(env, monkeypatch):
+    """logs：只白名单 4 字段；limit clamp 1..500 并传给 activity.recent。"""
+    calls = []
+    rows = [
+        {"task_id": "t", "bot_id": "b1", "bot_name": "mf-001", "level": "info",
+         "message": "hello", "ts": "2026-12-22T01:02:03+00:00", "secret": "X"},
+        {"task_id": "t", "bot_id": "b2", "bot_name": "mf-002", "level": "warn",
+         "message": "world", "ts": "2026-12-22T01:02:04+00:00"},
+        {"task_id": "t", "bot_id": "b3", "bot_name": "mf-003", "level": "error",
+         "message": "boom", "ts": "2026-12-22T01:02:05+00:00"},
+    ]
+
+    class FakeActivity:
+        def recent(self, limit=100):
+            calls.append(limit)
+            return rows[-limit:]
+
+    class FakeCoord:
+        activity = FakeActivity()
+
+    monkeypatch.setattr(app_module, "resolve_coordinator", lambda tid: FakeCoord())
+    r = env.client.get(f"{API}/map-art/tasks/t/logs?limit=2")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["count"] == 2 and len(d["logs"]) == 2
+    assert set(d["logs"][0]) == {"bot_name", "level", "message", "ts"}
+    assert "secret" not in d["logs"][0]
+    assert calls[-1] == 2
+    _ = env.client.get(f"{API}/map-art/tasks/t/logs?limit=99999")
+    assert calls[-1] == 500
+
+
+def test_map_art_task_bots_inventory_no_coordinator(env):
+    """/bots/inventory：无协调器 → 200 {"bots":[]}。"""
+    r = env.client.get(f"{API}/map-art/tasks/no-such/bots/inventory")
+    assert r.status_code == 200
+    assert r.json() == {"bots": []}
+
+
+def test_map_art_task_bots_inventory_normalizes_shape(env, monkeypatch):
+    """/bots/inventory：coord.get_bot_inventory() 结果按契约字段白名单裁剪。"""
+
+    class FakeCoord:
+        async def get_bot_inventory(self):
+            return [{
+                "bot_id": "mf-001", "bot_name": "mf-001",
+                "items": [{"slot": 0, "name": "minecraft:white_concrete", "count": 64, "type": "x"}],
+                "total_items": 64, "empty_slots": 30, "total_slots": 36,
+                "health": 20, "food": 20, "extra": "drop-me",
+            }]
+
+    monkeypatch.setattr(app_module, "resolve_coordinator", lambda tid: FakeCoord())
+    d = env.client.get(f"{API}/map-art/tasks/t/bots/inventory").json()
+    assert len(d["bots"]) == 1
+    b = d["bots"][0]
+    assert set(b) == {"bot_id", "bot_name", "items", "total_items", "empty_slots",
+                     "total_slots", "health", "food"}
+    assert b["items"] == [{"slot": 0, "name": "minecraft:white_concrete", "count": 64}]
+    assert "extra" not in b
+
+
+def test_mf_bots_item_new_fields_from_snapshot(env):
+    """mf-bots item：auto_reconnect / action / dimension / region_label / inventory_items / 时间 / pid。"""
+    db = env.db()
+    try:
+        db.add(_instance(
+            "ni1", "mf-001", bot_engine="mineflayer", status="running",
+            bot_id="mf-001", auto_reconnect=True, pid=1234,
+            last_started_at=datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc),
+            last_stopped_at=None,
+            last_heartbeat_at=datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc),
+        ))
+        db.add(BotStatusSnapshot(
+            bot_id="mf-001", online=True, health=20, food=18,
+            dimension="overworld", region_label="base",
+            action="afk",
+            inventory_json=json.dumps([
+                {"item": "rotten_flesh", "count": 188, "slot": 4, "type": "x"},
+                {"item": "minecraft:stone", "count": 2},
+            ]),
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    item = env.client.get(f"{API}/mf-bots").json()["items"][0]
+    assert item["auto_reconnect"] is True
+    assert item["action"] == "afk"
+    assert item["dimension"] == "overworld"
+    assert item["region_label"] == "base"
+    assert item["inventory_items"] == [
+        {"item": "rotten_flesh", "count": 188},
+        {"item": "minecraft:stone", "count": 2},
+    ]
+    assert item["last_started_at"].startswith("2026-12-21")
+    assert item["last_stopped_at"] == ""
+    assert item["last_heartbeat_at"].startswith("2026-12-22")
+    assert item["pid"] == 1234
+
+
+def test_mf_bot_detail_200_and_404(env):
+    """单实例 GET：存在返回同结构 item；不存在 404；引擎不匹配 404。"""
+    db = env.db()
+    try:
+        db.add(_instance("di1", "mf-001", bot_engine="mineflayer", status="running"))
+        db.add(_instance("di2", "mcc-001", bot_engine="mcc", status="running"))
+        db.commit()
+    finally:
+        db.close()
+
+    r = env.client.get(f"{API}/mf-bots/di1")
+    assert r.status_code == 200
+    assert r.json()["instance_id"] == "di1"
+    assert set(r.json()) == ITEM_KEYS
+    assert env.client.get(f"{API}/mf-bots/no-such").status_code == 404
+    assert env.client.get(f"{API}/mf-bots/di2").status_code == 404  # mcc 引擎不在 mf-bots
+    assert env.client.get(f"{API}/mcc-instances/di2").status_code == 200
+
+
+def test_avatar_endpoint_200_png_mocked(env, monkeypatch):
+    """头像端点：mock _avatar_for_instance → 200 image/png。"""
+    db = env.db()
+    try:
+        db.add(_instance("av1", "mf-avatar", bot_engine="mineflayer"))
+        db.commit()
+    finally:
+        db.close()
+    png = app_module._encode_png_rgba(64, 64, bytes([255, 0, 0, 255]) * (64 * 64))
+    monkeypatch.setattr(app_module, "_avatar_for_instance", lambda instance_id: png)
+
+    r = env.client.get(f"{API}/mf-bots/av1/avatar")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/png")
+    assert r.content == png
+
+
+def test_avatar_endpoint_404_cases(env, monkeypatch):
+    """头像端点：不存在 404；有实例但无头像 → 404 JSON detail。"""
+    db = env.db()
+    try:
+        db.add(_instance("av2", "mf-avatar2", bot_engine="mineflayer"))
+        db.commit()
+    finally:
+        db.close()
+    assert env.client.get(f"{API}/mf-bots/no-such/avatar").status_code == 404
+    monkeypatch.setattr(app_module, "_avatar_for_instance", lambda instance_id: None)
+    r = env.client.get(f"{API}/mf-bots/av2/avatar")
+    assert r.status_code == 404
+    assert "detail" in r.json()
+
+
+def test_avatar_png_crop_head_8x8_to_64(env):
+    """_avatar_from_skin_png：裁 (8,8)-(15,15) 头部正面并放大 8 倍 → 64×64。"""
+    w = h = 16
+    pixels = bytearray(w * h * 4)
+    for i in range(w * h):
+        pixels[i * 4 + 3] = 255
+    # 头部正面左上角 (8,8) 涂红、右下角 (15,15) 涂蓝
+    pixels[(8 * w + 8) * 4:(8 * w + 8) * 4 + 4] = bytes([255, 0, 0, 255])
+    pixels[(15 * w + 15) * 4:(15 * w + 15) * 4 + 4] = bytes([0, 0, 255, 255])
+    skin = app_module._encode_png_rgba(w, h, pixels)
+
+    out = app_module._avatar_from_skin_png(skin)
+    ow, oh, op = app_module._decode_png_rgba(out)
+    assert (ow, oh) == (64, 64)
+    assert op[0:4] == bytes([255, 0, 0, 255])  # 放大后左上角 = 源 (8,8)
+    assert op[(63 * 64 + 63) * 4:(63 * 64 + 63) * 4 + 4] == bytes([0, 0, 255, 255])
+
+
+def test_avatar_for_instance_full_flow_and_cache(env, monkeypatch):
+    """_avatar_for_instance 完整链路（mock 网络）+ 成功缓存 1h / 失败负缓存 60s。"""
+    import vmtools_next.data.db as data_db_module
+
+    db = env.db()
+    try:
+        db.add(_instance(
+            "avfull", "mf-avfull", bot_engine="mineflayer", account_profile_id="ap-full",
+            # v0.2.0 热修：authserver/authenticate 只允许非 running（在线会顶掉 accessToken 踢 bot）
+            status="stopped",
+        ))
+        db.add(MccAccountProfileModel(
+            profile_id="ap-full", name="ap-full", auth_type="yggdrasil",
+            username="user@example.com", password_secret="pw-SECRET-123",
+            auth_server_url="https://skin.example", auth_api_path="/api/yggdrasil",
+        ))
+        db.commit()
+    finally:
+        db.close()
+    monkeypatch.setattr(data_db_module, "get_session_factory", lambda: env.Session)
+    app_module.clear_avatar_cache()
+
+    calls = []
+
+    def fake_http(url, payload=None):
+        calls.append((url, payload))
+        if url.endswith("/authserver/authenticate"):
+            assert payload["username"] == "user@example.com"
+            assert payload["password"] == "pw-SECRET-123"
+            assert payload["requestUser"] is True
+            assert payload["agent"] == {"name": "Minecraft", "version": 1}
+            return {"selectedProfile": {"id": "abc123", "name": "Player"}}
+        assert "/sessionserver/session/minecraft/profile/abc123" in url
+        value = base64.b64encode(json.dumps(
+            {"textures": {"SKIN": {"url": "https://cdn.example/skin.png"}}}
+        ).encode()).decode()
+        return {"properties": [{"name": "textures", "value": value}]}
+
+    skin = app_module._encode_png_rgba(16, 16, bytes([9, 8, 7, 255]) * (16 * 16))
+
+    class _Resp:
+        def read(self):
+            return skin
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(app_module, "_avatar_http_json", fake_http)
+    monkeypatch.setattr(app_module.urllib.request, "urlopen", lambda *a, **k: _Resp())
+
+    out = app_module._avatar_for_instance("avfull")
+    assert out is not None and out[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(calls) == 2
+    # 第二次命中缓存（不再发网络请求）
+    assert app_module._avatar_for_instance("avfull") == out
+    assert len(calls) == 2
+    # 缓存 TTL 约 3600s
+    import time as _time
+    exp, val = app_module._AVATAR_CACHE["avfull"]
+    assert val == out and exp - _time.time() > 3000
+
+    # 无档案实例 → None → 负缓存 60s
+    assert app_module._avatar_for_instance("no-such-instance") is None
+    exp2, val2 = app_module._AVATAR_CACHE["no-such-instance"]
+    assert val2 is None and exp2 - _time.time() <= 61
+
+
+def test_avatar_http_json_sends_mozilla_user_agent(monkeypatch):
+    """_avatar_http_json 必须带 User-Agent: Mozilla/5.0（皮肤站无 UA 会 403）。"""
+    captured = {}
+
+    class _Resp:
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["ua"] = req.get_header("User-agent")
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(app_module.urllib.request, "urlopen", fake_urlopen)
+    assert app_module._avatar_http_json("https://skin.example/x", {"a": 1}) == {"ok": True}
+    assert captured["ua"] == "Mozilla/5.0"
+    assert captured["url"] == "https://skin.example/x"
+
+
+def test_avatar_online_instance_never_authenticates(env, monkeypatch):
+    """v0.2.0 热修回归：status=running 且无 live username 时，绝不能走 authserver/authenticate。
+
+    实测事故：mf-001 在线时调头像 → authserver/authenticate 顶掉旧 accessToken →
+    health check 报「Bot mf-001 disconnected during health check」→ 实例 stopped。
+    """
+    import vmtools_next.data.db as data_db_module
+
+    db = env.db()
+    try:
+        db.add(_instance("avonline", "mf-avonline", bot_engine="mineflayer",
+                         account_profile_id="ap-online", status="running"))
+        db.add(MccAccountProfileModel(
+            profile_id="ap-online", name="ap-online", auth_type="yggdrasil",
+            username="user@example.com", password_secret="pw-SECRET-123",
+            auth_server_url="https://skin.example", auth_api_path="/api/yggdrasil",
+        ))
+        db.commit()
+    finally:
+        db.close()
+    monkeypatch.setattr(data_db_module, "get_session_factory", lambda: env.Session)
+    app_module.clear_avatar_cache()
+    monkeypatch.setattr(app_module, "_mineflayer_live_username", lambda inst: "")
+    calls = []
+    monkeypatch.setattr(app_module, "_avatar_http_json", lambda *a, **k: calls.append(a) or {})
+
+    assert app_module._avatar_for_instance("avonline") is None
+    assert calls == []  # 没有发出任何 auth 请求
