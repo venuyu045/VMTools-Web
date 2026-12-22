@@ -1,4 +1,4 @@
-# VMTools 安卓 APP · v0.2.0（2026-12-22，第二版：地图画体验修复 + Bot 管理起步）
+# VMTools 安卓 APP · v0.3.0（2026-12-22，第三版：Bot 管理全量移植）
 
 > 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
 > 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
@@ -6,18 +6,19 @@
 > **v0.1.1 闪退修复（2026-12-22）**：用户真机反馈 v0.1.0「登录后直接闪退，再也打不开」→ 根因 Compose BOM 2024.01.00 依赖错配（material3 1.1.2 与 animation-core 1.6.0 的 KeyframesSpec.at 字节码不兼容 → CircularProgressIndicator 首次组合 NoSuchMethodError）→ 升 BOM 2024.02.00（material3 1.2.0 + animation-core 1.6.1）修复，versionCode 3 / versionName 0.1.1 重打包。详见 `_work/android_app_discussion_2026-12-21/12-安卓APP第一版-闪退修复-2026-12-22.md`。
 > **v0.1.2 三页面加载失败修复（2026-12-22）**：上一轮 `/api/app/*` 未部署生产（404，只有走旧 `/api/auth/me` 的「我的」正常）→ 已 §11.3 部署 6 端点；另 summary 首调 9.6s > 旧 8s 超时 → 后端加 30s TTL 缓存 + App 读取超时 8s→30s（versionCode 4 / 0.1.2）。详见 `_work/android_app_discussion_2026-12-21/13-安卓APP第一版-三页面加载失败-2026-12-22.md`。
 > **v0.2.0（2026-12-22，第二版）**：主页三格等高 / AppCache 本地缓存 / 预览双指缩放拖动+色板彩色 / 材料色块 / 地图画全状态机控制+6 统计+Bot 增删+日志+背包 / Bot 详情页 + 皮肤站头像。详见 `_work/android_app_discussion_2026-12-21/14-安卓APP第二版-需求审视与实施方案-2026-12-22.md`、`15-…实施报告`、`16-…QA报告`。
+> **v0.3.0（2026-12-22，第三版）**：**Bot 管理全量移植** —— 列表页全量（排序/一键停止/强制终止/新建实例/删除/自动重连）+ 详情 7 tab（终端/账号/文件/背包/攻击/功能/插件）+ 实时终端（黑底、可拖动、1.5s 增量轮询、可发消息、§/ANSI 着色）+ 3D 预览 WebView + 移动控制/容器。详见 `_work/android_app_discussion_2026-12-21/18~21` 号报告。
 
 ## 版本与产物
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | `0.2.0` / `5` |
+| versionName / versionCode | `0.3.0` / `6` |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 签名 | Android debug 签名（apksigner v2 通过） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.2.0.apk`（8,374,045 B） |
-| APK SHA-256 | `aaf40c1d35daec6fe7040225de1916ede6478faf796897554e176a6aad63138c` |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.3.0.apk`（9,060,529 B） |
+| APK SHA-256 | `271eedd7e4954a864fe200049ef86c67e371b43ca36d50d0fdbcf87221de6b6f` |
 | 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
 ## 怎么编译
@@ -37,7 +38,7 @@ JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no
 
 ```text
 $ aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
-package: name='com.vmtools.app' versionCode='5' versionName='0.2.0' ...
+package: name='com.vmtools.app' versionCode='6' versionName='0.3.0' ...
 application-label:'VMTools'
 sdkVersion:'26'  targetSdkVersion:'34'
 uses-permission: name='android.permission.INTERNET'
@@ -45,10 +46,12 @@ $ apksigner verify --verbose app-debug.apk
 Verifies; Verified using v2 scheme (APK Signature Scheme v2): true
 ```
 
-## 已实现（v0.1.2 基础 + v0.2.0 见上）
+## 已实现（v0.1.2 基础 + v0.2.0 见上 + v0.3.0 Bot 管理全量移植）
 
 | 页面 | 数据源 | 能力 |
 |---|---|---|
+| **管理 · 列表（v0.3.0）** | `/api/app/mf-bots` · `/api/app/mcc-instances` | 排序（按名称/运行优先）、一键停止、强制终止所有、＋新建实例 9 字段、卡片 启动/停止/详情/删除/自动重连 Switch、「运行中 X / 共 Y」 |
+| **管理 · 详情 7 tab（v0.3.0）** | `/api/mcc/instances/*` · `/api/mcc-bots/*` · `/api/plugins/*` | 终端（黑底/可拖动/1.5s 轮询/可发送/§+ANSI 着色）· 账号 · 文件 · 背包（46 槽 + 移动控制 + 容器）· 攻击 · 功能（永昼）· 插件；顶部 PID/PORT/坐标/延迟 + 3D 预览 WebView |
 | **登录页** | `POST /api/auth/login`（`{game_id,password}`）| 服务器地址默认 `https://www.venusyu045.cn`、可改并保存到 SharedPreferences；role 必须 `admin`/`site_admin`，否则提示无权限；token 存 SharedPreferences 私有文件；任何接口 401 → 清 token 回登录页并提示「登录已过期」；密码可显示/隐藏 |
 | **主页** | `GET /api/app/home/summary` | 三格统计（在线 Bot / 在线玩家 / 仓库）、当前任务 hero 卡（百分比、placed/total、rate、ETA、进度条、点击进详情）、快捷入口（MF/MCC 管理、调度中心、地图画建造）、最近活动；刷新按钮 |
 | **管理（MF Bot 管理）** | `GET /api/app/mf-bots`；MCC 管理 tab → `GET /api/app/mcc-instances`（同结构） | 概览计数、搜索（Bot/服务器/任务）、全部/在线/离线/异常 筛选；Bot 卡：状态、当前任务+进度、背包 used/total、生命、饱食、位置、延迟；「查看任务 →」跳地图画详情 |

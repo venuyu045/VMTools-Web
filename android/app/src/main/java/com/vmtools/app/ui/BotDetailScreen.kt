@@ -1,7 +1,9 @@
 package com.vmtools.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,10 +13,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Switch
@@ -31,28 +34,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.vmtools.app.R
 import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
+import com.vmtools.app.data.BotManageApi
+import com.vmtools.app.data.BotPlayerState
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
-import com.vmtools.app.data.TerminalHistoryResponse
-import com.vmtools.app.data.TerminalLogLine
 import com.vmtools.app.ui.theme.VmColors
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Bot 详情页（v0.2.0 B2，新增）：
- * - 完整信息：slug / engine / 服务器 / 版本 / 账号 / auto_reconnect / 快照时间 / 动作状态 / 维度 / 区域 / PID
- * - 动作：启动 / 停止 / 重启 / 删除（AlertDialog 确认）/ 自动重连开关
- * - 终端历史（最近 100 行，只读）、背包快照、任务跳转
- * - 整页 LazyColumn（B4 性能）
+ * Bot 详情页（v0.3.0 重写 · 7 tab 框架）。
+ *
+ * 结构（自上而下，一条外层 LazyColumn 统一滚动）：
+ * - PageHeader + 详情摘要卡（头像/显示名/slug/引擎/状态）
+ * - 顶部 meta 行：PID / PORT / 实时坐标（MF，5s 轮询 /api/mcc-bots/{bot_id}/state）/ 延迟徽标（/api/ping，5s）
+ * - MF 3D 实时预览（默认折叠，点「展开 3D 预览」才 GET /api/auth/viewer-token → WebView 加载
+ *   {base}/viewer/{bot_id}/?t={token}；收起/离开即销毁 WebView）
+ * - 7 个横向可滚动 tab：终端 / 账号 / 文件 / 背包 / 攻击 / 功能 / 插件（后三个仅 subTab==0 的 MF 显示）
+ * - tab 内容：终端 = BotTerminalPane（自己实现，1.5s 增量轮询）；其余 6 个 tab 调队友的 composable
+ * - 保留 v0.2 的详情信息 / 动作（启动/停止/重启/删除/自动重连）/ 当前任务
  */
 @Composable
 fun BotDetailScreen(
@@ -64,7 +76,6 @@ fun BotDetailScreen(
     onUnauthorized: (String) -> Unit,
 ) {
     var state by remember(instanceId) { mutableStateOf<UiState<MfBotItem>>(UiState.Loading) }
-    var historyState by remember(instanceId) { mutableStateOf<UiState<TerminalHistoryResponse>>(UiState.Loading) }
     var reload by remember(instanceId) { mutableStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
@@ -73,6 +84,18 @@ fun BotDetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var autoOverride by remember(instanceId) { mutableStateOf<Boolean?>(null) }
     val scope = rememberCoroutineScope()
+
+    // 7 tab 框架：0 终端 / 1 账号 / 2 文件 / 3 背包 / 4 攻击 / 5 功能 / 6 插件
+    var activeTab by remember(instanceId) { mutableStateOf(0) }
+    // 顶部实时指标：实时坐标（MF） + 延迟徽标
+    var liveState by remember(instanceId) { mutableStateOf<BotPlayerState?>(null) }
+    var latencyMs by remember(instanceId) { mutableStateOf<Long?>(null) }
+
+    // MF 3D 预览：默认折叠；点开才取 viewer token 并加载 WebView；收起清空 URL → WebView 被移除销毁。
+    var previewExpanded by remember(instanceId) { mutableStateOf(false) }
+    var viewerUrl by remember(instanceId) { mutableStateOf<String?>(null) }
+    var viewerLoading by remember(instanceId) { mutableStateOf(false) }
+    var viewerErr by remember(instanceId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(instanceId, reload) {
         if (state !is UiState.Success) state = UiState.Loading
@@ -90,16 +113,24 @@ fun BotDetailScreen(
         }
     }
 
-    LaunchedEffect(instanceId, reload) {
-        if (historyState !is UiState.Success) historyState = UiState.Loading
-        when (val r = withContext(Dispatchers.IO) {
-            ApiClient.terminalHistory(session.baseUrl, session.token, instanceId, tail = 100)
-        }) {
-            is ApiResult.Ok -> historyState = UiState.Success(r.data)
-            is ApiResult.Err -> {
-                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else if (historyState !is UiState.Success) historyState = UiState.Error(r.message)
-            }
+    // 延迟徽标：/api/ping 5s 一次（与网页 probeLatency 同口径的 RTT）。
+    LaunchedEffect(instanceId) {
+        while (true) {
+            latencyMs = withContext(Dispatchers.IO) { BotManageApi.pingMs(session.baseUrl) }
+            delay(5000)
+        }
+    }
+
+    val loadedItem: MfBotItem? = (state as? UiState.Success<MfBotItem>)?.data
+    val liveBotId = if (subTab == 0) loadedItem?.botId.orEmpty() else ""
+
+    // 实时坐标：MF 才有；5s 轮询 /api/mcc-bots/{bot_id}/state 的 location / yaw / pitch。
+    LaunchedEffect(liveBotId) {
+        if (liveBotId.isBlank()) { liveState = null; return@LaunchedEffect }
+        while (true) {
+            val r = withContext(Dispatchers.IO) { BotManageApi.getBotState(session.baseUrl, session.token, liveBotId) }
+            if (r is ApiResult.Ok) liveState = r.data
+            delay(5000)
         }
     }
 
@@ -180,6 +211,45 @@ fun BotDetailScreen(
         }
     }
 
+    // B3：展开 3D 预览 → 取 viewer-token → 拼 {base}/viewer/{bot_id}/?t={token} → WebView 加载。
+    val togglePreview: () -> Unit = {
+        if (!previewExpanded) {
+            previewExpanded = true
+            viewerErr = null
+            val botId = loadedItem?.botId.orEmpty()
+            if (botId.isBlank()) {
+                viewerErr = "该实例未绑定 Bot，无法加载 3D 预览"
+            } else if (loadedItem?.status?.lowercase() != "running") {
+                viewerErr = "实例未运行，启动后可查看 3D 预览"
+            } else {
+                viewerLoading = true
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) { BotManageApi.viewerToken(session.baseUrl, session.token) }
+                    viewerLoading = false
+                    when (r) {
+                        is ApiResult.Ok -> {
+                            val base = ApiClient.normalizeBaseUrl(session.baseUrl).trimEnd('/')
+                            val encodedBot = URLEncoder.encode(botId, "UTF-8")
+                            val token = r.data
+                            viewerUrl = if (token.isBlank()) "$base/viewer/$encodedBot/"
+                            else "$base/viewer/$encodedBot/?t=${URLEncoder.encode(token, "UTF-8")}"
+                        }
+                        is ApiResult.Err -> {
+                            viewerErr = r.message
+                            if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                        }
+                    }
+                }
+            }
+        } else {
+            // 收起：清空 viewerUrl → AndroidView 移出组合 → WebView onRelease 里 destroy（关闭即销毁）。
+            previewExpanded = false
+            viewerUrl = null
+            viewerErr = null
+            viewerLoading = false
+        }
+    }
+
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -191,6 +261,10 @@ fun BotDetailScreen(
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
         )
     }
+
+    val tabTitles = if (subTab == 0) listOf("终端", "账号", "文件", "背包", "攻击", "功能", "插件")
+    else listOf("终端", "账号", "文件", "背包")
+    val safeTab = activeTab.coerceIn(0, tabTitles.lastIndex)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -219,13 +293,54 @@ fun BotDetailScreen(
                 val item = s.data
                 item { DetailProfileCard(session, subTab, instanceId, item) }
 
+                // D1/B2：顶部 meta 行 PID / PORT / 实时坐标（MF）/ 延迟徽标。
+                item { DetailMetaRow(subTab, item, liveState, latencyMs) }
+
+                // D2/B3：MF 3D 实时预览（仅 MF 且绑定 bot_id 才有）。
+                if (subTab == 0 && item.botId.isNotBlank()) {
+                    item {
+                        DetailPreviewBlock(
+                            expanded = previewExpanded,
+                            loading = viewerLoading,
+                            url = viewerUrl,
+                            error = viewerErr,
+                            onToggle = togglePreview,
+                        )
+                    }
+                }
+
+                // B1：7 个横向可滚动 tab 栏（MF 专属 tab 只在 subTab == 0 时出现）。
+                item {
+                    DetailTabBar(titles = tabTitles, selected = safeTab, onSelect = { activeTab = it })
+                }
+
+                // tab 内容：终端自研组件；其余调队友的 composable（签名见契约）。
+                item {
+                    when (safeTab) {
+                        0 -> BotTerminalPane(
+                            session = session,
+                            instanceId = item.instanceId,
+                            onUnauthorized = onUnauthorized,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        1 -> BotAccountTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                        2 -> BotFilesTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                        3 -> BotInventoryTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                        4 -> if (subTab == 0) BotCombatTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                        5 -> if (subTab == 0) BotFeatureTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                        6 -> if (subTab == 0) BotPluginTab(session = session, item = item, onUnauthorized = onUnauthorized, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+
+                // 以下保留 v0.2 的详情动作 / 详情信息 / 当前任务（不回退）。
                 item {
                     VmCard(padding = 12.dp, modifier = Modifier.padding(top = 8.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PillButton("启动", onClick = { doAction("start") }, modifier = Modifier.weight(1f),
-                                enabled = !busy, fontSize = 13)
+                                enabled = !busy && item.status.lowercase() != "running", fontSize = 13)
                             PillButton("停止", onClick = { doAction("stop") }, modifier = Modifier.weight(1f),
-                                bg = VmColors.Warning, fg = VmColors.White, enabled = !busy, fontSize = 13)
+                                bg = VmColors.Warning, fg = VmColors.White,
+                                enabled = !busy && item.status.lowercase() == "running", fontSize = 13)
                             PillButton("重启", onClick = { doAction("restart") }, modifier = Modifier.weight(1f),
                                 enabled = !busy, fontSize = 13)
                         }
@@ -285,6 +400,28 @@ fun BotDetailScreen(
                         InfoRow("上次启动", formatTime(item.lastStartedAt))
                         InfoRow("上次停止", formatTime(item.lastStoppedAt))
                         InfoRow("PID", item.pid?.toString() ?: "—")
+                        InfoRow("Bot ID", item.botId.ifBlank { "—" })
+                        InfoRow("MCP 端口", if (item.mcpPort > 0) item.mcpPort.toString() else "—")
+                        InfoRow("MC 服务器", if (item.mcServerHost.isBlank()) "—" else "${item.mcServerHost}:${item.mcServerPort}")
+                        InfoRow("账号模板", item.accountProfileId.ifBlank { "—" })
+                        InfoRow("程序模式", item.binaryMode.ifBlank { "—" })
+                    }
+                }
+
+                // B4：v0.2 的「背包快照」摘要仍保留（完整 46 槽交互在「背包」tab，由 BotInventoryTab 提供）。
+                if (item.inventoryItems.isNotEmpty()) {
+                    item { SectionTitle("背包快照") }
+                    item {
+                        VmCard(padding = 12.dp) {
+                            Text(
+                                "已用 ${item.inventoryUsed ?: "—"} / ${item.inventoryTotal ?: "—"} 槽",
+                                fontSize = 11.sp, color = VmColors.Muted,
+                            )
+                            Text(
+                                item.inventoryItems.joinToString(" · ") { "${it.item.substringAfter(':')} ×${it.count}" },
+                                fontSize = 12.sp, color = VmColors.Sec,
+                            )
+                        }
                     }
                 }
 
@@ -300,38 +437,6 @@ fun BotDetailScreen(
                             Text("查看任务 →", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                                 color = VmColors.Accent,
                                 modifier = Modifier.clickable { onOpenTask(item.task.taskId) }.padding(4.dp))
-                        }
-                    }
-                }
-
-                item { SectionTitle("终端历史（最近 100 行）") }
-                when (val h = historyState) {
-                    is UiState.Loading -> item { Text("终端历史加载中…", fontSize = 12.sp, color = VmColors.Muted) }
-                    is UiState.Error -> item { Text("终端历史加载失败：${h.message}", fontSize = 12.sp, color = VmColors.Danger) }
-                    is UiState.Success -> {
-                        val lines = h.data.items.takeLast(100)
-                        if (lines.isEmpty()) {
-                            item { Text("暂无终端历史", fontSize = 12.sp, color = VmColors.Muted) }
-                        } else {
-                            items(lines) { line -> TerminalLineRow(line) }
-                        }
-                    }
-                }
-
-                item { SectionTitle("背包快照") }
-                if (item.inventoryItems.isEmpty()) {
-                    item { Text("暂无背包快照", fontSize = 12.sp, color = VmColors.Muted) }
-                } else {
-                    item {
-                        VmCard(padding = 12.dp) {
-                            Text(
-                                "已用 ${item.inventoryUsed ?: "—"} / ${item.inventoryTotal ?: "—"} 槽",
-                                fontSize = 11.sp, color = VmColors.Muted,
-                            )
-                            Text(
-                                item.inventoryItems.joinToString(" · ") { "${it.item.substringAfter(':')} ×${it.count}" },
-                                fontSize = 12.sp, color = VmColors.Sec,
-                            )
                         }
                     }
                 }
@@ -369,13 +474,130 @@ private fun DetailProfileCard(session: Session, subTab: Int, instanceId: String,
     }
 }
 
+/** D1/B2：详情顶部 meta 行（可横向滚动）：PID / PORT / 实时坐标（MF） / 延迟徽标。 */
 @Composable
-private fun TerminalLineRow(line: TerminalLogLine) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-        Text(
-            "#${line.seq} · ${line.stream.ifBlank { "-" }} · ${formatClockTime(line.createdAt)}",
-            fontSize = 10.sp, color = VmColors.Muted,
-        )
-        Text(line.content, fontSize = 11.sp, color = VmColors.Ink, fontFamily = FontFamily.Monospace)
+private fun DetailMetaRow(subTab: Int, item: MfBotItem, live: BotPlayerState?, latencyMs: Long?) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MetaChip("PID ${item.pid?.toString() ?: "--"}")
+        MetaChip("PORT ${if (item.mcpPort > 0) item.mcpPort.toString() else "--"}")
+        if (subTab == 0) {
+            val coord = if (live == null) "—" else {
+                val x = live.x?.let { Math.round(it).toString() } ?: "—"
+                val y = live.y?.let { Math.round(it).toString() } ?: "—"
+                val z = live.z?.let { Math.round(it).toString() } ?: "—"
+                "x $x y $y z $z · yaw ${Math.round(live.yaw)}° · pitch ${Math.round(live.pitch)}°"
+            }
+            MetaChip("实时坐标 $coord")
+        }
+        val latencyColor = when {
+            latencyMs == null -> VmColors.Muted
+            latencyMs < 120 -> VmColors.Success
+            latencyMs < 400 -> VmColors.Warning
+            else -> VmColors.Danger
+        }
+        MetaChip(latencyMs?.let { "延迟 $it ms" } ?: "延迟 —", fg = latencyColor)
+    }
+}
+
+@Composable
+private fun MetaChip(text: String, fg: Color = VmColors.Sec) {
+    Box(
+        Modifier.clip(RoundedCornerShape(9.dp)).background(VmColors.Elev)
+            .border(1.dp, VmColors.Border, RoundedCornerShape(9.dp)).padding(horizontal = 8.dp, vertical = 5.dp),
+    ) {
+        Text(text, fontSize = 11.sp, color = fg)
+    }
+}
+
+/** B3：MF 3D 实时预览折叠块。展开才创建 AndroidView；收起即从组合移除并 destroy。 */
+@Composable
+private fun DetailPreviewBlock(
+    expanded: Boolean,
+    loading: Boolean,
+    url: String?,
+    error: String?,
+    onToggle: () -> Unit,
+) {
+    VmCard(padding = 10.dp, modifier = Modifier.padding(top = 8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("3D 实时预览", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                Text("MF 专用 · 点击展开后加载（省流量）", fontSize = 11.sp, color = VmColors.Muted)
+            }
+            Text(
+                if (expanded) "收起 3D 预览" else "展开 3D 预览",
+                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Accent,
+                modifier = Modifier.clip(RoundedCornerShape(99.dp)).background(VmColors.AccentSoft)
+                    .clickable(onClick = onToggle).padding(horizontal = 12.dp, vertical = 10.dp),
+            )
+        }
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            when {
+                loading -> Text("3D 预览加载中…", fontSize = 12.sp, color = VmColors.Muted)
+                !error.isNullOrBlank() -> Text("3D 预览加载失败：$error", fontSize = 12.sp, color = VmColors.Danger)
+                url != null -> ViewerWebView(url = url, modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(12.dp)))
+                else -> Text("3D 预览未加载", fontSize = 12.sp, color = VmColors.Muted)
+            }
+        }
+    }
+}
+
+/** Android 系统 WebView 加载 viewer iframe 同款 URL；离开组合时 pause + destroy（B3）。 */
+@Composable
+private fun ViewerWebView(url: String, modifier: Modifier = Modifier) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                webViewClient = WebViewClient()
+                loadUrl(url)
+            }
+        },
+        update = { wv -> if (wv.url != url) wv.loadUrl(url) },
+        onRelease = { wv ->
+            wv.onPause()
+            wv.destroy()
+        },
+    )
+}
+
+/** B1：7 个 tab 横向可滚动（Row + horizontalScroll），不挤成 7 等分小字。 */
+@Composable
+private fun DetailTabBar(titles: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 10.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        titles.forEachIndexed { i, t ->
+            val on = i == selected
+            val shape = RoundedCornerShape(99.dp)
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(shape)
+                    .background(if (on) VmColors.Ink else VmColors.Elev)
+                    .border(1.dp, if (on) VmColors.Ink else VmColors.Border, shape)
+                    .clickable { onSelect(i) }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    t,
+                    fontSize = 13.sp,
+                    color = if (on) VmColors.White else VmColors.Muted,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
     }
 }

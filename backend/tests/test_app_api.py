@@ -351,6 +351,9 @@ ITEM_KEYS = {
     # v0.2.0 新增字段
     "auto_reconnect", "action", "dimension", "region_label", "inventory_items",
     "last_started_at", "last_stopped_at", "last_heartbeat_at", "pid",
+    # v0.3.0 新增字段
+    "bot_id", "mcp_port", "mc_server_host", "mc_server_port",
+    "account_profile_id", "binary_mode",
 }
 
 
@@ -1271,3 +1274,97 @@ def test_avatar_online_instance_never_authenticates(env, monkeypatch):
 
     assert app_module._avatar_for_instance("avonline") is None
     assert calls == []  # 没有发出任何 auth 请求
+
+
+# ──────────────────────────────────────────────
+# v0.3.0 · /api/app 实例 item 新增 6 字段（18 号 §1.3-J / §2.1）
+# ──────────────────────────────────────────────
+
+def test_instance_item_v030_new_fields_list_and_detail(env):
+    """v0.3.0 J1：列表与详情 item 都带 6 个新字段，值与实例行一致。"""
+    db = env.db()
+    try:
+        mf = _instance(
+            "v3i1", "mf-v3-001", bot_engine="mineflayer", status="running",
+            bot_id="mf-bot-v3-001", account_profile_id="ap-v3-001", binary_mode="copy",
+        )
+        mf.mcp_port = 33101
+        mf.mc_server_host = "play.example.com"
+        mf.mc_server_port = 25566
+        mcc = _instance(
+            "v3i2", "mcc-v3-001", bot_engine="mcc", status="stopped",
+            bot_id="mcc-bot-v3-001",
+        )
+        mcc.mcp_port = 33102
+        db.add_all([mf, mcc])
+        db.commit()
+    finally:
+        db.close()
+
+    mf_list = env.client.get(f"{API}/mf-bots").json()["items"][0]
+    mf_detail = env.client.get(f"{API}/mf-bots/v3i1").json()
+    for item in (mf_list, mf_detail):
+        assert set(item) == ITEM_KEYS
+        assert item["bot_id"] == "mf-bot-v3-001"
+        assert item["mcp_port"] == 33101
+        assert item["mc_server_host"] == "play.example.com"
+        assert item["mc_server_port"] == 25566
+        assert item["account_profile_id"] == "ap-v3-001"
+        assert item["binary_mode"] == "copy"
+
+    mcc_list = env.client.get(f"{API}/mcc-instances").json()["items"][0]
+    mcc_detail = env.client.get(f"{API}/mcc-instances/v3i2").json()
+    for item in (mcc_list, mcc_detail):
+        assert set(item) == ITEM_KEYS
+        assert item["bot_id"] == "mcc-bot-v3-001"
+        assert item["mcp_port"] == 33102
+        assert item["mc_server_host"] == "mangocraft.cn"
+        assert item["mc_server_port"] == 25565
+        assert item["account_profile_id"] == ""  # None 兜底 → ""
+        assert item["binary_mode"] == "symlink"
+
+
+def test_instance_item_v030_new_fields_null_fallback(env):
+    """v0.3.0 J1：新字段空值容错，None → "" / 0 不抛异常。"""
+    inst = _instance("v3null", "v3-null", bot_engine="mineflayer")
+    inst.bot_id = None
+    inst.mcp_port = None
+    inst.mc_server_host = None
+    inst.mc_server_port = None
+    inst.account_profile_id = None
+    inst.binary_mode = None
+
+    item = app_module._instance_item(inst, None, None, None)
+    assert item["bot_id"] == ""
+    assert item["mcp_port"] == 0
+    assert item["mc_server_host"] == ""
+    assert item["account_profile_id"] == ""
+    assert item["binary_mode"] == ""
+    assert isinstance(item["mc_server_port"], int)
+
+
+def test_instance_item_v030_new_fields_no_secret_leak(env):
+    """v0.3.0 J3：新字段严格白名单，不新增 token/password 类字段，也不回显 secret 值。"""
+    db = env.db()
+    try:
+        db.add(_instance(
+            "v3s1", "mf-v3-secret", bot_engine="mineflayer",
+            account_profile_id="ap-v3-secret", binary_mode="symlink",
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    for r in (env.client.get(f"{API}/mf-bots"), env.client.get(f"{API}/mf-bots/v3s1")):
+        assert r.status_code == 200
+        assert "TOP-SECRET-DO-NOT-LEAK" not in r.text
+        assert "mcp_auth_token_secret" not in r.text
+        assert "mcp_auth_token_hash" not in r.text
+        assert "password_secret" not in r.text
+        items = r.json().get("items") or [r.json()]
+        for item in items:
+            assert set(item) == ITEM_KEYS
+            assert not any(
+                ("secret" in k.lower() or "token" in k.lower() or "password" in k.lower())
+                for k in item
+            )

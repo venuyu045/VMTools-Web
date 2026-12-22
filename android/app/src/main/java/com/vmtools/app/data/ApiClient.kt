@@ -43,7 +43,8 @@ object ApiClient {
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    private fun request(
+    /** v0.3.0：从 private 放宽到 internal，供同包 `BotManageApi.kt` 复用（同一模块内可见）。 */
+    internal fun request(
         method: String,
         baseUrl: String,
         path: String,

@@ -816,6 +816,13 @@ def _instance_item(
         "last_stopped_at": _iso(getattr(instance, "last_stopped_at", None)),
         "last_heartbeat_at": _iso(getattr(instance, "last_heartbeat_at", None)),
         "pid": pid_val,
+        # ── v0.3.0 新增（只增不改既有字段）：Bot 管理全量移植 ──
+        "bot_id": str(instance.bot_id or ""),
+        "mcp_port": int(getattr(instance, "mcp_port", 0) or 0),
+        "mc_server_host": host,
+        "mc_server_port": int(port),
+        "account_profile_id": str(instance.account_profile_id or ""),
+        "binary_mode": str(instance.binary_mode or ""),
     }
 
 
