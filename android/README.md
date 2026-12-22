@@ -1,20 +1,21 @@
-# VMTools 安卓 APP · v0.1.0 第一版（2026-12-22）
+# VMTools 安卓 APP · v0.1.1（2026-12-22，v0.1.0 第一版 + 闪退修复）
 
 > 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
 > 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
 > 范围契约见 `_work/android_app_discussion_2026-12-21/09-安卓APP第一版-实施方案-2026-12-22.md` §2。
+> **v0.1.1 闪退修复（2026-12-22）**：用户真机反馈 v0.1.0「登录后直接闪退，再也打不开」→ 根因 Compose BOM 2024.01.00 依赖错配（material3 1.1.2 与 animation-core 1.6.0 的 KeyframesSpec.at 字节码不兼容 → CircularProgressIndicator 首次组合 NoSuchMethodError）→ 升 BOM 2024.02.00（material3 1.2.0 + animation-core 1.6.1）修复，versionCode 3 / versionName 0.1.1 重打包。详见 `_work/android_app_discussion_2026-12-21/12-安卓APP第一版-闪退修复-2026-12-22.md`。
 
 ## 版本与产物
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | `0.1.0` / `2` |
+| versionName / versionCode | `0.1.1` / `3` |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 签名 | Android debug 签名（apksigner v2 通过） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.1.0.apk`（8,027,473 B / 7.7 MB） |
-| APK SHA-256 | `534e24f477264879ec880e84ca24b3098362f15b30fe3861e8a8943f0445e44a` |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.1.1.apk`（8,192,137 B / 7.8 MB） |
+| APK SHA-256 | `b69477b733fff0dc33ce0bb626ee5c65693390b001359c46bd40889e11912a46` |
 | 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
 ## 怎么编译
@@ -26,7 +27,7 @@ JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no
 # BUILD SUCCESSFUL
 ```
 
-工具链：AGP 8.1.4、Kotlin 1.9.22、Compose BOM 2024.01.00（Compose Compiler 1.5.8）、Java 17。
+工具链：AGP 8.1.4、Kotlin 1.9.22、Compose BOM 2024.02.00（Compose Compiler 1.5.8）、Java 17。
 依赖：Jetpack Compose（ui/foundation/material3）、activity-compose、core-ktx、lifecycle-runtime-ktx；
 网络只用 `HttpURLConnection` + `org.json`，没有引入第三方网络库。
 
@@ -34,7 +35,7 @@ JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no
 
 ```text
 $ aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
-package: name='com.vmtools.app' versionCode='2' versionName='0.1.0' ...
+package: name='com.vmtools.app' versionCode='3' versionName='0.1.1' ...
 application-label:'VMTools'
 sdkVersion:'26'  targetSdkVersion:'34'
 uses-permission: name='android.permission.INTERNET'
@@ -42,7 +43,7 @@ $ apksigner verify --verbose app-debug.apk
 Verifies; Verified using v2 scheme (APK Signature Scheme v2): true
 ```
 
-## 已实现（v0.1.0）
+## 已实现（v0.1.1）
 
 | 页面 | 数据源 | 能力 |
 |---|---|---|
@@ -64,7 +65,7 @@ android/
 ├── settings.gradle / gradle.properties
 ├── README.md
 └── app/
-    ├── build.gradle                 # Compose BOM、versionName 0.1.0、versionCode 2
+    ├── build.gradle                 # Compose BOM 2024.02.00、versionName 0.1.1、versionCode 3
     └── src/main/
         ├── AndroidManifest.xml      # INTERNET 权限；单 Activity 竖屏
         ├── java/com/vmtools/app/
@@ -77,7 +78,7 @@ android/
         └── res/drawable/ic_nav_*.xml 等矢量图标
 ```
 
-## 已知限制（v0.1.0）
+## 已知限制（v0.1.1）
 
 - **无模拟器/真机**：只验证了 Gradle 编译（BUILD SUCCESSFUL）、aapt 包信息、apksigner v2 签名；**没有实际启动过 UI**（无 Android 模拟器）。布局、Canvas 预览的实际观感需真机复核。
 - `docs/screenshots/` 下的截图仍是 12-21 初版样品的旧图（仅存档，不代表 v0.1.0 界面）；本机无模拟器未生成新截图。
