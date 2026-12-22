@@ -169,6 +169,7 @@ cd ../frontend && npm install && npm run build
 - [开发与验收报告（docs/dev/）](docs/dev/) —— 2026-12 最新：地图画全流程、调度中心、strip_sweep 条带扫掠、流式加载改造
 - [流式加载改造-实施报告-2026-12-14](docs/dev/流式加载改造-实施报告-2026-12-14.md)
 - [安卓 APP 初版样品说明（2026-12-21）](docs/dev/2026-12-21-安卓APP首版样品-说明.md) —— 分支 `vmtools-app-preview-20261221`，代码 `android/`（UI 样品，未接后端）
+- [安卓 APP 第一版（v0.1.0）说明（2026-12-22）](docs/dev/2026-12-22-安卓APP第一版-说明.md) —— 同分支 `android/`，Kotlin + Compose 三屏真数据版 + 后端 `/api/app/*` BFF
 
 ## 许可证
 

@@ -1,4 +1,5 @@
-// VMTools 安卓 APP · 初版样品（仅演示 UI；不接后端）
+// VMTools 安卓 APP · v0.1.0（Kotlin + Jetpack Compose 正式工程）
 plugins {
     id 'com.android.application' version '8.1.4' apply false
+    id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
 }

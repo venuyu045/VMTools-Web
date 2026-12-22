@@ -1,0 +1,420 @@
+package com.vmtools.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/* ───────────────────────── 通用 JSON 小工具（对缺字段/空值宽容） ───────────────────────── */
+
+internal fun JSONObject.str(key: String, def: String = ""): String =
+    if (isNull(key)) def else optString(key, def)
+
+internal fun JSONObject.num(key: String, def: Double = 0.0): Double =
+    if (isNull(key)) def else optDouble(key, def)
+
+internal fun JSONObject.int(key: String, def: Int = 0): Int =
+    if (isNull(key)) def else optInt(key, def)
+
+internal fun JSONObject.lng(key: String, def: Long = 0L): Long =
+    if (isNull(key)) def else optLong(key, def)
+
+internal fun JSONObject.bool(key: String, def: Boolean = false): Boolean =
+    if (isNull(key)) def else optBoolean(key, def)
+
+internal fun JSONObject.numOrNull(key: String): Double? =
+    if (isNull(key)) null else optDouble(key)
+
+internal fun JSONObject.intOrNull(key: String): Int? =
+    if (isNull(key)) null else optInt(key)
+
+internal fun JSONObject.lngOrNull(key: String): Long? =
+    if (isNull(key)) null else optLong(key)
+
+internal fun JSONObject.strOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key, "")
+
+private fun JSONObject.obj(key: String): JSONObject = optJSONObject(key) ?: JSONObject()
+
+private fun JSONObject.objList(key: String): List<JSONObject> {
+    val arr = optJSONArray(key) ?: return emptyList()
+    val out = ArrayList<JSONObject>(arr.length())
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i)
+        if (o != null) out.add(o)
+    }
+    return out
+}
+
+private fun JSONArray.intList(): List<Int> {
+    val out = ArrayList<Int>(length())
+    for (i in 0 until length()) out.add(optInt(i, 0))
+    return out
+}
+
+/* ───────────────────────── 登录 / 用户 ───────────────────────── */
+
+data class LoginResult(
+    val token: String,
+    val userId: String,
+    val gameId: String,
+    val role: String,
+)
+
+data class UserInfo(
+    val id: String = "",
+    val gameId: String = "",
+    val displayName: String = "",
+    val role: String = "",
+    val status: String = "",
+    val organizationId: String? = null,
+    val lastSeenAt: String? = null,
+)
+
+fun parseUserInfo(o: JSONObject): UserInfo = UserInfo(
+    id = o.str("id"),
+    gameId = o.str("game_id"),
+    displayName = o.str("display_name"),
+    role = o.str("role"),
+    status = o.str("status"),
+    organizationId = o.strOrNull("organization_id"),
+    lastSeenAt = o.strOrNull("last_seen_at"),
+)
+
+/* ───────────────────────── 主页 /api/app/home/summary ───────────────────────── */
+
+data class HomeStats(
+    val onlineBots: Int = 0,
+    val totalBots: Int = 0,
+    val onlinePlayers: Int = 0,
+    val warehouses: Int = 0,
+    val totalItems: Long = 0,
+)
+
+data class HomeCurrentTask(
+    val taskId: String = "",
+    val name: String = "",
+    val status: String = "",
+    val percent: Double = 0.0,
+    val placed: Long = 0,
+    val total: Long = 0,
+    val rate: Double = 0.0,
+    val etaSeconds: Long? = null,
+    val sizeX: Int = 0,
+    val sizeZ: Int = 0,
+    val botName: String = "",
+)
+
+data class HomeQuick(
+    val mfOnline: Int = 0,
+    val mfTotal: Int = 0,
+    val mccOnline: Int = 0,
+    val mccTotal: Int = 0,
+    val dispatchQueue: Int = 0,
+    val mapArtRunning: Int = 0,
+)
+
+data class ActivityItem(
+    val kind: String = "",
+    val text: String = "",
+    val time: String = "",
+)
+
+data class HomeSummary(
+    val generatedAt: String = "",
+    val stats: HomeStats = HomeStats(),
+    val currentTask: HomeCurrentTask? = null,
+    val quick: HomeQuick = HomeQuick(),
+    val recentActivity: List<ActivityItem> = emptyList(),
+)
+
+fun parseHomeSummary(o: JSONObject): HomeSummary {
+    val st = o.obj("stats")
+    val q = o.obj("quick")
+    val qmf = q.obj("mf_bots")
+    val qmcc = q.obj("mcc_instances")
+    val ct = o.optJSONObject("current_task")?.takeIf { it.length() > 0 }
+    return HomeSummary(
+        generatedAt = o.str("generated_at"),
+        stats = HomeStats(
+            onlineBots = st.int("online_bots"),
+            totalBots = st.int("total_bots"),
+            onlinePlayers = st.int("online_players"),
+            warehouses = st.int("warehouses"),
+            totalItems = st.lng("total_items"),
+        ),
+        currentTask = ct?.let {
+            HomeCurrentTask(
+                taskId = it.str("task_id"),
+                name = it.str("name"),
+                status = it.str("status"),
+                percent = it.num("percent"),
+                placed = it.lng("placed"),
+                total = it.lng("total"),
+                rate = it.num("rate"),
+                etaSeconds = it.lngOrNull("eta_seconds"),
+                sizeX = it.int("size_x"),
+                sizeZ = it.int("size_z"),
+                botName = it.str("bot_name"),
+            )
+        },
+        quick = HomeQuick(
+            mfOnline = qmf.int("online"),
+            mfTotal = qmf.int("total"),
+            mccOnline = qmcc.int("online"),
+            mccTotal = qmcc.int("total"),
+            dispatchQueue = q.int("dispatch_queue"),
+            mapArtRunning = q.int("map_art_running"),
+        ),
+        recentActivity = o.objList("recent_activity").map {
+            ActivityItem(kind = it.str("kind"), text = it.str("text"), time = it.str("time"))
+        },
+    )
+}
+
+/* ───────────────────────── MF Bot 管理 /api/app/mf-bots（mcc-instances 同构） ───────────────────────── */
+
+data class MfBotSummary(
+    val total: Int = 0,
+    val online: Int = 0,
+    val offline: Int = 0,
+    val error: Int = 0,
+)
+
+data class MfBotTask(
+    val taskId: String = "",
+    val name: String = "",
+    val progress: Double = 0.0,
+)
+
+data class BotPosition(
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val z: Double = 0.0,
+)
+
+data class MfBotItem(
+    val instanceId: String = "",
+    val slug: String = "",
+    val displayName: String = "",
+    val botEngine: String = "",
+    val status: String = "",
+    val online: Boolean = false,
+    val mcUsername: String = "",
+    val server: String = "",
+    val mcVersion: String = "",
+    val task: MfBotTask? = null,
+    val inventoryUsed: Int? = null,
+    val inventoryTotal: Int? = null,
+    val health: Double? = null,
+    val food: Double? = null,
+    val position: BotPosition? = null,
+    val latencyMs: Long? = null,
+)
+
+data class MfBotsResponse(
+    val summary: MfBotSummary = MfBotSummary(),
+    val items: List<MfBotItem> = emptyList(),
+)
+
+fun parseMfBots(o: JSONObject): MfBotsResponse {
+    val sm = o.obj("summary")
+    return MfBotsResponse(
+        summary = MfBotSummary(
+            total = sm.int("total"),
+            online = sm.int("online"),
+            offline = sm.int("offline"),
+            error = sm.int("error"),
+        ),
+        items = o.objList("items").map { it ->
+            val t = it.optJSONObject("task")?.takeIf { t0 -> t0.length() > 0 }
+            val p = it.optJSONObject("position")
+            MfBotItem(
+                instanceId = it.str("instance_id"),
+                slug = it.str("slug"),
+                displayName = it.str("display_name").ifBlank { it.str("slug") },
+                botEngine = it.str("bot_engine"),
+                status = it.str("status"),
+                online = it.bool("online"),
+                mcUsername = it.str("mc_username"),
+                server = it.str("server"),
+                mcVersion = it.str("mc_version"),
+                task = t?.let { x -> MfBotTask(x.str("task_id"), x.str("name"), x.num("progress")) },
+                inventoryUsed = it.intOrNull("inventory_used"),
+                inventoryTotal = it.intOrNull("inventory_total"),
+                health = it.numOrNull("health"),
+                food = it.numOrNull("food"),
+                position = p?.let { x -> BotPosition(x.num("x"), x.num("y"), x.num("z")) },
+                latencyMs = it.lngOrNull("latency_ms"),
+            )
+        },
+    )
+}
+
+/* ───────────────────────── 地图画任务：列表 / summary / preview ───────────────────────── */
+
+data class MapArtTaskItem(
+    val taskId: String = "",
+    val name: String = "",
+    val status: String = "",
+    val percent: Double = 0.0,
+    val placed: Long = 0,
+    val total: Long = 0,
+    val sizeX: Int = 0,
+    val sizeZ: Int = 0,
+    val updatedAt: String = "",
+)
+
+data class MapArtTasksResponse(
+    val tasks: List<MapArtTaskItem> = emptyList(),
+    val total: Int = 0,
+)
+
+fun parseMapArtTasks(o: JSONObject): MapArtTasksResponse = MapArtTasksResponse(
+    tasks = o.objList("tasks").map {
+        MapArtTaskItem(
+            taskId = it.str("task_id"),
+            name = it.str("name"),
+            status = it.str("status"),
+            percent = it.num("percent"),
+            placed = it.lng("placed"),
+            total = it.lng("total"),
+            sizeX = it.int("size_x"),
+            sizeZ = it.int("size_z"),
+            updatedAt = it.str("updated_at"),
+        )
+    },
+    total = o.int("total"),
+)
+
+data class MapArtBand(val x0: Int = 0, val z0: Int = 0, val x1: Int = 0, val z1: Int = 0)
+
+data class MapArtBot(
+    val botId: String = "",
+    val botName: String = "",
+    val state: String = "",
+    val x: Double? = null,
+    val y: Double? = null,
+    val z: Double? = null,
+    val band: List<Int>? = null,
+    val rate: Double = 0.0,
+)
+
+data class MapArtMaterial(
+    val itemId: String = "",
+    val displayName: String = "",
+    val required: Long = 0,
+    val placed: Long = 0,
+    val colorHex: String = "",
+)
+
+data class MapArtSummary(
+    val taskId: String = "",
+    val name: String = "",
+    val status: String = "",
+    val buildMode: String = "",
+    val pauseReason: String? = null,
+    val errorMessage: String = "",
+    val percent: Double = 0.0,
+    val placed: Long = 0,
+    val total: Long = 0,
+    val verified: Long = 0,
+    val rate: Double = 0.0,
+    val etaSeconds: Long? = null,
+    val sizeX: Int = 0,
+    val sizeZ: Int = 0,
+    val originX: Double = 0.0,
+    val originY: Double = 0.0,
+    val originZ: Double = 0.0,
+    val bots: List<MapArtBot> = emptyList(),
+    val bands: List<MapArtBand> = emptyList(),
+    val materials: List<MapArtMaterial> = emptyList(),
+    val updatedAt: String = "",
+)
+
+fun parseMapArtSummary(o: JSONObject): MapArtSummary {
+    val size = o.obj("size")
+    val origin = o.obj("origin")
+    return MapArtSummary(
+        taskId = o.str("task_id"),
+        name = o.str("name"),
+        status = o.str("status"),
+        buildMode = o.str("build_mode"),
+        pauseReason = o.strOrNull("pause_reason"),
+        errorMessage = o.str("error_message"),
+        percent = o.num("percent"),
+        placed = o.lng("placed"),
+        total = o.lng("total"),
+        verified = o.lng("verified"),
+        rate = o.num("rate"),
+        etaSeconds = o.lngOrNull("eta_seconds"),
+        sizeX = size.int("x"),
+        sizeZ = size.int("z"),
+        originX = origin.num("x"),
+        originY = origin.num("y"),
+        originZ = origin.num("z"),
+        bots = o.objList("bots").map {
+            MapArtBot(
+                botId = it.str("bot_id"),
+                botName = it.str("bot_name"),
+                state = it.str("state"),
+                x = it.numOrNull("x"),
+                y = it.numOrNull("y"),
+                z = it.numOrNull("z"),
+                band = it.optJSONArray("band")?.intList(),
+                rate = it.num("rate"),
+            )
+        },
+        bands = o.objList("bands").map {
+            MapArtBand(it.int("x0"), it.int("z0"), it.int("x1"), it.int("z1"))
+        },
+        materials = o.objList("materials").map {
+            MapArtMaterial(
+                itemId = it.str("item_id"),
+                displayName = it.str("display_name"),
+                required = it.lng("required"),
+                placed = it.lng("placed"),
+                colorHex = it.str("color_hex"),
+            )
+        },
+        updatedAt = o.str("updated_at"),
+    )
+}
+
+/** 2D 预览：palette 是颜色表，runs 的每条 = [z, x0, x1, palette_index]。 */
+data class MapArtPreview(
+    val taskId: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val gridW: Int = 0,
+    val gridH: Int = 0,
+    val scale: Int = 1,
+    val palette: List<String> = emptyList(),
+    val runs: List<IntArray> = emptyList(),
+    val version: Int = 0,
+)
+
+fun parseMapArtPreview(o: JSONObject): MapArtPreview {
+    val pal = o.optJSONArray("palette")
+    val palette = ArrayList<String>(pal?.length() ?: 0)
+    if (pal != null) for (i in 0 until pal.length()) palette.add(pal.optString(i, ""))
+    val runsArr = o.optJSONArray("runs")
+    val runs = ArrayList<IntArray>(runsArr?.length() ?: 0)
+    if (runsArr != null) {
+        for (i in 0 until runsArr.length()) {
+            val r = runsArr.optJSONArray(i) ?: continue
+            if (r.length() >= 4) runs.add(intArrayOf(r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)))
+        }
+    }
+    return MapArtPreview(
+        taskId = o.str("task_id"),
+        width = o.int("width"),
+        height = o.int("height"),
+        gridW = o.int("grid_w"),
+        gridH = o.int("grid_h"),
+        scale = o.int("scale", 1),
+        palette = palette,
+        runs = runs,
+        version = o.int("version"),
+    )
+}
+
+data class ControlResult(val status: String = "", val message: String = "")

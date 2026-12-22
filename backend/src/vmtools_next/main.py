@@ -36,6 +36,8 @@ from vmtools_next.api.routers.build_map_art import router as map_art_router
 from vmtools_next.api.routers.lixiangxiang import router as lixiangxiang_router
 from vmtools_next.api.routers.tasks import router as tasks_router
 from vmtools_next.api.routers.access import router as access_router
+# 安卓 APP 第一版（v0.1.0）只读 BFF 聚合接口（/api/app/*）
+from vmtools_next.api.routers.app import router as app_router
 # 2026-12-11 调度中心（服务器维护状态机 / Bot 队列 / AFK / 状态快照）
 from vmtools_next.api.routers.dispatch import router as dispatch_router
 from vmtools_next.api.routers.fashion import router as fashion_router
@@ -607,6 +609,7 @@ def create_app() -> FastAPI:
     app.include_router(lixiangxiang_router)
     app.include_router(tasks_router)
     app.include_router(access_router)
+    app.include_router(app_router)
     # 调度中心（服务器维护状态机 / Bot 状态 / 队列 / AFK）
     app.include_router(dispatch_router)
     # 打印机控制面（依赖 printer 插件已加载）

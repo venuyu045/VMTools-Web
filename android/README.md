@@ -1,45 +1,94 @@
-# VMTools 安卓 APP · 初版样品（2026-12-21）
+# VMTools 安卓 APP · v0.1.0 第一版（2026-12-22）
 
-> 同仓分支 `vmtools-app-preview-20261221`（代码仓库 `vmtools-next/` 内 `android/` 目录）。
-> **这是静态 UI 样品**：三屏（主页 / MF Bot 管理 / 地图画建造）+ 本地可点的切换；数据写死为示意，不接后端。
-> 目标：给用户「明天早上看样品」——看布局、看配色、看交互感觉。
+> 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
+> 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
+> 范围契约见 `_work/android_app_discussion_2026-12-21/09-安卓APP第一版-实施方案-2026-12-22.md` §2。
 
-## 怎么打开
+## 版本与产物
 
-- APK：`/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.1.0-preview.apk`
-  （应用名「VMTools 样品」，包名 `com.vmtools.app`，versionName `0.1.0-preview`，minSdk 26 / targetSdk 34，debug 签名）。
-- 三屏预览图：`/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/prototype/00-三屏总览.png`
-  （单屏：01-主页.png / 02-mfbot管理.png / 03-地图画建造.png）。
-- 编译：`cd android && JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no-daemon assembleDebug`
-  → `android/app/build/outputs/apk/debug/app-debug.apk`。
-
-## 已实现的三屏（全部纯 Java + 原生 View，无第三方依赖）
-
-| 屏 | 能点/能看什么 |
+| 项 | 值 |
 |---|---|
-| **主页** | 蓝色（已改网站配色：陶土橙）hero 卡：老王白丝 63.3% / 466,691 / 737,452 / 4.8 块/s；三格统计；四个快捷入口（点 MF Bot 管理 / 地图画建造 可切屏）；最近活动；底部 4 Tab |
-| **MF Bot 管理** | MF 管理 / MCC 管理 tab；搜索框；全部/在线/离线/异常 筛选（静态）；4 张 Bot 卡（mf-001 在线、mf-003 在线、mf-002 离线、mf-006 异常）；「查看」→ 地图画建造；「＋ 新建 MF 实例」 |
-| **地图画建造** | 2D 本地预览（自绘 MosaicView：像素画 + 绿色扫描带框 + 橙色 Bot 点）；63.3% 进度条；已校验 / 扫描带 37/117 / mf-001 在线；**「暂停」可点，点完变「继续」**（本地演示态）；停止；3 张信息卡 |
+| 包名 | `com.vmtools.app` |
+| versionName / versionCode | `0.1.0` / `2` |
+| 应用名 | `VMTools` |
+| minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
+| 签名 | Android debug 签名（apksigner v2 通过） |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.1.0.apk`（8,027,473 B / 7.7 MB） |
+| APK SHA-256 | `534e24f477264879ec880e84ca24b3098362f15b30fe3861e8a8943f0445e44a` |
+| 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
-底部 4 Tab：主页 / 任务 / 管理 / 我的 —— 可切屏：主页→主页，任务→地图画建造，管理→MF Bot 管理，我的→Toast。
+## 怎么编译
 
-**已知限制**：初版样品纯前端演示、不接后端，所有数字写死（取自 12-20 真任务 4d66828fc4e7「老王白丝」的进度数字）；没有登录、没有网络请求；
-无真机/模拟器验证（本机无 Android 模拟器）——只验证了 Gradle 编译通过、aapt 包信息、apksigner v2 通过。
-**正式版** 仍按已定：Kotlin + Jetpack Compose + 接 vmtools-next API（此样品只是 App UI 层的第一张图）。
+```bash
+cd /workspace/vmtools-app-preview/android
+JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no-daemon assembleDebug
+# → app/build/outputs/apk/debug/app-debug.apk
+# BUILD SUCCESSFUL
+```
 
-## 工程设计（样品范围）
+工具链：AGP 8.1.4、Kotlin 1.9.22、Compose BOM 2024.01.00（Compose Compiler 1.5.8）、Java 17。
+依赖：Jetpack Compose（ui/foundation/material3）、activity-compose、core-ktx、lifecycle-runtime-ktx；
+网络只用 `HttpURLConnection` + `org.json`，没有引入第三方网络库。
+
+验证（本机）：
+
+```text
+$ aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
+package: name='com.vmtools.app' versionCode='2' versionName='0.1.0' ...
+application-label:'VMTools'
+sdkVersion:'26'  targetSdkVersion:'34'
+uses-permission: name='android.permission.INTERNET'
+$ apksigner verify --verbose app-debug.apk
+Verifies; Verified using v2 scheme (APK Signature Scheme v2): true
+```
+
+## 已实现（v0.1.0）
+
+| 页面 | 数据源 | 能力 |
+|---|---|---|
+| **登录页** | `POST /api/auth/login`（`{game_id,password}`）| 服务器地址默认 `https://www.venusyu045.cn`、可改并保存到 SharedPreferences；role 必须 `admin`/`site_admin`，否则提示无权限；token 存 SharedPreferences 私有文件；任何接口 401 → 清 token 回登录页并提示「登录已过期」；密码可显示/隐藏 |
+| **主页** | `GET /api/app/home/summary` | 三格统计（在线 Bot / 在线玩家 / 仓库）、当前任务 hero 卡（百分比、placed/total、rate、ETA、进度条、点击进详情）、快捷入口（MF/MCC 管理、调度中心、地图画建造）、最近活动；刷新按钮 |
+| **管理（MF Bot 管理）** | `GET /api/app/mf-bots`；MCC 管理 tab → `GET /api/app/mcc-instances`（同结构） | 概览计数、搜索（Bot/服务器/任务）、全部/在线/离线/异常 筛选；Bot 卡：状态、当前任务+进度、背包 used/total、生命、饱食、位置、延迟；「查看任务 →」跳地图画详情 |
+| **任务（地图画建造）** | `GET /api/app/map-art/tasks` → `/tasks/{id}/summary` + `/tasks/{id}/preview` | 任务列表选任务；2D 本地 Canvas 自绘预览（`palette` + `runs`，绿色扫描带框、橙色 Bot 点，不请求旧的 blocks 大 JSON）；进度卡（percent / placed / total / verified / rate / ETA / 扫描带 / Bot 数）；**暂停 / 继续 / 停止** 调 `POST /api/build/map-art/tasks/{id}/control` 后刷新；材料、建造 Bot、扫描带；每 5 秒自动刷新 summary |
+| **我的** | `GET /api/auth/me` | 用户信息（显示名、Game ID、角色、状态、最近上线）、服务器地址、应用版本、退出登录（清 token 回登录页） |
+
+- **底部导航重做（修「主页图标歪」）**：4 Tab 主页 / 任务 / 管理 / 我的；图标全部改为 **24×24dp vector drawable**（`res/drawable/ic_nav_home|tasks|manage|profile.xml`），放在 44×28dp 图标容器里用 `Box(contentAlignment=Center)` 居中；每个 tab 触控区 = 1/4 宽 × 64dp 高（≥44dp）。不再使用 emoji/字符字形（旧版 `⌂▤◉◐` 已删）。
+- **失败态不崩**：所有请求 8 秒超时（连接/读取各 8s）；加载中、加载失败（错误信息 + 重试按钮）、空数据、筛选无结果均有独立状态；解析缺字段宽容；401 统一回登录页。
+- 全部界面为中文；配色 / 圆角语言沿用网站的亮色 token（`#ECE9E0` / `#D97757` 等）。
+
+## 工程结构
 
 ```
 android/
-├── settings.gradle / build.gradle / gradle.properties
+├── build.gradle                     # AGP 8.1.4 + Kotlin 1.9.22 插件
+├── settings.gradle / gradle.properties
+├── README.md
 └── app/
-    ├── build.gradle                     # AGP 8.1.4, compileSdk34, minSdk26, Java17
+    ├── build.gradle                 # Compose BOM、versionName 0.1.0、versionCode 2
     └── src/main/
-        ├── AndroidManifest.xml           # 单 Activity，竖屏，应用名 VMTools 样品
-        ├── java/com/vmtools/app/MainActivity.java   # 全部 UI（约 600 行，三屏 + 底部导航 + 自绘 MosaicView）
-        └── res/values/{colors,themes,strings}.xml   # 配色 = 网站 variables.css 亮色主题
+        ├── AndroidManifest.xml      # INTERNET 权限；单 Activity 竖屏
+        ├── java/com/vmtools/app/
+        │   ├── MainActivity.kt
+        │   ├── data/ApiClient.kt    # HttpURLConnection + org.json，8s 超时
+        │   ├── data/Models.kt       # 接口数据模型与解析
+        │   ├── data/SessionStore.kt # SharedPreferences（token/baseUrl）
+        │   └── ui/                  # AppRoot / LoginScreen / MainScreen / HomeScreen /
+        │                            # MfBotScreen / MapArtScreen / ProfileScreen / Components / Format / theme
+        └── res/drawable/ic_nav_*.xml 等矢量图标
 ```
 
-- 颜色 token 对齐网站 `frontend/src/styles/variables.css`：`--bg-page #ECE9E0` / `--bg-card #F5F3EC` / `--accent #D97757` / `--success #4A7C59` / `--danger #C0453A`（亮色）。
-- 形状仍按 Material 3 的圆角语言（24–30dp 大圆角、pill 按钮）。
-- 没有引入第三方库（无 AndroidX）→ 离线可编译；正式版再加 Compose。
+## 已知限制（v0.1.0）
+
+- **无模拟器/真机**：只验证了 Gradle 编译（BUILD SUCCESSFUL）、aapt 包信息、apksigner v2 签名；**没有实际启动过 UI**（无 Android 模拟器）。布局、Canvas 预览的实际观感需真机复核。
+- `docs/screenshots/` 下的截图仍是 12-21 初版样品的旧图（仅存档，不代表 v0.1.0 界面）；本机无模拟器未生成新截图。
+- 未写自动化测试（本次只有构建/打包静态验证）。
+- 地图画控制只做 **暂停 / 继续 / 停止** 三个按钮（按方案 §2）；没有「开始」、没有 3D 渲染、没有其它 29 个管理页（第二期）。
+- 2D 预览是后端降采样后的最多 256 格网格（`scale = ceil(max(size)/256)`）的本地 Canvas 绘制：不是 1:1 方块视图，不支持缩放/平移。
+- 允许 http 明文（`usesCleartextTraffic=true`），给自定义的局域网服务器地址用；默认地址是 https。
+- 默认服务器上的 `/api/app/*` 本轮按方案「生产后端不部署」只在分支里：部署前调用会 404（会按「加载失败 + 重试」显示，不崩）。
+- token 为 SharedPreferences 私有文件明文保存（方案约定，未做加密）。
+
+### QA 复核 P1 处理（2026-12-22 返修）
+
+- 已修：**P1-1** runs 宽度按 x1 闭区间 `(x1 - x0 + 1) * cw`；**P1-2** 扫描带绿框 left/top 减 `summary.originX/originZ`；**P1-5** `MapArtBot.x/y/z` 改可空（`numOrNull`），无坐标的 bot 不画点。
+- 未改（文档注明）：**P1-3** 无下拉刷新（仅右上角刷新按钮 / 错误重试）；**P1-4** 后端 `latency_ms` 无数据源恒 null（Android 已容错，不显示延迟）；**P1-6** 后端 preview 缓存签名（属后端范围）。
