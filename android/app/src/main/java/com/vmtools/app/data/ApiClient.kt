@@ -17,10 +17,12 @@ sealed class ApiResult<out T> {
 
 /**
  * 零第三方网络库：HttpURLConnection + org.json。
- * 连接/读取超时各 8 秒；Authorization: Bearer <token>。
+ * 连接超时 8 秒、读取超时 30 秒；Authorization: Bearer <token>。
+ * 2026-12-22：读取超时 8→30 秒（生产首调 /map-art summary 第一次冷查询 ~9.6 秒会触发 8s 超时）。
  */
 object ApiClient {
     private const val TIMEOUT_MS = 8_000
+    private const val READ_TIMEOUT_MS = 30_000
 
     fun normalizeBaseUrl(raw: String): String {
         var s = raw.trim()
@@ -54,7 +56,7 @@ object ApiClient {
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
                 if (token != null) setRequestProperty("Authorization", "Bearer $token")
@@ -84,7 +86,7 @@ object ApiClient {
             val json = if (text.isBlank()) JSONObject() else JSONObject(text)
             return ApiResult.Ok(json)
         } catch (e: SocketTimeoutException) {
-            return ApiResult.Err("网络超时（8 秒），请检查服务器地址或网络后重试")
+            return ApiResult.Err("网络超时（30 秒），请检查服务器地址或网络后重试")
         } catch (e: UnknownHostException) {
             return ApiResult.Err("无法解析服务器地址，请检查服务器地址是否正确")
         } catch (e: IOException) {

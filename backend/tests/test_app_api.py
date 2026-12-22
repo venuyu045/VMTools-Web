@@ -282,7 +282,12 @@ def test_home_summary_current_task_priority(env):
     # 没有 running：取最近一条非 completed 的
     db = env.db()
     try:
-        db.query(MapArtTask).filter(MapArtTask.task_id == "older-run").update({"status": "failed"})
+        # 注意：MapArtTask.updated_at 有 onupdate=now，update status 会把 updated_at 刷成当前时间；
+        # 显式把 updated_at 写回旧值，避免测试随墙上时钟漂移（2026-12-22 05:41 曾因此失败）。
+        db.query(MapArtTask).filter(MapArtTask.task_id == "older-run").update({
+            "status": "failed",
+            "updated_at": datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc),
+        })
         db.commit()
     finally:
         db.close()

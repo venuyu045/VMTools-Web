@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -53,6 +54,10 @@ _PREVIEW_MAX_SIDE = 256
 # 预览缓存条数上限（简单 dict 缓存，key=task_id）
 _PREVIEW_CACHE_LIMIT = 32
 _PREVIEW_CACHE: dict[str, tuple[tuple, dict]] = {}
+# 2026-12-22 性能修复：summary 的 placed-by-material GROUP BY 在 737k 行生产库上 ~5.8s（首调 9.6s，
+# 超过 App 8s 超时）。加 30s TTL 缓存，避免每次 5s 轮询/页面进入都全表聚合。
+_MATERIAL_PLACED_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
+_MATERIAL_PLACED_CACHE_TTL = 30.0
 
 
 # ──────────────────────────────────────────────
@@ -859,7 +864,14 @@ def _collect_summary_bots(db: Session, task: MapArtTask, coord: Any, lp: dict) -
 
 
 def _material_placed_map(db: Session, task_id: str) -> dict[str, int]:
-    """按 expected_block 聚合 placed=True 的行数（MapArtMaterial.placed_count 无更新路径）。"""
+    """按 expected_block 聚合 placed=True 的行数（MapArtMaterial.placed_count 无更新路径）。
+
+    2026-12-22 性能修复：737k 行 GROUP BY 实测 ~5.8s（首调 9.6s > App 8s 超时）→ 30s TTL 缓存。
+    """
+    now = time.time()
+    hit = _MATERIAL_PLACED_CACHE.get(task_id)
+    if hit is not None and now - hit[0] < _MATERIAL_PLACED_CACHE_TTL:
+        return dict(hit[1])
     out: dict[str, int] = {}
     try:
         rows = (
@@ -872,6 +884,7 @@ def _material_placed_map(db: Session, task_id: str) -> dict[str, int]:
             out[str(expected or "").split("[")[0]] = int(cnt or 0)
     except Exception:
         pass
+    _MATERIAL_PLACED_CACHE[task_id] = (now, dict(out))
     return out
 
 
@@ -1036,6 +1049,7 @@ def _preview_signature(db: Session, task: MapArtTask) -> tuple:
 def clear_preview_cache() -> None:
     """清空预览缓存（测试用；生产无需调用）。"""
     _PREVIEW_CACHE.clear()
+    _MATERIAL_PLACED_CACHE.clear()
 
 
 def _build_preview_payload(db: Session, task: MapArtTask) -> dict:
