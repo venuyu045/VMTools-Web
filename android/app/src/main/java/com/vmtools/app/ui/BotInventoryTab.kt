@@ -48,6 +48,7 @@ import com.vmtools.app.data.BotInventorySnapshot
 import com.vmtools.app.data.BotManageApi
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.str
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -837,12 +838,12 @@ private fun InvContainerPanel(
         scope.launch {
             when (val r = withContext(Dispatchers.IO) { BotManageApi.openContainer(session.baseUrl, session.token, botId, c.x, c.y, c.z) }) {
                 is ApiResult.Ok -> {
-                    val cid = r.data.optString("container_id")
+                    val cid = r.data.str("container_id")
                     if (cid.isBlank()) {
-                        onError("打开容器失败：${r.data.optString("error").ifBlank { "未返回容器 ID" }}")
+                        onError("打开容器失败：${r.data.str("error").ifBlank { "未返回容器 ID" }}")
                     } else {
                         activeId = cid
-                        activeBlock = r.data.optString("block_name").ifBlank { c.name }
+                        activeBlock = r.data.str("block_name").ifBlank { c.name }
                         activeSlots = r.data.optInt("slot_count")
                         activeCoord = Triple(c.x, c.y, c.z)
                         snapItems = emptyList()

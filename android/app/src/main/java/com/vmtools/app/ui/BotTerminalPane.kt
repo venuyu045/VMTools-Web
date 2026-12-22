@@ -204,6 +204,8 @@ private fun BotTerminalPaneBody(
         }) {
             is ApiResult.Ok -> {
                 val sorted = first.data.items.sortedBy { it.seq }
+                // QA P2-1：首拉/重载同样要对本地乐观回显去重（server stdin 回显通常已在这批里）。
+                localEchoes = consumeLocalEchoes(localEchoes, sorted)
                 lines = sorted.takeLast(TERMINAL_MAX_LINES)
                 lastSeq = maxOf(first.data.lastSeq, sorted.lastOrNull()?.seq ?: 0)
                 initialLoading = false
@@ -239,7 +241,8 @@ private fun BotTerminalPaneBody(
     }
 
     // 新行到达且自动滚动开启 → 滚到底部（C3）。
-    LaunchedEffect(displayLines.size) {
+    // QA P2-2：用最后一行 key 作为 key（size 到 1000 上限后不再变化，旧写法会停滚）。
+    LaunchedEffect(displayLines.lastOrNull()?.key) {
         if (autoScroll && displayLines.isNotEmpty()) {
             listState.scrollToItem(displayLines.lastIndex)
         }

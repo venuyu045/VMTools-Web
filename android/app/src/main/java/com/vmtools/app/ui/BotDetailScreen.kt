@@ -82,6 +82,8 @@ fun BotDetailScreen(
     var actionErr by remember { mutableStateOf<String?>(null) }
     var refreshErr by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    // QA P1-1：重启会 stop→start 打断在线 bot，属于危险操作，必须二次确认（18 §0-6）。
+    var confirmRestart by remember { mutableStateOf(false) }
     var autoOverride by remember(instanceId) { mutableStateOf<Boolean?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -250,6 +252,18 @@ fun BotDetailScreen(
         }
     }
 
+    if (confirmRestart) {
+        AlertDialog(
+            onDismissRequest = { confirmRestart = false },
+            title = { Text("确认重启该实例？") },
+            text = { Text("重启会先停止再启动，正在运行的 Bot 会短暂断线。") },
+            confirmButton = {
+                TextButton(onClick = { confirmRestart = false; doAction("restart") }) { Text("确认重启", color = VmColors.Warning) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRestart = false }) { Text("取消") } },
+        )
+    }
+
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -341,7 +355,7 @@ fun BotDetailScreen(
                             PillButton("停止", onClick = { doAction("stop") }, modifier = Modifier.weight(1f),
                                 bg = VmColors.Warning, fg = VmColors.White,
                                 enabled = !busy && item.status.lowercase() == "running", fontSize = 13)
-                            PillButton("重启", onClick = { doAction("restart") }, modifier = Modifier.weight(1f),
+                            PillButton("重启", onClick = { confirmRestart = true }, modifier = Modifier.weight(1f),
                                 enabled = !busy, fontSize = 13)
                         }
                         Spacer(Modifier.height(6.dp))

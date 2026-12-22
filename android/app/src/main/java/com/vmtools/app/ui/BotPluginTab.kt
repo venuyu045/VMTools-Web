@@ -30,6 +30,7 @@ import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.BotManageApi
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.str
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -177,10 +178,10 @@ private fun parseBotPlugins(o: JSONObject): List<BotPluginItem> {
         val p = arr.optJSONObject(i) ?: continue
         out.add(
             BotPluginItem(
-                name = p.optString("name", ""),
-                version = p.optString("version", ""),
-                engine = p.optString("engine", ""),
-                description = p.optString("description", ""),
+                name = p.str("name", ""),
+                version = p.str("version", ""),
+                engine = p.str("engine", ""),
+                description = p.str("description", ""),
                 enabled = p.optBoolean("enabled", false),
                 botEnabled = p.optBoolean("bot_enabled", false),
             )

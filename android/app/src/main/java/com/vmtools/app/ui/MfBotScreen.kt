@@ -54,6 +54,8 @@ import com.vmtools.app.data.MfBotsResponse
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -261,10 +263,13 @@ fun MfBotScreen(
                 scope.launch {
                     var ok = 0
                     var firstErr: String? = null
-                    for (item in running) {
-                        val r = withContext(Dispatchers.IO) {
-                            BotManageApi.stopInstanceForced(session.baseUrl, session.token, item.instanceId)
+                    // QA P2-3：并行停止（同网页 Promise.all），避免 N 个实例最坏 N×10s 串行。
+                    val results = running.map { item ->
+                        async(Dispatchers.IO) {
+                            item.instanceId to BotManageApi.stopInstanceForced(session.baseUrl, session.token, item.instanceId)
                         }
+                    }.awaitAll()
+                    for ((_, r) in results) {
                         when (r) {
                             is ApiResult.Ok -> ok += 1
                             is ApiResult.Err -> {

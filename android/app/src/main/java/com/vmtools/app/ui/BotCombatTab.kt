@@ -36,6 +36,7 @@ import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.BotManageApi
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.str
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -122,7 +123,7 @@ fun BotCombatTab(
         targetTypes = set
         val tick = cfg.optInt("interval_tick", 0)
         intervalTick = (if (tick > 0) tick else (cfg.optInt("interval_ms", 1000) / 50).coerceAtLeast(1)).toString()
-        intervalMode = if (cfg.optString("interval_mode", "auto") == "manual") "manual" else "auto"
+        intervalMode = if (cfg.str("interval_mode", "auto") == "manual") "manual" else "auto"
         stopPct = (cfg.optDouble("stop_durability", 0.1) * 100).roundToInt().coerceIn(1, 100).toString()
         val tk = cfg.optJSONObject("tricks")
         sprintAttack = tk?.optBoolean("sprint", true) ?: true
@@ -298,9 +299,9 @@ fun BotCombatTab(
                 is ApiResult.Ok -> {
                     val res = r.data.optJSONObject("result")
                     if (res?.has("success") == true && !res.optBoolean("success", true)) {
-                        err = res.optString("error").ifBlank { "未找到目标" }
+                        err = res.str("error").ifBlank { "未找到目标" }
                     } else {
-                        msg = "已攻击 ${res?.optString("target").orEmpty().ifBlank { "最近目标" }}"
+                        msg = "已攻击 ${res?.str("target").orEmpty().ifBlank { "最近目标" }}"
                         entityTick += 1
                     }
                 }
@@ -327,7 +328,7 @@ fun BotCombatTab(
                 is ApiResult.Ok -> {
                     val res = r.data.optJSONObject("result")
                     if (res?.has("success") == true && !res.optBoolean("success", true)) {
-                        err = res.optString("error").ifBlank { "攻击失败" }
+                        err = res.str("error").ifBlank { "攻击失败" }
                     } else {
                         msg = "已攻击 $name"
                         entityTick += 1
@@ -355,7 +356,7 @@ fun BotCombatTab(
             else -> {
                 val st = status
                 if (st != null) {
-                    val active = st.optString("active_mode").orEmpty()
+                    val active = st.str("active_mode").orEmpty()
                     val stEnabled = st.optJSONObject("config")?.optBoolean("enabled", false) ?: false
                     val badge = when {
                         active == "guard" -> "● 守护中"
@@ -365,9 +366,9 @@ fun BotCombatTab(
                     val dur = st.optJSONObject("durability")
                     val ratio = (dur?.optDouble("ratio", 1.0) ?: 1.0).coerceIn(0.0, 1.0)
                     val pct = (ratio * 100).roundToInt()
-                    val durName = dur?.optString("zh_name").orEmpty()
-                        .ifBlank { dur?.optString("display_name").orEmpty() }
-                        .ifBlank { dur?.optString("name").orEmpty() }
+                    val durName = dur?.str("zh_name").orEmpty()
+                        .ifBlank { dur?.str("display_name").orEmpty() }
+                        .ifBlank { dur?.str("name").orEmpty() }
                         .ifBlank { "空手 / 无耐久" }
                     VmCard(padding = 12.dp) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -529,9 +530,9 @@ private fun parseCombatEntities(o: JSONObject): List<CombatEntityItem> {
         out.add(
             CombatEntityItem(
                 id = e.optInt("id", 0),
-                name = e.optString("name", ""),
-                displayName = e.optString("displayName", ""),
-                type = e.optString("type", ""),
+                name = e.str("name", ""),
+                displayName = e.str("displayName", ""),
+                type = e.str("type", ""),
                 distance = e.optDouble("distance", 0.0),
             )
         )

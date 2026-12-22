@@ -17,8 +17,8 @@
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 签名 | Android debug 签名（apksigner v2 通过） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.3.0.apk`（9,060,529 B） |
-| APK SHA-256 | `271eedd7e4954a864fe200049ef86c67e371b43ca36d50d0fdbcf87221de6b6f` |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.3.0.apk`（10,040,284 B） |
+| APK SHA-256 | `9d152eda79f42cbc8fa898288c208e7c561f00f9f4eb43f21a7f8a7afe721708` |
 | 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
 ## 怎么编译

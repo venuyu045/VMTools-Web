@@ -35,6 +35,7 @@ import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.BotManageApi
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.str
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -184,7 +185,7 @@ fun BotFeatureTab(
                 is ApiResult.Ok -> {
                     val res = r.data.optJSONObject("result")
                     val ok = res?.optBoolean("success", r.data.optBoolean("success", false)) ?: r.data.optBoolean("success", false)
-                    val reason = res?.optString("reason").orEmpty().ifBlank { if (ok) "已入睡" else "失败" }
+                    val reason = res?.str("reason").orEmpty().ifBlank { if (ok) "已入睡" else "失败" }
                     if (ok) msg = "睡觉结果：$reason" else err = "睡觉失败：$reason"
                     reload += 1
                 }
@@ -205,11 +206,11 @@ fun BotFeatureTab(
                     val res = r.data.optJSONObject("result")
                     val topSuccess = r.data.optBoolean("success", false)
                     if (!topSuccess) {
-                        err = "与床交互失败：${res?.optString("reason").orEmpty().ifBlank { "未知原因" }}"
+                        err = "与床交互失败：${res?.str("reason").orEmpty().ifBlank { "未知原因" }}"
                     } else if (res?.optBoolean("day_time", false) == true) {
-                        msg = res.optString("hint").ifBlank { "已与床交互；当前白天，原版服务器不会保存重生点" }
+                        msg = res.str("hint").ifBlank { "已与床交互；当前白天，原版服务器不会保存重生点" }
                     } else {
-                        msg = res?.optString("hint").orEmpty().ifBlank { "已与床交互" }
+                        msg = res?.str("hint").orEmpty().ifBlank { "已与床交互" }
                     }
                     reload += 1
                 }
@@ -248,7 +249,7 @@ fun BotFeatureTab(
                 "%02d:%02d".format(hh, mm)
             } else "—"
             val dayInfo = if (ts?.optBoolean("is_day", false) == true) " · 白天" else if (ts != null) " · 夜晚" else ""
-            val dimRaw = ts?.optString("dimension").orEmpty()
+            val dimRaw = ts?.str("dimension").orEmpty()
             val dim = when (dimRaw) {
                 "overworld", "minecraft:overworld" -> "主世界"
                 "the_nether", "minecraft:the_nether" -> "下界"
@@ -256,11 +257,11 @@ fun BotFeatureTab(
                 else -> dimRaw.ifBlank { "—" }
             }
             val busyFlag = st.optBoolean("busy", false)
-            val combatMode = st.optString("combat_mode").orEmpty()
+            val combatMode = st.str("combat_mode").orEmpty()
             val currentTask = st.optJSONObject("current_task")
             val busyText = when {
                 combatMode.isNotBlank() -> "战斗中（$combatMode）"
-                currentTask != null -> currentTask.optString("name").ifBlank { "任务中" }
+                currentTask != null -> currentTask.str("name").ifBlank { "任务中" }
                 busyFlag -> "忙碌"
                 else -> "空闲"
             }
@@ -286,7 +287,7 @@ fun BotFeatureTab(
                 if (lastResult != null) {
                     val ok = lastResult.optBoolean("ok", false)
                     Text(
-                        "最近一次：${if (ok) "✅ " else "⛔ "}${lastResult.optString("reason").ifBlank { "—" }}  ${formatClockTime(lastResult.optString("at"))}",
+                        "最近一次：${if (ok) "✅ " else "⛔ "}${lastResult.str("reason").ifBlank { "—" }}  ${formatClockTime(lastResult.str("at"))}",
                         fontSize = 11.sp, color = if (ok) VmColors.Success else VmColors.Danger,
                     )
                 }
