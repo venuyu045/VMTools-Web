@@ -3,6 +3,7 @@ package com.vmtools.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,16 +13,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,8 +41,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vmtools.app.R
@@ -64,19 +74,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+private enum class TaskFilter(val label: String) {
+    All("全部"), Running("运行中"), Paused("已暂停"), Completed("已完成"), Failed("失败")
+}
+
 /**
- * 任务 tab = 地图画建造（v0.2.0）：
- * - 任务列表：GET /api/app/map-art/tasks（本地缓存先显示 → 后台拉新）
- * - 详情：GET .../summary + GET .../preview（summary / preview 都有本地缓存，秒开）
- * - 状态机全控制：开始 / 暂停 / 继续 / 停止 / 重新开始（停止、重新开始二次确认）
- * - 统计：已耗时 / 当前速率 / 平均速率 / 净 ETA / 朝向 / 建造模式
- * - Bot 增删、实时日志、Bot 背包
+ * 地图画建造（优化版）：
+ * - 列表页增加搜索框 + 状态筛选芯片，快速定位任务；
+ * - 详情页顶部预览 + 核心进度与状态机控制常驻，下方以 4 段式分段器切换 `Bot与背包` / `日志` / `材料` / `参数`；
+ * - 实时日志采用与 Bot 终端一致的黑底等宽样式；悬浮 Toast 反馈操作结果。
  */
 @Composable
 fun MapArtScreen(
     session: Session,
     taskId: String?,
     onSelectTask: (String?) -> Unit,
+    onOpenBot: (String, Int) -> Unit = { _, _ -> },
     onUnauthorized: (String) -> Unit,
 ) {
     if (taskId.isNullOrBlank()) {
@@ -86,12 +99,13 @@ fun MapArtScreen(
             session = session,
             taskId = taskId,
             onBack = { onSelectTask(null) },
+            onOpenBot = onOpenBot,
             onUnauthorized = onUnauthorized,
         )
     }
 }
 
-/* ───────────────────────── 任务列表（带本地缓存） ───────────────────────── */
+/* ───────────────────────── 任务列表 ───────────────────────── */
 
 @Composable
 private fun MapArtTaskList(
@@ -111,6 +125,8 @@ private fun MapArtTaskList(
     var cacheAt by remember { mutableStateOf(if (cached != null) AppCache.savedAt(cacheKey) else 0L) }
     var refreshing by remember { mutableStateOf(false) }
     var refreshErr by remember { mutableStateOf<String?>(null) }
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(TaskFilter.All) }
     var showUpload by remember { mutableStateOf(false) }
 
     LaunchedEffect(reload) {
@@ -133,7 +149,6 @@ private fun MapArtTaskList(
             }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                // C5：失败保留旧数据，不清屏，只提示小错误。
                 else if (state is UiState.Success) refreshErr = r.message
                 else state = UiState.Error(r.message)
             }
@@ -144,22 +159,29 @@ private fun MapArtTaskList(
     ContentRevisionEffect(session) { reload += 1 }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(top = 10.dp, bottom = 28.dp),
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 10.dp, bottom = 20.dp),
     ) {
         PageHeader(
             title = "地图画建造",
-            subtitle = "地图画任务 · 选择要查看的任务",
-            trailing = { RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1 }) },
-        )
-        // v0.4.0 D1：「＋ 上传新投影」入口（列表顶部，显眼）。
-        PillButton(
-            text = "＋ 上传新投影",
-            onClick = { showUpload = true },
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            bg = VmColors.Accent,
-            fg = VmColors.White,
-            fontSize = 15,
+            subtitle = if (state is UiState.Success) "共 ${(state as UiState.Success<MapArtTasksResponse>).data.total} 个任务" else "选择要查看的任务",
+            trailing = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RoundIconButton(
+                        iconRes = R.drawable.ic_add,
+                        contentDescription = "上传新投影",
+                        onClick = { showUpload = true },
+                        size = 34.dp,
+                        tint = VmColors.White,
+                        bg = VmColors.Accent,
+                        borderColor = VmColors.Accent,
+                    )
+                    RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1 }, size = 34.dp)
+                }
+            },
         )
         if (cacheShown || refreshErr != null) {
             CacheBanner(savedAt = cacheAt, updating = refreshing, error = refreshErr)
@@ -168,12 +190,61 @@ private fun MapArtTaskList(
             is UiState.Loading -> LoadingView()
             is UiState.Error -> ErrorView(s.message, onRetry = { reload += 1 })
             is UiState.Success -> {
-                if (s.data.tasks.isEmpty()) {
-                    EmptyView("暂无地图画任务")
-                } else {
-                    Text("共 ${s.data.total} 个任务", fontSize = 12.sp, color = VmColors.Muted,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
-                    s.data.tasks.forEach { task -> TaskCard(task) { onSelectTask(task.taskId) } }
+                val tasks = s.data.tasks
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索任务名称或 ID…", fontSize = 13.sp, color = VmColors.Muted) },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            tint = VmColors.Muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            Box(
+                                Modifier.size(30.dp).clip(CircleShape).clickable { query = "" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = "清除",
+                                    tint = VmColors.Muted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = vmTextFieldColors(),
+                )
+
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TaskFilter.values().forEach { f ->
+                        val count = tasks.count { matchesFilter(it, f) }
+                        VmFilterChip("${f.label} $count", selected = filter == f, onClick = { filter = f })
+                    }
+                }
+
+                val q = query.trim().lowercase()
+                val shown = tasks.filter { t ->
+                    matchesFilter(t, filter) && (q.isEmpty() ||
+                        t.name.lowercase().contains(q) || t.taskId.lowercase().contains(q))
+                }
+
+                when {
+                    tasks.isEmpty() -> VmCard { EmptyView("暂无地图画任务") }
+                    shown.isEmpty() -> VmCard { EmptyView("没有匹配的任务", hint = "尝试调整搜索关键词或状态筛选") }
+                    else -> shown.forEach { task -> TaskCard(task) { onSelectTask(task.taskId) } }
                 }
             }
         }
@@ -188,43 +259,76 @@ private fun MapArtTaskList(
     }
 }
 
+private fun matchesFilter(t: MapArtTaskItem, f: TaskFilter): Boolean {
+    val st = t.status.lowercase()
+    return when (f) {
+        TaskFilter.All -> true
+        TaskFilter.Running -> st == "running"
+        TaskFilter.Paused -> st == "paused" || st == "pending"
+        TaskFilter.Completed -> st == "completed"
+        TaskFilter.Failed -> st == "failed" || st == "cancelled" || st == "canceled"
+    }
+}
+
 @Composable
 private fun TaskCard(task: MapArtTaskItem, onClick: () -> Unit) {
-    Box(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(24.dp)).clickable(onClick = onClick)) {
-        VmCard(padding = 14.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(task.name.ifBlank { "未命名任务" }, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-                    Text("${task.taskId} · ${task.sizeX} × ${task.sizeZ}", fontSize = 11.sp, color = VmColors.Muted)
-                }
-                val c = mapStatusColors(task.status)
-                StatusChip(mapStatusLabel(task.status), c.fg, c.bg)
+    val c = mapStatusColors(task.status)
+    VmCard(
+        padding = 14.dp,
+        corner = 20.dp,
+        modifier = Modifier.padding(bottom = 10.dp),
+        onClick = onClick,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    task.name.ifBlank { "未命名任务" },
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = VmColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${shortId(task.taskId)} · ${task.sizeX} × ${task.sizeZ}",
+                    fontSize = 11.sp,
+                    color = VmColors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            Spacer(Modifier.height(8.dp))
-            LinearProgressIndicator(
-                progress = (task.percent / 100.0).toFloat().coerceIn(0f, 1f),
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
-                color = VmColors.Accent,
-                trackColor = VmColors.Border,
+            StatusChip(mapStatusLabel(task.status), c.fg, c.bg)
+        }
+        Spacer(Modifier.height(10.dp))
+        VmProgressBar(
+            progress = (task.percent / 100.0).toFloat(),
+            height = 6.dp,
+            color = if (task.status.equals("completed", true)) VmColors.Success else VmColors.Accent,
+        )
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${formatPercent(task.percent)} · ${formatInt(task.placed)} / ${formatInt(task.total)} 块",
+                fontSize = 12.sp,
+                color = VmColors.Sec,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
-            Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                Text("${formatPercent(task.percent)} · ${formatInt(task.placed)} / ${formatInt(task.total)} 块",
-                    fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.weight(1f))
-                Text("更新 ${formatTime(task.updatedAt)}", fontSize = 11.sp, color = VmColors.Muted)
-            }
+            Text(formatTime(task.updatedAt), fontSize = 11.sp, color = VmColors.Muted)
         }
     }
 }
 
-/* ───────────────────────── 详情（summary / preview 都先读缓存） ───────────────────────── */
+/* ───────────────────────── 任务详情 ───────────────────────── */
 
 @Composable
 private fun MapArtDetail(
     session: Session,
     taskId: String,
     onBack: () -> Unit,
+    onOpenBot: (String, Int) -> Unit,
     onUnauthorized: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val summaryKey = "mapart:summary:$taskId"
     val previewKey = "mapart:preview:$taskId"
     val cachedSummary = remember(taskId) {
@@ -246,22 +350,29 @@ private fun MapArtDetail(
     var previewErr by remember(taskId) { mutableStateOf<String?>(null) }
     var reload by remember(taskId) { mutableStateOf(0) }
     var previewReload by remember(taskId) { mutableStateOf(0) }
-    // v0.2.0 QA P2-1：5s 自动 tick 只刷 summary（不连带 logs / bots/inventory），
-    // 日志与背包只在「进入 / 手动刷新 / 操作后 reload」时拉取。
     var autoTick by remember(taskId) { mutableStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    var actionMsg by remember { mutableStateOf<String?>(null) }
-    var actionErr by remember { mutableStateOf<String?>(null) }
-    var botMsg by remember { mutableStateOf<String?>(null) }
-    var botErr by remember { mutableStateOf<String?>(null) }
     var botBusy by remember { mutableStateOf(false) }
     var confirmAction by remember(taskId) { mutableStateOf<String?>(null) }
+    var removeBotTarget by remember(taskId) { mutableStateOf<MapArtBot?>(null) }
+    var showHeaderMenu by remember(taskId) { mutableStateOf(false) }
+    var showFullscreenPreview by remember(taskId) { mutableStateOf(false) }
+    var diagExpanded by remember(taskId) { mutableStateOf(false) }
+    var showDoneMaterials by remember(taskId) { mutableStateOf(false) }
     var showAddBot by remember(taskId) { mutableStateOf(false) }
+    var detailSection by remember(taskId) { mutableStateOf(0) } // 0 Bot与背包 / 1 日志 / 2 材料 / 3 参数
     var logsState by remember(taskId) { mutableStateOf<UiState<MapArtLogsResponse>>(UiState.Loading) }
     var logsErr by remember(taskId) { mutableStateOf<String?>(null) }
     var inventoryState by remember(taskId) { mutableStateOf<UiState<MapArtBotInventory>>(UiState.Loading) }
     var inventoryErr by remember(taskId) { mutableStateOf<String?>(null) }
+    var toastMsg by remember(taskId) { mutableStateOf<String?>(null) }
+    var toastTone by remember(taskId) { mutableStateOf(NoticeTone.Success) }
     val scope = rememberCoroutineScope()
+
+    fun showToast(msg: String, tone: NoticeTone = NoticeTone.Success) {
+        toastMsg = msg
+        toastTone = tone
+    }
 
     LaunchedEffect(taskId, reload, autoTick) {
         if (summaryState !is UiState.Success) summaryState = UiState.Loading
@@ -315,11 +426,14 @@ private fun MapArtDetail(
         }
     }
 
-    // v0.4.0 A4：详情页改 /api/app/revision 版本号驱动——1.5s 轻量检查，变了才 autoTick += 1
-    // （只刷 summary，不重复拉 preview、logs、inventory，省流量；QA P2-1）。
-    // 另保留 30 秒兜底循环（不再 5 秒盲刷）。
-    ContentRevisionEffect(session) { autoTick += 1 }
-    LaunchedEffect(taskId) {
+    // v0.4.0 A4：仅在任务运行态接入版本号驱动刷新（1.5s 轻量检查 + 30s 兜底）；非运行态停止自动刷新避免误导
+    val currentStatus = (summaryState as? UiState.Success)?.data?.status?.lowercase().orEmpty()
+    val isTaskRunning = currentStatus == "running"
+    if (isTaskRunning) {
+        ContentRevisionEffect(session) { autoTick += 1 }
+    }
+    LaunchedEffect(taskId, isTaskRunning) {
+        if (!isTaskRunning) return@LaunchedEffect
         while (true) {
             delay(30_000)
             autoTick += 1
@@ -353,8 +467,6 @@ private fun MapArtDetail(
     val doControl: (String) -> Unit = { action ->
         if (!busy) {
             busy = true
-            actionMsg = null
-            actionErr = null
             scope.launch {
                 val r = withContext(Dispatchers.IO) {
                     ApiClient.control(session.baseUrl, session.token, taskId, action)
@@ -362,13 +474,13 @@ private fun MapArtDetail(
                 busy = false
                 when (r) {
                     is ApiResult.Ok -> {
-                        actionMsg = r.data.message.ifBlank { "操作成功" }
+                        showToast(r.data.message.ifBlank { "操作成功" })
                         reload += 1
                         previewReload += 1
                     }
                     is ApiResult.Err -> {
                         if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                        else actionErr = r.message
+                        else showToast("操作失败：${r.message}", NoticeTone.Danger)
                     }
                 }
             }
@@ -378,8 +490,6 @@ private fun MapArtDetail(
     val doManageBot: (String, String) -> Unit = { action, botId ->
         if (!botBusy) {
             botBusy = true
-            botMsg = null
-            botErr = null
             scope.launch {
                 val r = withContext(Dispatchers.IO) {
                     ApiClient.mapArtManageBot(session.baseUrl, session.token, taskId, action, botId)
@@ -387,12 +497,12 @@ private fun MapArtDetail(
                 botBusy = false
                 when (r) {
                     is ApiResult.Ok -> {
-                        botMsg = r.data.message.ifBlank { if (action == "add") "Bot 已添加" else "Bot 已移除" }
+                        showToast(r.data.message.ifBlank { if (action == "add") "Bot 已添加" else "Bot 已移除" })
                         reload += 1
                     }
                     is ApiResult.Err -> {
                         if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                        else botErr = r.message
+                        else showToast("Bot 操作失败：${r.message}", NoticeTone.Danger)
                     }
                 }
             }
@@ -400,23 +510,64 @@ private fun MapArtDetail(
     }
 
     confirmAction?.let { action ->
+        val isRestartClear = action == "start_clear"
+        val isContinue = action == "start" || action == "resume"
         AlertDialog(
             onDismissRequest = { confirmAction = null },
-            title = { Text(if (action == "stop") "确认停止任务？" else "确认重新开始任务？") },
+            title = {
+                Text(
+                    when {
+                        action == "stop" -> "确认停止任务？"
+                        isRestartClear -> "确认清空重新开始？"
+                        else -> "确认继续建造 / 补建缺漏？"
+                    },
+                )
+            },
             text = {
                 Text(
-                    if (action == "stop") "停止后任务状态会变为「已停止」，之后可以重新开始。"
-                    else "将从当前进度继续建造（断点续建）。"
+                    when {
+                        action == "stop" -> "停止后任务状态会变为「已停止」，之后可从当前进度继续。"
+                        isRestartClear -> "将从头重新执行建造校验，请确认是否真的要重新开始该任务。"
+                        else -> "将从当前进度继续建造并补建缺漏方块（断点续建）。"
+                    },
                 )
             },
             confirmButton = {
-                TextButton(onClick = { confirmAction = null; doControl(action) }) {
-                    Text(if (action == "stop") "确认停止" else "确认重新开始")
+                TextButton(onClick = {
+                    confirmAction = null
+                    doControl(if (isRestartClear) "start" else action)
+                }) {
+                    Text(
+                        when {
+                            action == "stop" -> "确认停止"
+                            isRestartClear -> "确认重启"
+                            isContinue -> "确认继续"
+                            else -> "确认"
+                        },
+                        color = if (action == "stop" || isRestartClear) VmColors.Danger else VmColors.AccentDeep,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { confirmAction = null }) { Text("取消") }
+            dismissButton = { TextButton(onClick = { confirmAction = null }) { Text("取消") } },
+        )
+    }
+
+    val rmBot = removeBotTarget
+    if (rmBot != null) {
+        AlertDialog(
+            onDismissRequest = { removeBotTarget = null },
+            title = { Text("移除建造 Bot？") },
+            text = { Text("确认将「${rmBot.botName.ifBlank { rmBot.botId }}」从本任务中移除？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    removeBotTarget = null
+                    doManageBot("remove", rmBot.botId)
+                }) {
+                    Text("确认移除", color = VmColors.Danger)
+                }
             },
+            dismissButton = { TextButton(onClick = { removeBotTarget = null }) { Text("取消") } },
         )
     }
 
@@ -429,138 +580,388 @@ private fun MapArtDetail(
         )
     }
 
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(top = 10.dp, bottom = 28.dp),
-    ) {
-        val summaryData = when (val s = summaryState) {
-            is UiState.Success -> s.data
-            else -> null
-        }
-        PageHeader(
-            title = "地图画建造",
-            subtitle = "地图画任务 / $taskId",
-            onBack = onBack,
-            trailing = {
-                if (summaryData != null) {
-                    val c = mapStatusColors(summaryData.status)
-                    StatusChip(mapStatusLabel(summaryData.status), c.fg, c.bg)
-                }
-            },
+    val summaryData = (summaryState as? UiState.Success)?.data
+    val previewData = (previewState as? UiState.Success)?.data
+
+    if (showFullscreenPreview && summaryData != null && previewData != null) {
+        MapArtFullscreenPreviewDialog(
+            preview = previewData,
+            summary = summaryData,
+            onDismiss = { showFullscreenPreview = false },
         )
+    }
 
-        // A2：进入详情有缓存时顶部标「缓存于 MM-dd HH:mm · 正在更新…」（成功后消失）。
-        if (summaryCacheShown || previewCacheShown || summaryErr != null || previewErr != null) {
-            CacheBanner(
-                savedAt = if (summaryCacheShown) summaryCacheAt else previewCacheAt,
-                updating = summaryBusy || previewBusy,
-                error = summaryErr ?: previewErr,
-            )
-        }
-
-        when (val s = summaryState) {
-            is UiState.Loading -> LoadingView()
-            is UiState.Error -> {
-                ErrorView(s.message, onRetry = { reload += 1 })
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    PillButton("返回任务列表", onClick = onBack)
-                }
-            }
-            is UiState.Success -> {
-                val sum = s.data
-                Spacer(Modifier.height(4.dp))
-                PreviewCard(previewState = previewState, summary = sum, onRetry = { previewReload += 1 })
-                Spacer(Modifier.height(10.dp))
-                ProgressCard(
-                    s = sum,
-                    busy = busy,
-                    onAction = doControl,
-                    onRequestConfirm = { confirmAction = it },
-                    actionMsg = actionMsg,
-                    actionErr = actionErr,
-                    onRefresh = { reload += 1; previewReload += 1 },
-                )
-
-                if (sum.errorMessage.isNotBlank()) {
-                    Box(Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(14.dp))
-                        .background(VmColors.DangerBg).padding(10.dp)) {
-                        Text("错误：${sum.errorMessage}", fontSize = 12.sp, color = VmColors.Danger)
-                    }
-                }
-                if (!sum.pauseReason.isNullOrBlank()) {
-                    Text("暂停原因：${sum.pauseReason}", fontSize = 12.sp, color = VmColors.Warning,
-                        modifier = Modifier.padding(top = 8.dp))
-                }
-
-                val st = sum.status.lowercase()
-                val canEditBots = st != "completed"
-                SectionTitle(
-                    title = "建造 Bot（${sum.bots.size}）",
-                    actionLabel = if (canEditBots) "添加 Bot" else null,
-                    onAction = { showAddBot = true },
-                )
-                sum.bots.forEach { bot ->
-                    BotRow(bot, canRemove = canEditBots, onRemove = { doManageBot("remove", bot.botId) })
-                }
-                val bMsg = botMsg
-                if (!bMsg.isNullOrBlank()) {
-                    Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
-                        .background(VmColors.SuccessBg).padding(10.dp)) {
-                        Text(bMsg, fontSize = 12.sp, color = VmColors.Success)
-                    }
-                }
-                if (!botErr.isNullOrBlank()) {
-                    Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
-                        .background(VmColors.DangerBg).padding(10.dp)) {
-                        Text("Bot 操作失败：$botErr", fontSize = 12.sp, color = VmColors.Danger)
-                    }
-                }
-
-                SectionTitle("实时日志")
-                LogsSection(state = logsState, error = logsErr)
-
-                SectionTitle("Bot 背包")
-                BotInventorySection(state = inventoryState, error = inventoryErr)
-
-                if (sum.bands.isNotEmpty()) {
-                    SectionTitle("扫描带（${sum.bands.size}）")
-                    val b = sum.bands.first()
-                    VmCard(padding = 12.dp, modifier = Modifier.padding(bottom = 8.dp)) {
-                        Text("当前扫描带", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                        // C3：+1 才是真实尺寸（1052×701，不是 1051×700）。
-                        Text(
-                            "X ${b.x0}–${b.x1} · Z ${b.z0}–${b.z1} · ${b.x1 - b.x0 + 1} × ${b.z1 - b.z0 + 1}",
-                            fontSize = 11.sp, color = VmColors.Muted,
+    Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding()) {
+        Column(Modifier.fillMaxSize()) {
+            // 固定紧凑顶部 Header（任务名 + 可复制短 ID + 状态徽章 + 刷新 + ⋯ 菜单收纳高危操作）
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoundIconButton(R.drawable.ic_arrow_back, "返回", onBack, size = 34.dp)
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                    Text(
+                        summaryData?.name?.ifBlank { "地图画建造" } ?: "地图画建造",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VmColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { copyToClipboard(context, "任务 ID", taskId) },
+                    ) {
+                        Text(shortId(taskId), fontSize = 11.sp, color = VmColors.Muted, maxLines = 1)
+                        Spacer(Modifier.width(3.dp))
+                        Icon(
+                            painter = painterResource(R.drawable.ic_copy),
+                            contentDescription = "复制任务 ID",
+                            tint = VmColors.Muted,
+                            modifier = Modifier.size(11.dp),
                         )
                     }
                 }
-                if (sum.materials.isNotEmpty()) {
-                    SectionTitle("材料（${sum.materials.size}）")
-                    VmCard(padding = 12.dp) {
-                        sum.materials.forEach { m -> MaterialRow(m) }
+                if (summaryData != null) {
+                    val c = mapStatusColors(summaryData.status)
+                    StatusChip(mapStatusLabel(summaryData.status), c.fg, c.bg)
+                    Spacer(Modifier.width(5.dp))
+                }
+                RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1; previewReload += 1 }, size = 34.dp)
+                Spacer(Modifier.width(4.dp))
+                Box {
+                    RoundIconButton(R.drawable.ic_more_vert, "更多操作", onClick = { showHeaderMenu = true }, size = 34.dp)
+                    DropdownMenu(expanded = showHeaderMenu, onDismissRequest = { showHeaderMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("刷新任务与预览") },
+                            onClick = { showHeaderMenu = false; reload += 1; previewReload += 1 },
+                        )
+                        if (previewData != null && previewData.runs.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("全屏查看 2D 预览") },
+                                onClick = { showHeaderMenu = false; showFullscreenPreview = true },
+                            )
+                        }
+                        if (summaryData != null && !isTaskRunning) {
+                            DropdownMenuItem(
+                                text = { Text("清空重新开始", color = VmColors.Danger) },
+                                enabled = !busy,
+                                onClick = { showHeaderMenu = false; confirmAction = "start_clear" },
+                            )
+                        }
                     }
                 }
+            }
 
-                Spacer(Modifier.height(14.dp))
-                Text("数据更新于 ${formatTime(sum.updatedAt)} · 版本变化自动刷新（1.5 秒检查）", fontSize = 11.sp, color = VmColors.Muted)
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 20.dp),
+            ) {
+                if (summaryCacheShown || previewCacheShown || summaryErr != null || previewErr != null) {
+                    CacheBanner(
+                        savedAt = if (summaryCacheShown) summaryCacheAt else previewCacheAt,
+                        updating = summaryBusy || previewBusy,
+                        error = summaryErr ?: previewErr,
+                    )
+                }
+
+                when (val s = summaryState) {
+                    is UiState.Loading -> LoadingView()
+                    is UiState.Error -> {
+                        ErrorView(s.message, onRetry = { reload += 1 })
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            OutlinedPillButton("返回任务列表", onClick = onBack)
+                        }
+                    }
+                    is UiState.Success -> {
+                        val sum = s.data
+                        val stLower = sum.status.lowercase()
+                        val isRunningNow = stLower == "running"
+
+                        // 独立标题与参数栏在画布上方，零叠字重叠
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("2D 实时预览", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, modifier = Modifier.weight(1f))
+                            Text(
+                                if (previewData != null && previewData.width > 0) "${previewData.width} × ${previewData.height}" else "${sum.sizeX} × ${sum.sizeZ}",
+                                fontSize = 11.sp,
+                                color = VmColors.Muted,
+                            )
+                        }
+                        PreviewCard(
+                            previewState = previewState,
+                            summary = sum,
+                            onRetry = { previewReload += 1 },
+                            onOpenFullscreen = { showFullscreenPreview = true },
+                        )
+                        // 外置图例（画布外侧下方）
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            LegendItem(Color(0xFF7FB08A), "扫描带")
+                            LegendItem(Color(0xFFFFB08C), "Bot 位置")
+                            Spacer(Modifier.weight(1f))
+                            Text("点击画布或按钮全屏缩放", fontSize = 10.sp, color = VmColors.Muted)
+                        }
+
+                        // 一句话可读错误摘要 + 可折叠原始诊断码 + 快捷出口
+                        val diagSummary = mapDiagnosticSummary(sum.errorMessage, sum.pauseReason, sum.placed, sum.total)
+                        if (diagSummary.isNotBlank()) {
+                            val isErrTone = sum.errorMessage.isNotBlank() || stLower == "failed"
+                            val bg = if (isErrTone) VmColors.DangerBg else VmColors.WarningBg
+                            val fg = if (isErrTone) VmColors.Danger else VmColors.Warning
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(bg)
+                                    .border(1.dp, fg.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                                    .padding(10.dp),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_warning),
+                                        contentDescription = null,
+                                        tint = fg,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        diagSummary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = fg,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (!isRunningNow && sum.placed < sum.total) {
+                                        Text(
+                                            "重试校验 / 补建",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = VmColors.AccentDeep,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(VmColors.Elev)
+                                                .clickable { confirmAction = if (stLower == "paused") "resume" else "start" }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    val firstBot = sum.bots.firstOrNull()
+                                    if (firstBot != null) {
+                                        Text(
+                                            "查看 Bot 日志",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = fg,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .border(1.dp, fg.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                                .clickable { onOpenBot(firstBot.botId, 0) }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    if (sum.errorMessage.isNotBlank() || !sum.pauseReason.isNullOrBlank()) {
+                                        Text(
+                                            if (diagExpanded) "收起详情" else "诊断码",
+                                            fontSize = 11.sp,
+                                            color = VmColors.Muted,
+                                            modifier = Modifier.clickable { diagExpanded = !diagExpanded }.padding(4.dp),
+                                        )
+                                    }
+                                }
+                                if (diagExpanded) {
+                                    val rawDiag = listOfNotNull(
+                                        sum.pauseReason?.takeIf { it.isNotBlank() }?.let { "暂停原因：$it" },
+                                        sum.errorMessage.takeIf { it.isNotBlank() }?.let { "原始错误：$it" },
+                                    ).joinToString("\n")
+                                    Text(
+                                        rawDiag,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = VmColors.Sec,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 6.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(VmColors.Elev)
+                                            .padding(8.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        ProgressCard(
+                            s = sum,
+                            busy = busy,
+                            onAction = doControl,
+                            onRequestConfirm = { confirmAction = it },
+                        )
+
+                        Spacer(Modifier.height(10.dp))
+                        VmSegmentedControl(
+                            options = listOf("Bot", "日志", "材料", "参数"),
+                            selectedIndex = detailSection,
+                            onSelect = { detailSection = it },
+                        )
+                        Spacer(Modifier.height(8.dp))
+
+                        when (detailSection) {
+                            0 -> {
+                                val st = sum.status.lowercase()
+                                val canEditBots = st != "completed"
+                                SectionTitle(
+                                    title = "建造 Bot（${sum.bots.size}）",
+                                    actionLabel = if (canEditBots) "＋ 添加 Bot" else null,
+                                    onAction = { showAddBot = true },
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                                )
+                                if (sum.bots.isEmpty()) {
+                                    VmCard(padding = 12.dp, corner = 14.dp) {
+                                        Text("尚未分配建造 Bot", fontSize = 12.sp, color = VmColors.Muted)
+                                    }
+                                } else {
+                                    sum.bots.forEach { bot ->
+                                        BotRow(
+                                            bot = bot,
+                                            canRemove = canEditBots,
+                                            onOpenBot = { onOpenBot(bot.botId, 0) },
+                                            onRequestRemove = { removeBotTarget = bot },
+                                        )
+                                    }
+                                }
+                                SectionTitle("Bot 背包", modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+                                BotInventorySection(state = inventoryState, error = inventoryErr)
+                            }
+                            1 -> LogsSection(state = logsState, error = logsErr)
+                            2 -> {
+                                if (sum.materials.isEmpty()) {
+                                    VmCard(padding = 12.dp, corner = 14.dp) {
+                                        Text("暂无材料统计数据", fontSize = 12.sp, color = VmColors.Muted)
+                                    }
+                                } else {
+                                    val incomplete = sum.materials.filter { it.placed < it.required }
+                                        .sortedByDescending { it.required - it.placed }
+                                    val completed = sum.materials.filter { it.placed >= it.required }
+
+                                    if (incomplete.isNotEmpty()) {
+                                        SectionTitle(
+                                            "待补材料（${incomplete.size}）",
+                                            modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                                        )
+                                        VmCard(padding = 12.dp, corner = 16.dp) {
+                                            incomplete.forEachIndexed { idx, m ->
+                                                MaterialRow(m, completed = false)
+                                                if (idx < incomplete.lastIndex) ThinDivider(Modifier.padding(vertical = 4.dp))
+                                            }
+                                        }
+                                    }
+                                    if (completed.isNotEmpty()) {
+                                        Spacer(Modifier.height(8.dp))
+                                        VmExpandableCard(
+                                            title = "已完成材料（${completed.size}）",
+                                            subtitle = if (incomplete.isEmpty()) "全部材料均已放置完毕" else "默认折叠，点击查看",
+                                            expanded = showDoneMaterials || incomplete.isEmpty(),
+                                            onToggle = { showDoneMaterials = !showDoneMaterials },
+                                        ) {
+                                            completed.forEachIndexed { idx, m ->
+                                                MaterialRow(m, completed = true)
+                                                if (idx < completed.lastIndex) ThinDivider(Modifier.padding(vertical = 3.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            3 -> {
+                                val timeLabel = when (stLower) {
+                                    "completed" -> "完成于"
+                                    "failed", "error" -> "中断于"
+                                    "paused", "cancelled", "canceled" -> "暂停/结束于"
+                                    else -> "结束于"
+                                }
+                                VmCard(padding = 12.dp, corner = 16.dp) {
+                                    InfoRow(
+                                        "任务 ID",
+                                        shortId(sum.taskId),
+                                        maxLines = 1,
+                                        onCopy = { copyToClipboard(context, "任务 ID", sum.taskId) },
+                                    )
+                                    ThinDivider()
+                                    InfoRow("朝向", rotationLabel(sum.rotation))
+                                    ThinDivider()
+                                    InfoRow("原点坐标", "(${formatCoord(sum.originX)}, ${formatCoord(sum.originY)}, ${formatCoord(sum.originZ)})")
+                                    ThinDivider()
+                                    InfoRow("开始时间", formatTime(sum.startedAt))
+                                    ThinDivider()
+                                    InfoRow(timeLabel, formatTime(sum.completedAt.ifBlank { if (!isRunningNow) sum.updatedAt else "" }))
+                                    if (sum.bands.isNotEmpty()) {
+                                        val b = sum.bands.first()
+                                        ThinDivider()
+                                        InfoRow("当前扫描带", "${formatBandRange(b.x0, b.z0, b.x1, b.z1)}（${b.x1 - b.x0 + 1}×${b.z1 - b.z0 + 1}）")
+                                    }
+                                    ThinDivider()
+                                    InfoRow(
+                                        "轮询状态",
+                                        if (isRunningNow) "版本变化自动刷新（30s 兜底）· 上次 ${formatTime(sum.updatedAt)}"
+                                        else "已暂停轮询（下拉或点击手动刷新）",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        VmFloatingToast(
+            text = toastMsg,
+            tone = toastTone,
+            onDismiss = { toastMsg = null },
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 54.dp),
+        )
     }
 }
 
-/* ───────────────────────── 2D 预览（含缩放 / 拖动，见 MapArtPreview.kt） ───────────────────────── */
+@Composable
+private fun LegendItem(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 11.sp, color = VmColors.Sec)
+    }
+}
 
 @Composable
 private fun PreviewCard(
     previewState: UiState<MapArtPreview>,
     summary: MapArtSummary,
     onRetry: () -> Unit,
+    onOpenFullscreen: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(26.dp)
-    Box(Modifier.fillMaxWidth().height(270.dp).clip(shape).background(VmColors.DarkPreview)) {
+    val shape = RoundedCornerShape(18.dp)
+    Box(Modifier.fillMaxWidth().height(210.dp).clip(shape).background(VmColors.DarkPreview)) {
         when (previewState) {
             is UiState.Loading -> CircularProgressIndicator(
-                color = VmColors.White, strokeWidth = 3.dp,
+                color = VmColors.White,
+                strokeWidth = 3.dp,
                 modifier = Modifier.align(Alignment.Center),
             )
             is UiState.Error -> Column(
@@ -569,23 +970,25 @@ private fun PreviewCard(
             ) {
                 Text("预览加载失败：${previewState.message}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.85f))
                 Spacer(Modifier.height(8.dp))
-                Text("点击重试", fontSize = 12.sp, color = VmColors.Accent,
-                    modifier = Modifier.clickable(onClick = onRetry).padding(6.dp))
+                SoftPillButton("重试预览", onClick = onRetry, fg = VmColors.White, bg = VmColors.Accent)
             }
             is UiState.Success -> {
                 val p = previewState.data
                 if (p.gridW <= 0 || p.gridH <= 0 || p.runs.isEmpty()) {
-                    Text("暂无预览数据", fontSize = 13.sp, color = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.align(Alignment.Center))
+                    Text("暂无预览数据", fontSize = 13.sp, color = Color.White.copy(alpha = 0.8f), modifier = Modifier.align(Alignment.Center))
                 } else {
-                    MapArtPreviewCanvas(preview = p, summary = summary, modifier = Modifier.fillMaxSize())
+                    MapArtPreviewCanvas(
+                        preview = p,
+                        summary = summary,
+                        modifier = Modifier.fillMaxSize(),
+                        interactive = false,
+                        onOpenFullscreen = onOpenFullscreen,
+                    )
                 }
             }
         }
     }
 }
-
-/* ───────────────────────── 进度 / 控制卡 ───────────────────────── */
 
 @Composable
 private fun ProgressCard(
@@ -593,137 +996,184 @@ private fun ProgressCard(
     busy: Boolean,
     onAction: (String) -> Unit,
     onRequestConfirm: (String) -> Unit,
-    actionMsg: String?,
-    actionErr: String?,
-    onRefresh: () -> Unit,
 ) {
-    VmCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(s.name.ifBlank { "未命名任务" }, fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                color = VmColors.Ink, modifier = Modifier.weight(1f))
-            Text("刷新", fontSize = 12.sp, color = VmColors.Accent,
-                modifier = Modifier.clickable(onClick = onRefresh).padding(4.dp))
+    val st = s.status.lowercase()
+    val isRunning = st == "running"
+    val isFailed = st == "failed" || st == "error"
+    val hasProgress = s.placed > 0L && s.placed < s.total
+    val doneFraction = (s.percent / 100.0).toFloat().coerceIn(0f, 1f)
+    val errTail = if (isFailed && doneFraction < 1f) (1f - doneFraction) else 0f
+    val netEta = if ((s.netEtaSeconds ?: 0L) > 0L) s.netEtaSeconds else s.etaSeconds
+
+    VmCard(padding = 14.dp, corner = 18.dp) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                formatPercent(s.percent),
+                fontSize = 32.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isFailed) VmColors.Danger else VmColors.Ink,
+                modifier = Modifier.weight(1f),
+            )
+            Column(horizontalAlignment = Alignment.End) {
+                Text("${formatInt(s.placed)} / ${formatInt(s.total)} 块", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                Text("已校验 ${formatInt(s.verified)} · ${s.bots.count { it.state == "building" }} Bot 建造中", fontSize = 10.sp, color = VmColors.Muted)
+            }
         }
-        Text(
-            "任务 ${s.taskId} · 建造模式 ${buildModeLabel(s.buildMode)} · 原点 (${formatCoord(s.originX)}, ${formatCoord(s.originY)}, ${formatCoord(s.originZ)})",
-            fontSize = 11.sp, color = VmColors.Muted,
-        )
-        Text(
-            "开始 ${formatTime(s.startedAt)} · 完成 ${formatTime(s.completedAt)}",
-            fontSize = 11.sp, color = VmColors.Muted,
+        Spacer(Modifier.height(7.dp))
+        VmProgressBar(
+            progress = doneFraction,
+            height = 7.dp,
+            color = if (st == "completed") VmColors.Success else VmColors.Accent,
+            errorTailFraction = errTail,
         )
 
         Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(formatPercent(s.percent), fontSize = 36.sp, fontWeight = FontWeight.Bold,
-                color = VmColors.Ink, modifier = Modifier.weight(1f))
-            Column(horizontalAlignment = Alignment.End) {
-                Text("${formatInt(s.placed)} / ${formatInt(s.total)} 块", fontSize = 12.sp, color = VmColors.Sec)
-                Text("${formatRate(s.rate)} · ${formatEta(s.etaSeconds)}", fontSize = 12.sp, color = VmColors.Sec)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            MiniMetricTile(Modifier.weight(1f), "已耗时", formatElapsed(s.elapsedSeconds))
+            MiniMetricTile(Modifier.weight(1f), "当前速率", formatRate(s.netRate))
+            MiniMetricTile(Modifier.weight(1f), "平均速率", formatRate(s.avgRate))
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (isRunning) {
+                MiniMetricTile(Modifier.weight(1f), "预计剩余", formatEta(netEta))
+            } else {
+                val missing = (s.total - s.placed).coerceAtLeast(0L)
+                MiniMetricTile(Modifier.weight(1f), "尚缺方块", formatInt(missing))
             }
-        }
-        Spacer(Modifier.height(8.dp))
-        LinearProgressIndicator(
-            progress = (s.percent / 100.0).toFloat().coerceIn(0f, 1f),
-            modifier = Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(99.dp)),
-            color = VmColors.Accent,
-            trackColor = VmColors.Border,
-        )
-
-        // A5：六项关键统计（v0.2.0 新 summary 字段）。
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-            StatTile(Modifier.weight(1f), "已耗时", formatElapsed(s.elapsedSeconds))
-            StatTile(Modifier.weight(1f), "当前速率", formatRate(s.netRate))
-            StatTile(Modifier.weight(1f), "平均速率", formatRate(s.avgRate))
-        }
-        Row(Modifier.fillMaxWidth()) {
-            // QA P2-2：net_eta_seconds 后端口径恒为 int（0 不是 null）→ 必须判 >0 再回退 etaSeconds。
-            val netEta = if ((s.netEtaSeconds ?: 0L) > 0L) s.netEtaSeconds else s.etaSeconds
-            StatTile(Modifier.weight(1f), "净 ETA", formatEta(netEta))
-            StatTile(Modifier.weight(1f), "朝向", rotationLabel(s.rotation))
-            StatTile(Modifier.weight(1f), "建造模式", buildModeLabel(s.buildMode))
+            MiniMetricTile(Modifier.weight(1f), "扫描带", "${s.bands.size}")
+            MiniMetricTile(Modifier.weight(1f), "朝向", rotationLabel(s.rotation))
         }
 
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-            Text("已校验 ${formatInt(s.verified)}", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.weight(1f))
-            Text("扫描带 ${s.bands.size}", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.weight(1f))
-            Text("${s.bots.count { it.state == "building" }} 个 Bot 建造中", fontSize = 12.sp,
-                color = VmColors.Muted, modifier = Modifier.weight(1f))
-        }
-
-        // A5：全状态机控制按钮。停止 / 重新开始走 AlertDialog 二次确认。
-        val st = s.status.lowercase()
-        val canRestart = s.canRestart || st == "failed" || st == "cancelled" || st == "canceled" ||
+        val canRestart = s.canRestart || isFailed || st == "cancelled" || st == "canceled" ||
             (st == "completed" && s.placed < s.total)
         when {
             st == "draft" || st == "pending" -> {
                 Spacer(Modifier.height(10.dp))
                 PillButton(
-                    "开始建造", onClick = { onAction("start") }, modifier = Modifier.fillMaxWidth(),
-                    bg = VmColors.Accent, fg = VmColors.White, enabled = !busy, fontSize = 15,
+                    "开始建造",
+                    onClick = { onAction("start") },
+                    modifier = Modifier.fillMaxWidth(),
+                    bg = VmColors.Accent,
+                    fg = VmColors.White,
+                    enabled = !busy,
+                    fontSize = 14,
                 )
             }
-            st == "running" -> {
+            isRunning -> {
                 Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PillButton("暂停", onClick = { onAction("pause") }, modifier = Modifier.weight(1f),
-                        enabled = !busy, fontSize = 15)
-                    PillButton("停止", onClick = { onRequestConfirm("stop") }, modifier = Modifier.weight(0.6f),
-                        bg = VmColors.Danger, fg = VmColors.White, enabled = !busy, fontSize = 15)
+                    PillButton("暂停建造", onClick = { onAction("pause") }, modifier = Modifier.weight(1f), bg = VmColors.Ink, fg = VmColors.White, enabled = !busy, fontSize = 13)
+                    SoftPillButton("停止", onClick = { onRequestConfirm("stop") }, modifier = Modifier.weight(0.55f), fg = VmColors.Danger, bg = VmColors.DangerBg, enabled = !busy, fontSize = 13)
                 }
             }
             st == "paused" -> {
                 Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PillButton("继续", onClick = { onAction("resume") }, modifier = Modifier.weight(1f),
-                        enabled = !busy, fontSize = 15)
-                    PillButton("停止", onClick = { onRequestConfirm("stop") }, modifier = Modifier.weight(0.6f),
-                        bg = VmColors.Danger, fg = VmColors.White, enabled = !busy, fontSize = 15)
+                    PillButton(
+                        if (hasProgress) "继续建造 / 补建缺漏" else "继续建造",
+                        onClick = { onAction("resume") },
+                        modifier = Modifier.weight(1f),
+                        bg = VmColors.Accent,
+                        fg = VmColors.White,
+                        enabled = !busy,
+                        fontSize = 13,
+                    )
+                    SoftPillButton("停止", onClick = { onRequestConfirm("stop") }, modifier = Modifier.weight(0.5f), fg = VmColors.Danger, bg = VmColors.DangerBg, enabled = !busy, fontSize = 13)
                 }
             }
             canRestart -> {
                 Spacer(Modifier.height(10.dp))
                 PillButton(
-                    "重新开始", onClick = { onRequestConfirm("start") }, modifier = Modifier.fillMaxWidth(),
-                    bg = VmColors.Accent, fg = VmColors.White, enabled = !busy, fontSize = 15,
+                    if (hasProgress) "继续建造 / 补建缺漏" else "开始建造",
+                    onClick = { onRequestConfirm("start") },
+                    modifier = Modifier.fillMaxWidth(),
+                    bg = VmColors.Accent,
+                    fg = VmColors.White,
+                    enabled = !busy,
+                    fontSize = 13,
                 )
             }
-            st == "completed" -> Text("任务已完成", fontSize = 12.sp, color = VmColors.Success,
-                modifier = Modifier.padding(top = 10.dp))
-            else -> Text("当前状态（${mapStatusLabel(s.status)}）不支持控制操作", fontSize = 12.sp,
-                color = VmColors.Muted, modifier = Modifier.padding(top = 10.dp))
-        }
-
-        if (!actionMsg.isNullOrBlank()) {
-            Box(Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(12.dp))
-                .background(VmColors.SuccessBg).padding(10.dp)) {
-                Text(actionMsg, fontSize = 12.sp, color = VmColors.Success)
-            }
-        }
-        if (!actionErr.isNullOrBlank()) {
-            Box(Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(12.dp))
-                .background(VmColors.DangerBg).padding(10.dp)) {
-                Text("操作失败：$actionErr", fontSize = 12.sp, color = VmColors.Danger)
-            }
+            st == "completed" -> Text(
+                "任务已全部完成",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = VmColors.Success,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+            else -> Text(
+                "当前状态（${mapStatusLabel(s.status)}）不支持控制操作",
+                fontSize = 12.sp,
+                color = VmColors.Muted,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
     }
 }
 
 @Composable
-private fun StatTile(modifier: Modifier = Modifier, label: String, value: String) {
-    Column(modifier.padding(vertical = 3.dp)) {
-        Text(label, fontSize = 10.sp, color = VmColors.Muted)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+private fun MiniMetricTile(modifier: Modifier = Modifier, label: String, value: String) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(VmColors.Elev)
+            .border(1.dp, VmColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Text(label, fontSize = 10.sp, color = VmColors.Muted, maxLines = 1)
+        Spacer(Modifier.height(1.dp))
+        Text(value, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
-/* ───────────────────────── Bot 行 / 日志 / 背包 / 添加 Bot ───────────────────────── */
-
 @Composable
-private fun BotRow(bot: MapArtBot, canRemove: Boolean, onRemove: () -> Unit) {
-    VmCard(padding = 12.dp, modifier = Modifier.padding(bottom = 8.dp)) {
+private fun BotRow(
+    bot: MapArtBot,
+    canRemove: Boolean,
+    onOpenBot: () -> Unit,
+    onRequestRemove: () -> Unit,
+) {
+    var menuOpen by remember(bot.botId) { mutableStateOf(false) }
+    VmCard(
+        padding = 11.dp,
+        corner = 14.dp,
+        modifier = Modifier.padding(bottom = 7.dp),
+        onClick = onOpenBot,
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(bot.botName.ifBlank { bot.botId }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                color = VmColors.Ink, modifier = Modifier.weight(1f))
+            Text(
+                bot.botName.ifBlank { shortId(bot.botId) },
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = VmColors.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             StatusChip(botStateLabel(bot.state), VmColors.Success, VmColors.SuccessBg)
+            if (canRemove) {
+                Box {
+                    Box(
+                        Modifier.size(30.dp).clip(CircleShape).clickable { menuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_more_vert),
+                            contentDescription = "Bot 操作",
+                            tint = VmColors.Muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("查看 Bot 详情") },
+                            onClick = { menuOpen = false; onOpenBot() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("从任务移除", color = VmColors.Danger) },
+                            onClick = { menuOpen = false; onRequestRemove() },
+                        )
+                    }
+                }
+            }
         }
         val bx = bot.x
         val by = bot.y
@@ -733,38 +1183,51 @@ private fun BotRow(bot: MapArtBot, canRemove: Boolean, onRemove: () -> Unit) {
         } else {
             "位置 —"
         }
+        val bandText = bot.band?.takeIf { it.size >= 4 }?.let {
+            " · ${formatBandRange(it[0], it[1], it[2], it[3])}"
+        } ?: ""
         Text(
-            "$posText · ${formatRate(bot.rate)}" +
-                (bot.band?.takeIf { it.size >= 4 }?.let { " · 带 ${it[0]}–${it[2]}×${it[1]}–${it[3]}" } ?: ""),
-            fontSize = 11.sp, color = VmColors.Muted,
+            "$posText · ${formatRate(bot.rate)}$bandText",
+            fontSize = 11.sp,
+            color = VmColors.Muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 3.dp),
         )
-        if (canRemove) {
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
-                Text("移除", fontSize = 12.sp, color = VmColors.Danger,
-                    modifier = Modifier.clickable(onClick = onRemove).padding(4.dp))
-            }
-        }
     }
 }
 
 @Composable
 private fun LogsSection(state: UiState<MapArtLogsResponse>, error: String?) {
-    when (state) {
-        is UiState.Loading -> Text("日志加载中…", fontSize = 12.sp, color = VmColors.Muted)
-        is UiState.Error -> Text("日志加载失败：${state.message}", fontSize = 12.sp, color = VmColors.Danger)
-        is UiState.Success -> {
-            val logs = state.data.logs.takeLast(100)
-            if (logs.isEmpty()) {
-                Text("暂无实时日志", fontSize = 12.sp, color = VmColors.Muted)
-            } else {
-                VmCard(padding = 12.dp) {
-                    logs.forEach { e -> LogRow(e) }
+    Column(Modifier.fillMaxWidth()) {
+        if (!error.isNullOrBlank()) {
+            VmNoticeBanner("日志更新失败：$error", tone = NoticeTone.Warning, modifier = Modifier.padding(bottom = 6.dp))
+        }
+        when (state) {
+            is UiState.Loading -> Text("日志加载中…", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(vertical = 8.dp))
+            is UiState.Error -> VmNoticeBanner("日志加载失败：${state.message}", tone = NoticeTone.Danger)
+            is UiState.Success -> {
+                val logs = state.data.logs.takeLast(120)
+                if (logs.isEmpty()) {
+                    // 空态折叠为紧凑单行
+                    VmCard(padding = 12.dp, corner = 14.dp) {
+                        Text("暂无实时日志", fontSize = 12.sp, color = VmColors.Muted)
+                    }
+                } else {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF141413))
+                            .padding(10.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            logs.forEach { e -> LogRow(e) }
+                        }
+                    }
                 }
             }
         }
-    }
-    if (!error.isNullOrBlank()) {
-        Text("日志更新失败：$error", fontSize = 11.sp, color = VmColors.Warning, modifier = Modifier.padding(top = 4.dp))
     }
 }
 
@@ -772,61 +1235,76 @@ private fun LogsSection(state: UiState<MapArtLogsResponse>, error: String?) {
 private fun LogRow(e: MapArtLogEntry) {
     val lv = e.level.lowercase()
     val color = when {
-        lv.contains("err") || lv.contains("fail") -> VmColors.Danger
-        lv.contains("warn") -> VmColors.Warning
-        else -> VmColors.Ink
+        lv.contains("err") || lv.contains("fail") -> Color(0xFFE0665A)
+        lv.contains("warn") -> Color(0xFFC9A05C)
+        else -> Color(0xFFF5F3EC)
     }
-    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth()) {
         Text(
             "${formatClockTime(e.ts)} · ${e.botName.ifBlank { "系统" }} · ${e.level.ifBlank { "info" }}",
-            fontSize = 10.sp, color = VmColors.Muted,
+            fontSize = 10.sp,
+            color = Color(0xFF8A877D),
+            fontFamily = FontFamily.Monospace,
         )
-        Text(e.message, fontSize = 12.sp, color = color, fontFamily = FontFamily.Monospace)
+        Text(e.message, fontSize = 11.sp, lineHeight = 16.sp, color = color, fontFamily = FontFamily.Monospace)
     }
 }
 
 @Composable
 private fun BotInventorySection(state: UiState<MapArtBotInventory>, error: String?) {
-    when (state) {
-        is UiState.Loading -> Text("背包加载中…", fontSize = 12.sp, color = VmColors.Muted)
-        is UiState.Error -> Text("背包加载失败：${state.message}", fontSize = 12.sp, color = VmColors.Danger)
-        is UiState.Success -> {
-            if (state.data.bots.isEmpty()) {
-                Text("暂无 Bot 背包数据", fontSize = 12.sp, color = VmColors.Muted)
-            } else {
-                state.data.bots.forEach { b ->
-                    VmCard(padding = 12.dp, modifier = Modifier.padding(bottom = 8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(b.botName.ifBlank { b.botId }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                                color = VmColors.Ink, modifier = Modifier.weight(1f))
-                            Text("${b.totalItems} 件 · 空位 ${b.emptySlots}/${b.totalSlots}",
-                                fontSize = 11.sp, color = VmColors.Muted)
-                        }
-                        val extra = listOfNotNull(
-                            b.health?.let { "生命 ${formatDecimal(it)}" },
-                            b.food?.let { "饱食 ${formatDecimal(it)}" },
-                        ).joinToString(" · ")
-                        if (extra.isNotBlank()) Text(extra, fontSize = 11.sp, color = VmColors.Muted)
-                        if (b.items.isEmpty()) {
-                            Text("背包为空", fontSize = 11.sp, color = VmColors.Muted)
-                        } else {
-                            Text(
-                                b.items.sortedBy { it.slot }
-                                    .joinToString(" · ") { "${it.name.substringAfter(':')} ×${it.count}" },
-                                fontSize = 11.sp, color = VmColors.Sec,
-                            )
+    Column(Modifier.fillMaxWidth()) {
+        if (!error.isNullOrBlank()) {
+            VmNoticeBanner("背包更新失败：$error", tone = NoticeTone.Warning, modifier = Modifier.padding(bottom = 6.dp))
+        }
+        when (state) {
+            is UiState.Loading -> Text("背包加载中…", fontSize = 12.sp, color = VmColors.Muted)
+            is UiState.Error -> VmNoticeBanner("背包加载失败：${state.message}", tone = NoticeTone.Danger)
+            is UiState.Success -> {
+                if (state.data.bots.isEmpty()) {
+                    // 空态折叠为紧凑单行
+                    VmCard(padding = 12.dp, corner = 14.dp) {
+                        Text("暂无 Bot 背包数据", fontSize = 12.sp, color = VmColors.Muted)
+                    }
+                } else {
+                    state.data.bots.forEach { b ->
+                        val usedSlots = (b.totalSlots - b.emptySlots).coerceAtLeast(0)
+                        VmCard(padding = 11.dp, corner = 14.dp, modifier = Modifier.padding(bottom = 7.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    b.botName.ifBlank { shortId(b.botId) },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VmColors.Ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SmallTag("槽 $usedSlots/${b.totalSlots} · ${b.totalItems}件")
+                            }
+                            val extra = listOfNotNull(
+                                b.health?.let { "生命 ${formatDecimal(it)}" },
+                                b.food?.let { "饱食 ${formatDecimal(it)}" },
+                            ).joinToString(" · ")
+                            if (extra.isNotBlank()) Text(extra, fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp))
+                            Spacer(Modifier.height(4.dp))
+                            if (b.items.isEmpty()) {
+                                Text("背包为空", fontSize = 11.sp, color = VmColors.Muted)
+                            } else {
+                                Text(
+                                    b.items.sortedBy { it.slot }
+                                        .joinToString(" · ") { "${itemNameZhFallback(it.name)} ×${it.count}" },
+                                    fontSize = 12.sp,
+                                    color = VmColors.Sec,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
-    if (!error.isNullOrBlank()) {
-        Text("背包更新失败：$error", fontSize = 11.sp, color = VmColors.Warning, modifier = Modifier.padding(top = 4.dp))
-    }
 }
 
-/** 添加 Bot 弹窗：从 /api/app/mf-bots 拉 mineflayer 实例列表，排除已在任务里的 Bot。 */
 @Composable
 private fun AddBotDialog(
     existingIds: Set<String>,
@@ -851,20 +1329,22 @@ private fun AddBotDialog(
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                 when {
                     loading -> Text("加载 Bot 列表…", fontSize = 13.sp, color = VmColors.Muted)
-                    error != null -> Text("加载失败：$error", fontSize = 13.sp, color = VmColors.Danger)
+                    error != null -> VmNoticeBanner("加载失败：$error", tone = NoticeTone.Danger)
                     candidates.isEmpty() -> Text("没有可添加的 Bot（仅支持 Mineflayer 实例）", fontSize = 13.sp, color = VmColors.Muted)
                     else -> candidates.forEach { b ->
                         Row(
-                            Modifier.fillMaxWidth().clickable { onPick(b.instanceId) }.padding(vertical = 8.dp),
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onPick(b.instanceId) }
+                                .padding(horizontal = 6.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(b.displayName.ifBlank { b.slug.ifBlank { b.instanceId } }, fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                                Text("${b.instanceId} · ${b.botEngine}${if (b.online) " · 在线" else ""}",
-                                    fontSize = 11.sp, color = VmColors.Muted)
+                                Text(b.displayName.ifBlank { b.slug.ifBlank { shortId(b.instanceId) } }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${shortId(b.instanceId)} · ${botEngineLabel(b.botEngine)}${if (b.online) " · 在线" else ""}", fontSize = 11.sp, color = VmColors.Muted, maxLines = 1)
                             }
-                            Text("添加", fontSize = 13.sp, color = VmColors.Accent, fontWeight = FontWeight.SemiBold)
+                            Text("添加", fontSize = 13.sp, color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -875,17 +1355,48 @@ private fun AddBotDialog(
 }
 
 @Composable
-private fun MaterialRow(m: MapArtMaterial) {
-    // A4：用 color_hex 的圆角方块 + 描边显示对应颜色（不再灰圆点）。
-    val shape = RoundedCornerShape(5.dp)
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(18.dp).clip(shape)
-                .background(parseHexColor(m.colorHex) ?: VmColors.Muted)
-                .border(1.dp, Color(0x33000000), shape),
+private fun MaterialRow(m: MapArtMaterial, completed: Boolean) {
+    val shape = RoundedCornerShape(6.dp)
+    val gap = (m.required - m.placed).coerceAtLeast(0L)
+    val ratio = if (m.required > 0) (m.placed.toFloat() / m.required.toFloat()).coerceIn(0f, 1f) else 1f
+    val labelName = m.displayName.takeIf { it.isNotBlank() && it != m.itemId } ?: itemNameZhFallback(m.itemId)
+
+    Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(16.dp)
+                    .clip(shape)
+                    .background(parseHexColor(m.colorHex) ?: VmColors.Muted)
+                    .border(1.dp, Color(0x33000000), shape),
+            )
+            Text(
+                labelName,
+                fontSize = 13.sp,
+                fontWeight = if (completed) FontWeight.Normal else FontWeight.SemiBold,
+                color = if (completed) VmColors.Muted else VmColors.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = 8.dp, end = 6.dp),
+            )
+            if (gap > 0) {
+                SmallTag("缺 ${formatInt(gap)}", fg = VmColors.Danger, bg = VmColors.DangerBg)
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                "${formatInt(m.placed)} / ${formatInt(m.required)}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (completed) VmColors.Success else VmColors.Sec,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        VmProgressBar(
+            progress = ratio,
+            height = 4.dp,
+            color = if (completed) VmColors.Success.copy(alpha = 0.7f) else VmColors.Accent,
+            trackColor = VmColors.Track,
         )
-        Text(m.displayName.ifBlank { m.itemId }, fontSize = 13.sp, color = VmColors.Ink,
-            modifier = Modifier.weight(1f).padding(start = 8.dp))
-        Text("${formatInt(m.placed)} / ${formatInt(m.required)}", fontSize = 12.sp, color = VmColors.Sec)
     }
 }

@@ -1,15 +1,14 @@
 package com.vmtools.app.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -38,10 +36,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * v0.3.0 · 插件 tab（MF 独有）：
- * GET /api/plugins/status?bot_id= → plugins 数组
- * 字段 name / version / engine / description / enabled（全局）/ bot_enabled（本 bot）
- * Switch 调 BotManageApi.setPluginForBot(name, botId, enabled) → /api/plugins/{name}/enable|disable?bot_id=
+ * 插件 Tab（MF 独有，优化版）：统一主题色 Switch 与状态标签层级。
  */
 @Composable
 fun BotPluginTab(
@@ -95,8 +90,7 @@ fun BotPluginTab(
             }) {
                 is ApiResult.Ok -> {
                     plugins = plugins.map { if (it.name == p.name) it.copy(botEnabled = next) else it }
-                    plugins = plugins // 触发重组（列表本身已 replace）
-                    msg = "插件 ${p.name} 已为本 bot ${if (next) "启用" else "禁用"}"
+                    msg = "插件 ${p.name} 已为本 Bot ${if (next) "启用" else "禁用"}"
                 }
                 is ApiResult.Err -> {
                     if (r.code == 401) onUnauthorized("登录已过期，请重新登录") else err = r.message.ifBlank { "操作失败，请重试" }
@@ -106,61 +100,64 @@ fun BotPluginTab(
         }
     }
 
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("插件（MF 独有）", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-            Text("${plugins.size} 个", fontSize = 12.sp, color = VmColors.Muted)
-            PillButton("刷新", onClick = { reload += 1 }, modifier = Modifier.heightIn(min = 44.dp).padding(start = 6.dp), fontSize = 12, enabled = !loading)
-        }
-        Text(
-            "按 bot 控制插件开关：只对本 bot 生效（不改变全局设置）。插件监听 bot 事件并在 bot 进入服务器后自动执行。",
-            fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+        SectionTitle(
+            title = "插件控制（${plugins.size}）",
+            actionLabel = if (loading) "刷新中…" else "刷新",
+            onAction = { reload += 1 },
         )
-        if (loadErr != null) PluginBanner("获取插件状态失败：$loadErr", true)
+        Text(
+            "开关仅影响当前 Bot，不改变全局插件配置。",
+            fontSize = 11.sp,
+            color = VmColors.Muted,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        if (loadErr != null) VmNoticeBanner("获取插件状态失败：$loadErr", tone = NoticeTone.Danger, modifier = Modifier.padding(bottom = 6.dp))
         val m1 = msg
-        if (!m1.isNullOrBlank()) PluginBanner(m1, false)
-        if (!err.isNullOrBlank()) PluginBanner("操作失败：$err", true)
+        if (!m1.isNullOrBlank()) VmNoticeBanner(m1, tone = NoticeTone.Success, onDismiss = { msg = null }, modifier = Modifier.padding(bottom = 6.dp))
+        if (!err.isNullOrBlank()) VmNoticeBanner("操作失败：$err", tone = NoticeTone.Danger, onDismiss = { err = null }, modifier = Modifier.padding(bottom = 6.dp))
 
         when {
             loading && plugins.isEmpty() -> LoadingView()
             loadErr != null && plugins.isEmpty() -> ErrorView(loadErr ?: "加载失败", onRetry = { reload += 1 })
-            plugins.isEmpty() -> Text("暂无可用插件", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(vertical = 24.dp))
-            else -> plugins.forEach { p ->
-                val shape = RoundedCornerShape(12.dp)
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 6.dp).clip(shape)
-                        .background(VmColors.Card)
-                        .border(1.dp, VmColors.Border, shape)
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(p.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                            Text(
-                                if (p.botEnabled) " 本 bot 启用" else " 本 bot 禁用",
-                                fontSize = 11.sp, color = if (p.botEnabled) VmColors.Success else VmColors.Muted,
-                            )
-                            Text(
-                                if (p.enabled) " · 全局启用" else " · 全局禁用",
-                                fontSize = 11.sp, color = if (p.enabled) VmColors.Sec else VmColors.Warning,
-                            )
+            plugins.isEmpty() -> VmCard(padding = 12.dp) {
+                EmptyView("暂无可用插件")
+            }
+            else -> VmCard(padding = 6.dp, corner = 18.dp) {
+                plugins.forEachIndexed { idx, p ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(p.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                                Spacer(Modifier.width(6.dp))
+                                SmallTag(
+                                    if (p.enabled) "全局开" else "全局关",
+                                    fg = if (p.enabled) VmColors.Success else VmColors.Warning,
+                                    bg = if (p.enabled) VmColors.SuccessBg else VmColors.WarningBg,
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(p.description.ifBlank { "—" }, fontSize = 12.sp, color = VmColors.Sec)
+                            Text("v${p.version} · ${p.engine}", fontSize = 10.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp))
                         }
-                        Text(p.description.ifBlank { "—" }, fontSize = 11.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 2.dp))
-                        Text("v${p.version} · ${p.engine}", fontSize = 10.sp, color = VmColors.Muted)
+                        Switch(
+                            checked = p.botEnabled,
+                            onCheckedChange = { next -> toggle(p, next) },
+                            enabled = p.name !in pending,
+                            colors = vmSwitchColors(),
+                        )
                     }
-                    Switch(
-                        checked = p.botEnabled,
-                        onCheckedChange = { next -> toggle(p, next) },
-                        enabled = p.name !in pending,
-                    )
+                    if (idx < plugins.lastIndex) {
+                        ThinDivider(Modifier.padding(horizontal = 10.dp))
+                    }
                 }
             }
         }
     }
 }
-
-/* ───────────────────────── 本文件私有 ───────────────────────── */
 
 private data class BotPluginItem(
     val name: String = "",
@@ -184,7 +181,7 @@ private fun parseBotPlugins(o: JSONObject): List<BotPluginItem> {
                 description = p.str("description", ""),
                 enabled = p.optBoolean("enabled", false),
                 botEnabled = p.optBoolean("bot_enabled", false),
-            )
+            ),
         )
     }
     return out
@@ -194,15 +191,5 @@ private fun parseBotPlugins(o: JSONObject): List<BotPluginItem> {
 private fun PluginNotice(text: String, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
         Text(text, fontSize = 14.sp, color = VmColors.Muted, textAlign = TextAlign.Center)
-    }
-}
-
-@Composable
-private fun PluginBanner(text: String, danger: Boolean) {
-    Box(
-        Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp))
-            .background(if (danger) VmColors.DangerBg else VmColors.SuccessBg).padding(8.dp),
-    ) {
-        Text(text, fontSize = 12.sp, color = if (danger) VmColors.Danger else VmColors.Success)
     }
 }

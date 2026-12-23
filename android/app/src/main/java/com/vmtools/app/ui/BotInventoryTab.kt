@@ -14,13 +14,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,13 +34,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,14 +59,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * v0.3.0 · 背包 tab（MF 独有）：
- * - 46 槽背包网格：0-8 快捷栏 / 9-35 主背包 / 36-39 护甲 / 40 副手 / 41-45 合成
- * - 点槽 → 物品详情 + 设为手持 / 使用 / 丢 1 个 / 丢整组 / 移动（选目标槽）
- * - MoveControlPad：四向键 press-hold、跳、蹲、视角摇杆
- * - ContainerPanel：扫描容器 → 前往打开 → 快照格子 → 点击槽位 → 关闭
+ * 背包 Tab（MF 独有，重构版）：
+ * - 顶部三段式切换：`背包` | `移动与视角` | `附近箱子`，告别超长单页滚动；
+ * - 背包合成栏改经典 2×2 → 输出格；
+ * - 视角摇杆增加真实随手指偏移的中心球手柄与松手回中。
  */
 @Composable
 fun BotInventoryTab(
@@ -84,6 +85,8 @@ fun BotInventoryTab(
     }
 
     val botId = item.botId
+    val context = LocalContext.current
+    var section by remember(botId) { mutableStateOf(0) } // 0 背包 / 1 移动 / 2 箱子
     var snapshot by remember(botId) { mutableStateOf<BotInventorySnapshot?>(null) }
     var loading by remember(botId) { mutableStateOf(true) }
     var loadErr by remember(botId) { mutableStateOf<String?>(null) }
@@ -101,7 +104,6 @@ fun BotInventoryTab(
         else err = r.message.ifBlank { "操作失败，请重试" }
     }
 
-    // 统一动作执行：成功后提示 + 刷新背包。
     fun doAction(okText: String, call: suspend () -> ApiResult<*>) {
         if (busy) return
         busy = true
@@ -139,7 +141,6 @@ fun BotInventoryTab(
         snapshot?.slots?.associateBy { it.slot } ?: emptyMap()
     }
 
-    // 点槽：移动模式下选目标槽（空槽也可作目标）；普通模式打开物品详情。
     val onSlotClick: (Int) -> Unit = { idx ->
         val from = moveFrom
         if (from != null) {
@@ -157,100 +158,220 @@ fun BotInventoryTab(
         }
     }
 
-    Column(modifier.fillMaxWidth()) {
-        // ── 顶部：标题 + 刷新 ──
-        Row(
-            Modifier.fillMaxWidth().padding(top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("背包（46 槽）", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-            PillButton(
-                text = if (loading) "刷新中…" else "刷新",
-                onClick = { refreshTick += 1 },
-                modifier = Modifier.heightIn(min = 44.dp),
-                enabled = !loading,
-                fontSize = 12,
-            )
-        }
-        if (loadErr != null) {
-            InvBanner("加载背包失败：$loadErr", danger = true)
-        }
-        val m0 = msg
-        if (!m0.isNullOrBlank()) InvBanner(m0, danger = false)
-        if (!err.isNullOrBlank()) InvBanner("操作失败：$err", danger = true)
+    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+        VmSegmentedControl(
+            options = listOf("背包", "移动与视角", "附近箱子"),
+            selectedIndex = section,
+            onSelect = { section = it },
+            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
+        )
 
-        when {
-            snapshot == null && loading -> LoadingView()
-            snapshot == null && loadErr != null -> ErrorView(loadErr ?: "加载失败", onRetry = { refreshTick += 1 })
-            snapshot != null -> {
-                val snap = snapshot ?: return@Column
-                Text(
-                    "共 ${snap.totalItems} 件物品 · 空位 ${snap.emptySlots} 个 · 手持：快捷栏 ${snap.selectedHotbar + 1}",
-                    fontSize = 12.sp, color = VmColors.Muted,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
-                )
-                if (moveFrom != null) {
-                    InvBanner("移动模式：当前从槽位 ${moveFrom} 出发，点击目标槽位完成移动（再点原槽位取消）", danger = false)
+        val m0 = msg
+        if (!m0.isNullOrBlank()) {
+            VmNoticeBanner(m0, tone = NoticeTone.Success, onDismiss = { msg = null }, modifier = Modifier.padding(bottom = 8.dp))
+        }
+        if (!err.isNullOrBlank()) {
+            VmNoticeBanner(err ?: "", tone = NoticeTone.Danger, onDismiss = { err = null }, modifier = Modifier.padding(bottom = 8.dp))
+        }
+
+        when (section) {
+            0 -> {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val snap = snapshot
+                    val usedMainSlots = if (snap != null) snap.slots.count { it.slot in 0..35 } else 0
+                    Text(
+                        if (snap != null) "已用槽位 $usedMainSlots / 36 · 共 ${snap.totalItems} 件 · 手持 #${snap.selectedHotbar + 1}"
+                        else "背包（主背包 36 槽）",
+                        fontSize = 12.sp,
+                        color = VmColors.Sec,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedPillButton(
+                        text = if (loading) "刷新中…" else "刷新",
+                        onClick = { refreshTick += 1 },
+                        enabled = !loading,
+                        fontSize = 12,
+                    )
                 }
-                InvInventoryGrid(
-                    snapshot = snap,
-                    slotMap = slotMap,
-                    detailSlotIndex = detailSlotIndex,
-                    moveFrom = moveFrom,
-                    onSlotClick = onSlotClick,
-                )
-                val ds = detailSlotIndex?.let { slotMap[it] }
-                if (ds != null) {
-                    InvDetailCard(
-                        slot = ds,
-                        busy = busy,
-                        onClose = { detailSlotIndex = null },
-                        onSelectHotbar = {
-                            doAction("已设为手持：快捷栏 ${ds.slot + 1}") {
-                                BotManageApi.inventorySelectHotbar(session.baseUrl, session.token, botId, ds.slot)
+                if (loadErr != null) {
+                    VmNoticeBanner("加载背包失败：$loadErr", tone = NoticeTone.Danger, modifier = Modifier.padding(top = 6.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+
+                when {
+                    snapshot == null && loading -> LoadingView()
+                    snapshot == null && loadErr != null -> ErrorView(loadErr ?: "加载失败", onRetry = { refreshTick += 1 })
+                    snapshot != null -> {
+                        val snap = snapshot ?: return@Column
+                        if (moveFrom != null) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(VmColors.WarningBg)
+                                    .border(1.dp, VmColors.Warning.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "移动模式：已选 ${invSlotLabel(moveFrom ?: 0)}，点击目标槽位",
+                                    fontSize = 12.sp,
+                                    color = VmColors.Warning,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "取消",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VmColors.AccentDeep,
+                                    modifier = Modifier.clickable { moveFrom = null }.padding(4.dp),
+                                )
                             }
-                        },
-                        onUse = {
-                            doAction("已使用：${invSlotName(ds)}") {
-                                BotManageApi.inventoryUse(session.baseUrl, session.token, botId, ds.itemId, ds.slot)
-                            }
-                        },
-                        onDropOne = { confirmDrop = ds to 1 },
-                        onDropStack = { confirmDrop = ds to ds.count },
-                        onMove = {
-                            moveFrom = ds.slot
-                            detailSlotIndex = null
-                            msg = "已选择「${invSlotName(ds)}」，请点击目标槽位完成移动（再点原槽位取消）"
-                        },
+                        }
+
+                        VmCard(padding = 10.dp, corner = 18.dp) {
+                            InvInventoryGrid(
+                                snapshot = snap,
+                                slotMap = slotMap,
+                                detailSlotIndex = detailSlotIndex,
+                                moveFrom = moveFrom,
+                                onSlotClick = onSlotClick,
+                            )
+                        }
+
+                        // 点击格子改弹窗查看完整名称/ID/数量/槽位与操作，避免滑到页面底部找详情
+                        val ds = detailSlotIndex?.let { slotMap[it] }
+                        if (ds != null) {
+                            AlertDialog(
+                                onDismissRequest = { detailSlotIndex = null },
+                                title = { Text(invSlotName(ds), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        if (!ds.customName.isNullOrBlank()) {
+                                            Text("自定义命名：${ds.customName}", fontSize = 12.sp, color = VmColors.Warning, modifier = Modifier.padding(bottom = 4.dp))
+                                        }
+                                        InfoRow(
+                                            "物品 ID",
+                                            truncateMiddle(ds.itemId, 12, 10),
+                                            maxLines = 1,
+                                            onCopy = { copyToClipboard(context, "物品 ID", ds.itemId) },
+                                        )
+                                        ThinDivider()
+                                        InfoRow("数量", "${ds.count} / 上限 ${ds.maxStack}")
+                                        ThinDivider()
+                                        InfoRow("槽位", invSlotLabel(ds.slot))
+                                        if (ds.durability != null && (ds.maxDurability ?: 0) > 0) {
+                                            ThinDivider()
+                                            InfoRow("耐久", "${ds.durability} / ${ds.maxDurability}")
+                                        }
+                                        if (ds.enchantments.isNotEmpty()) {
+                                            ThinDivider()
+                                            InfoRow("附魔", ds.enchantments.joinToString("、"))
+                                        }
+                                        if (ds.lore.isNotEmpty()) {
+                                            Spacer(Modifier.height(4.dp))
+                                            ds.lore.take(4).forEach { line -> Text("· $line", fontSize = 11.sp, color = VmColors.Sec) }
+                                        }
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (ds.slot in 0..8) {
+                                                PillButton(
+                                                    "设为手持",
+                                                    onClick = {
+                                                        detailSlotIndex = null
+                                                        doAction("已设为手持：快捷栏 ${ds.slot + 1}") {
+                                                            BotManageApi.inventorySelectHotbar(session.baseUrl, session.token, botId, ds.slot)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                    bg = VmColors.Accent,
+                                                    fg = VmColors.White,
+                                                    enabled = !busy,
+                                                    fontSize = 12,
+                                                )
+                                            }
+                                            PillButton(
+                                                "使用",
+                                                onClick = {
+                                                    detailSlotIndex = null
+                                                    doAction("已使用：${invSlotName(ds)}") {
+                                                        BotManageApi.inventoryUse(session.baseUrl, session.token, botId, ds.itemId, ds.slot)
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                bg = VmColors.Ink,
+                                                fg = VmColors.White,
+                                                enabled = !busy,
+                                                fontSize = 12,
+                                            )
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            OutlinedPillButton(
+                                                "移动",
+                                                onClick = { moveFrom = ds.slot; detailSlotIndex = null },
+                                                modifier = Modifier.weight(1f),
+                                                enabled = !busy,
+                                                fontSize = 12,
+                                            )
+                                            SoftPillButton(
+                                                "丢 1 个",
+                                                onClick = { detailSlotIndex = null; confirmDrop = ds to 1 },
+                                                modifier = Modifier.weight(1f),
+                                                fg = VmColors.Warning,
+                                                bg = VmColors.WarningBg,
+                                                enabled = !busy,
+                                                fontSize = 12,
+                                            )
+                                            SoftPillButton(
+                                                "丢整组",
+                                                onClick = { detailSlotIndex = null; confirmDrop = ds to ds.count },
+                                                modifier = Modifier.weight(1f),
+                                                fg = VmColors.Danger,
+                                                bg = VmColors.DangerBg,
+                                                enabled = !busy,
+                                                fontSize = 12,
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = { detailSlotIndex = null }) { Text("关闭") }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            1 -> {
+                VmCard(padding = 14.dp, corner = 18.dp) {
+                    InvMoveControlPad(
+                        session = session,
+                        botId = botId,
+                        onUnauthorized = onUnauthorized,
+                        onMessage = { msg = it },
+                        onError = { err = it },
                     )
                 }
             }
+
+            2 -> {
+                InvContainerPanel(
+                    session = session,
+                    item = item,
+                    onUnauthorized = onUnauthorized,
+                    onMessage = { msg = it },
+                    onError = { err = it },
+                )
+            }
         }
-
-        // ── 移动控制 ──
-        InvDivider()
-        InvSectionHeader("移动控制")
-        InvMoveControlPad(
-            session = session,
-            botId = botId,
-            onUnauthorized = onUnauthorized,
-            onMessage = { msg = it },
-            onError = { err = it },
-        )
-
-        // ── 附加箱子 ──
-        InvDivider()
-        InvSectionHeader("附加箱子")
-        InvContainerPanel(
-            session = session,
-            item = item,
-            onUnauthorized = onUnauthorized,
-            onMessage = { msg = it },
-            onError = { err = it },
-        )
     }
 
-    // 丢弃二次确认（丢 1 个 / 丢整组）
     val dropPair = confirmDrop
     if (dropPair != null) {
         val dropTarget = dropPair.first
@@ -273,36 +394,12 @@ fun BotInventoryTab(
     }
 }
 
-/* ───────────────────────── 通用小组件（本文件私有） ───────────────────────── */
-
 @Composable
 private fun InvNotice(text: String, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
         Text(text, fontSize = 14.sp, color = VmColors.Muted, textAlign = TextAlign.Center)
     }
 }
-
-@Composable
-private fun InvBanner(text: String, danger: Boolean) {
-    Box(
-        Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp))
-            .background(if (danger) VmColors.DangerBg else VmColors.SuccessBg).padding(8.dp),
-    ) {
-        Text(text, fontSize = 12.sp, color = if (danger) VmColors.Danger else VmColors.Success)
-    }
-}
-
-@Composable
-private fun InvDivider() {
-    Box(Modifier.fillMaxWidth().padding(top = 12.dp).height(1.dp).background(VmColors.Border))
-}
-
-@Composable
-private fun InvSectionHeader(text: String) {
-    Text(text, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
-}
-
-/* ───────────────────────── 46 槽背包网格 ───────────────────────── */
 
 private fun invSlotLabel(slot: Int): String = when (slot) {
     in 0..8 -> "快捷栏 ${slot + 1}"
@@ -318,8 +415,7 @@ private fun invSlotLabel(slot: Int): String = when (slot) {
 }
 
 private fun invSlotName(s: BotInventorySlot): String {
-    val n = s.itemNameZh.ifBlank { s.displayName }.ifBlank { s.itemId.substringAfter(':').replace('_', ' ') }
-    return n.ifBlank { "未知物品" }
+    return s.itemNameZh.ifBlank { s.displayName }.ifBlank { itemNameZhFallback(s.itemId) }
 }
 
 private fun invShortName(s: BotInventorySlot): String {
@@ -327,7 +423,6 @@ private fun invShortName(s: BotInventorySlot): String {
     return if (n.length > 4) n.take(4) else n
 }
 
-/** 单个槽位格：高 44dp（满足触控高度），数量角标右下，快捷栏序号左上。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun InvSlotCell(
@@ -343,22 +438,22 @@ private fun InvSlotCell(
     val borderColor = when {
         moving -> VmColors.Warning
         selected -> VmColors.Accent
-        else -> VmColors.Border
+        else -> VmColors.BorderSubtle
     }
     val bg = when {
         moving -> VmColors.WarningBg
         selected -> VmColors.AccentSoft
-        slot != null -> VmColors.Card
-        else -> VmColors.Elev
+        slot != null -> VmColors.Elev
+        else -> VmColors.Track.copy(alpha = 0.5f)
     }
     Box(
         modifier = modifier
-            .height(44.dp)
+            .height(42.dp)
             .clip(shape)
             .background(bg)
             .border(if (selected || moving) 2.dp else 1.dp, borderColor, shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(1.dp),
+            .padding(2.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (slot != null) {
@@ -376,7 +471,7 @@ private fun InvSlotCell(
                     "${slot.count}",
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
-                    color = VmColors.Ink,
+                    color = VmColors.AccentDeep,
                     modifier = Modifier.align(Alignment.BottomEnd),
                 )
             }
@@ -396,13 +491,48 @@ private fun InvInventoryGrid(
     onSlotClick: (Int) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        // 主背包 9-35（3 行 × 9 列）
-        Text("主背包", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp, bottom = 2.dp))
+        // 护甲 / 副手 + 2×2 合成区（经典 MC 直观布局）
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1.25f)) {
+                Text("护甲与副手", fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(bottom = 4.dp))
+                val armorLabels = listOf("头", "胸", "腿", "脚", "副")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    for (k in 0 until 5) {
+                        val idx = 36 + k
+                        InvSlotCell(
+                            slot = slotMap[idx],
+                            selected = detailSlotIndex == idx,
+                            moving = moveFrom == idx,
+                            corner = armorLabels[k],
+                            onClick = { onSlotClick(idx) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text("合成 2×2", fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(bottom = 4.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(2f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            InvSlotCell(slotMap[41], detailSlotIndex == 41, moveFrom == 41, null, { onSlotClick(41) }, Modifier.weight(1f))
+                            InvSlotCell(slotMap[42], detailSlotIndex == 42, moveFrom == 42, null, { onSlotClick(42) }, Modifier.weight(1f))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            InvSlotCell(slotMap[43], detailSlotIndex == 43, moveFrom == 43, null, { onSlotClick(43) }, Modifier.weight(1f))
+                            InvSlotCell(slotMap[44], detailSlotIndex == 44, moveFrom == 44, null, { onSlotClick(44) }, Modifier.weight(1f))
+                        }
+                    }
+                    Text("→", fontSize = 13.sp, color = VmColors.Muted)
+                    InvSlotCell(slotMap[45], detailSlotIndex == 45, moveFrom == 45, "出", { onSlotClick(45) }, Modifier.weight(1f))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Text("主背包", fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(bottom = 4.dp))
         for (row in 0 until 3) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 for (col in 0 until 9) {
                     val idx = 9 + row * 9 + col
                     InvSlotCell(
@@ -417,13 +547,9 @@ private fun InvInventoryGrid(
             }
         }
 
-        // 快捷栏 0-8（高亮当前手持）
-        Text(
-            "快捷栏（高亮 = 当前手持，快捷栏 ${snapshot.selectedHotbar + 1}）",
-            fontSize = 12.sp, color = VmColors.Muted,
-            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Spacer(Modifier.height(6.dp))
+        Text("快捷栏（高亮 = 当前手持）", fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(bottom = 4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             for (i in 0 until 9) {
                 InvSlotCell(
                     slot = slotMap[i],
@@ -435,100 +561,10 @@ private fun InvInventoryGrid(
                 )
             }
         }
-
-        // 护甲 36-39 + 副手 40
-        Text("护甲 / 副手", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 6.dp, bottom = 2.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            val armorLabels = listOf("头", "胸", "腿", "脚", "副")
-            for (k in 0 until 5) {
-                val idx = 36 + k
-                InvSlotCell(
-                    slot = slotMap[idx],
-                    selected = detailSlotIndex == idx,
-                    moving = moveFrom == idx,
-                    corner = armorLabels[k],
-                    onClick = { onSlotClick(idx) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // 合成 41-44 + 输出 45
-        Text("合成", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 6.dp, bottom = 2.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            for (idx in 41..45) {
-                InvSlotCell(
-                    slot = slotMap[idx],
-                    selected = detailSlotIndex == idx,
-                    moving = moveFrom == idx,
-                    corner = if (idx == 45) "输" else "${idx - 40}",
-                    onClick = { onSlotClick(idx) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
     }
 }
 
-/** 物品详情卡：名称/ID/数量/槽位/最大堆叠/耐久/附魔/lore + 操作按钮。 */
-@Composable
-private fun InvDetailCard(
-    slot: BotInventorySlot,
-    busy: Boolean,
-    onClose: () -> Unit,
-    onSelectHotbar: () -> Unit,
-    onUse: () -> Unit,
-    onDropOne: () -> Unit,
-    onDropStack: () -> Unit,
-    onMove: () -> Unit,
-) {
-    val shape = RoundedCornerShape(14.dp)
-    Column(
-        Modifier.fillMaxWidth().padding(top = 8.dp).clip(shape)
-            .background(VmColors.Card).border(1.dp, VmColors.Accent.copy(alpha = 0.55f), shape).padding(12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(invSlotName(slot), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-                if (!slot.customName.isNullOrBlank()) {
-                    Text("命名：${slot.customName}", fontSize = 12.sp, color = VmColors.Warning)
-                }
-                Text("ID：${slot.itemId}", fontSize = 11.sp, color = VmColors.Muted)
-            }
-            TextButton(onClick = onClose) { Text("关闭") }
-        }
-        InfoRow("数量", "${slot.count} / 最大堆叠 ${slot.maxStack}")
-        InfoRow("槽位", invSlotLabel(slot.slot))
-        if (slot.durability != null && (slot.maxDurability ?: 0) > 0) {
-            InfoRow("耐久", "${slot.durability} / ${slot.maxDurability}")
-        }
-        if (slot.enchantments.isNotEmpty()) {
-            InfoRow("附魔", slot.enchantments.joinToString("、"))
-        }
-        if (slot.lore.isNotEmpty()) {
-            Text("描述", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 4.dp))
-            slot.lore.forEach { line -> Text("· $line", fontSize = 12.sp, color = VmColors.Sec) }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (slot.slot in 0..8) {
-                PillButton("设为手持", onClick = onSelectHotbar, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13)
-            }
-            PillButton("使用", onClick = onUse, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13, bg = VmColors.Sec)
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PillButton("丢 1 个", onClick = onDropOne, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13, bg = VmColors.Warning)
-            PillButton("丢整组", onClick = onDropStack, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13, bg = VmColors.Danger)
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PillButton("移动物品（选目标槽）", onClick = onMove, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13)
-        }
-    }
-}
-
-/* ───────────────────────── 移动控制（MoveControlPad） ───────────────────────── */
+/* ───────────────────────── 移动控制与可视化摇杆 ───────────────────────── */
 
 @Composable
 private fun InvMoveControlPad(
@@ -546,9 +582,10 @@ private fun InvMoveControlPad(
     var pendingPitch by remember(botId) { mutableStateOf(0.0) }
     var lookDirty by remember(botId) { mutableStateOf(false) }
     var joySize by remember { mutableStateOf(IntSize.Zero) }
+    var knobX by remember { mutableStateOf(0f) }
+    var knobY by remember { mutableStateOf(0f) }
     var lastLookErrAt by remember { mutableStateOf(0L) }
 
-    // 视角基准：进入时 getBotState 拿 yaw/pitch。
     LaunchedEffect(botId) {
         when (val r = withContext(Dispatchers.IO) { BotManageApi.getBotState(session.baseUrl, session.token, botId) }) {
             is ApiResult.Ok -> {
@@ -561,7 +598,6 @@ private fun InvMoveControlPad(
         }
     }
 
-    // 视角 look 节流：每 80ms 发一次最新目标（同网页 setInterval 80ms 的口径）。
     LaunchedEffect(botId) {
         while (isActive) {
             delay(80)
@@ -624,86 +660,97 @@ private fun InvMoveControlPad(
         }
     }
 
-    Column(Modifier.fillMaxWidth()) {
-        Text("按住方向键持续移动，松开即停；点「跳」跳跃，点「蹲」切换蹲伏。", fontSize = 11.sp, color = VmColors.Muted)
+    fun applyJoyPos(px: Float, py: Float) {
+        val w = joySize.width.toFloat()
+        val h = joySize.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        var dx = ((px - w / 2f) / (w / 2f)).coerceIn(-1f, 1f)
+        var dy = ((py - h / 2f) / (h / 2f)).coerceIn(-1f, 1f)
+        val len = sqrt(dx * dx + dy * dy)
+        if (len > 1f) {
+            dx /= len
+            dy /= len
+        }
+        val maxPx = minOf(w, h) * 0.28f
+        knobX = dx * maxPx
+        knobY = dy * maxPx
+        baseYaw -= dx * 0.09
+        basePitch = (basePitch + dy * 0.09).coerceIn(-Math.PI / 2, Math.PI / 2)
+        pendingYaw = baseYaw
+        pendingPitch = basePitch
+        lookDirty = true
+    }
 
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            // 十字方向键：pointerInput + detectTapGestures onPress { tryAwaitRelease() } 实现 press-hold
-            Column(Modifier.weight(1f)) {
+    Column(Modifier.fillMaxWidth()) {
+        Text("按住方向键移动，松开即停；右侧控制跳跃与蹲伏。", fontSize = 11.sp, color = VmColors.Muted)
+        Spacer(Modifier.height(10.dp))
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1.35f)) {
                 InvDPad(onControl = { direction, state -> sendControl(direction, state) })
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                InvActionBox(text = "跳", onClick = { doJump() }, modifier = Modifier.fillMaxWidth().height(56.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                InvActionBox(text = "跳跃", onClick = { doJump() }, modifier = Modifier.fillMaxWidth().height(58.dp))
                 InvActionBox(
-                    text = if (sneaking) "蹲（已蹲下）" else "蹲",
+                    text = if (sneaking) "蹲伏中" else "蹲伏",
                     onClick = { toggleSneak() },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
                     active = sneaking,
                 )
             }
         }
 
-        // 视角摇杆：拖动 → 累计 yaw/pitch → 80ms 节流 look
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Spacer(Modifier.height(14.dp))
+        ThinDivider()
+        Spacer(Modifier.height(12.dp))
+
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
-                    .size(120.dp)
-                    .clip(RoundedCornerShape(60.dp))
-                    .background(VmColors.Elev)
-                    .border(1.dp, VmColors.Border, RoundedCornerShape(60.dp))
+                    .size(132.dp)
+                    .clip(CircleShape)
+                    .background(VmColors.Track)
+                    .border(2.dp, VmColors.Border, CircleShape)
                     .onSizeChanged { joySize = it }
                     .pointerInput(botId) {
                         detectDragGestures(
-                            onDragStart = { pos ->
-                                val w = joySize.width.toFloat()
-                                val h = joySize.height.toFloat()
-                                if (w > 0f && h > 0f) {
-                                    var dx = ((pos.x - w / 2f) / (w / 2f)).coerceIn(-1f, 1f)
-                                    var dy = ((pos.y - h / 2f) / (h / 2f)).coerceIn(-1f, 1f)
-                                    val len = sqrt(dx * dx + dy * dy)
-                                    if (len > 1f) {
-                                        dx /= len
-                                        dy /= len
-                                    }
-                                    baseYaw -= dx * 0.09
-                                    basePitch = (basePitch + dy * 0.09).coerceIn(-Math.PI / 2, Math.PI / 2)
-                                    pendingYaw = baseYaw
-                                    pendingPitch = basePitch
-                                    lookDirty = true
-                                }
-                            },
+                            onDragStart = { pos -> applyJoyPos(pos.x, pos.y) },
                             onDrag = { change, _ ->
                                 change.consume()
-                                val pos = change.position
-                                val w = joySize.width.toFloat()
-                                val h = joySize.height.toFloat()
-                                if (w > 0f && h > 0f) {
-                                    var dx = ((pos.x - w / 2f) / (w / 2f)).coerceIn(-1f, 1f)
-                                    var dy = ((pos.y - h / 2f) / (h / 2f)).coerceIn(-1f, 1f)
-                                    val len = sqrt(dx * dx + dy * dy)
-                                    if (len > 1f) {
-                                        dx /= len
-                                        dy /= len
-                                    }
-                                    baseYaw -= dx * 0.09
-                                    basePitch = (basePitch + dy * 0.09).coerceIn(-Math.PI / 2, Math.PI / 2)
-                                    pendingYaw = baseYaw
-                                    pendingPitch = basePitch
-                                    lookDirty = true
-                                }
+                                applyJoyPos(change.position.x, change.position.y)
                             },
-                            onDragEnd = { lookDirty = true },
-                            onDragCancel = { lookDirty = true },
+                            onDragEnd = {
+                                knobX = 0f
+                                knobY = 0f
+                                lookDirty = true
+                            },
+                            onDragCancel = {
+                                knobX = 0f
+                                knobY = 0f
+                                lookDirty = true
+                            },
                         )
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Text("视角\n摇杆", fontSize = 12.sp, color = VmColors.Muted, textAlign = TextAlign.Center)
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(knobX.roundToInt(), knobY.roundToInt()) }
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(VmColors.Elev)
+                        .border(2.dp, VmColors.Accent, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(VmColors.Accent))
+                }
             }
-            Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                Text("视角摇杆", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                Text("按住摇杆拖动：左右转头、上下抬头/低头（80ms 节流发送 look）", fontSize = 11.sp, color = VmColors.Muted)
-                Text("当前基准 yaw=${"%.1f".format(baseYaw)}° pitch=${"%.1f".format(Math.toDegrees(basePitch))}°", fontSize = 10.sp, color = VmColors.Muted)
+            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                Text("视角摇杆", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+                Spacer(Modifier.height(4.dp))
+                Text("拖动圆球调整左右转头与抬头低头，松手自动回中（80ms 节流）。", fontSize = 12.sp, color = VmColors.Sec)
+                Spacer(Modifier.height(6.dp))
+                SmallTag("yaw ${"%.1f".format(baseYaw)}° · pitch ${"%.1f".format(Math.toDegrees(basePitch))}°")
             }
         }
     }
@@ -711,13 +758,13 @@ private fun InvMoveControlPad(
 
 @Composable
 private fun InvDPad(onControl: (String, Boolean) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Spacer(Modifier.weight(1f))
             InvDirButton("▲", "forward", onControl, Modifier.weight(1f))
             Spacer(Modifier.weight(1f))
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             InvDirButton("◀", "left", onControl, Modifier.weight(1f))
             InvDirButton("▼", "back", onControl, Modifier.weight(1f))
             InvDirButton("▶", "right", onControl, Modifier.weight(1f))
@@ -725,7 +772,6 @@ private fun InvDPad(onControl: (String, Boolean) -> Unit) {
     }
 }
 
-/** 方向键：按下 → control(direction, true)，松手/取消 → tryAwaitRelease 的 finally → control(direction, false)。 */
 @Composable
 private fun InvDirButton(
     label: String,
@@ -734,10 +780,10 @@ private fun InvDirButton(
     modifier: Modifier = Modifier,
 ) {
     var pressed by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     Box(
         modifier = modifier
-            .height(56.dp)
+            .height(58.dp)
             .clip(shape)
             .background(if (pressed) VmColors.Accent else VmColors.Elev)
             .border(1.dp, if (pressed) VmColors.Accent else VmColors.Border, shape)
@@ -768,7 +814,7 @@ private fun InvActionBox(
     modifier: Modifier = Modifier,
     active: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     Box(
         modifier = modifier
             .clip(shape)
@@ -777,11 +823,11 @@ private fun InvActionBox(
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = if (active) VmColors.White else VmColors.Ink)
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = if (active) VmColors.White else VmColors.Ink)
     }
 }
 
-/* ───────────────────────── 附加箱子（ContainerPanel） ───────────────────────── */
+/* ───────────────────────── 附近箱子（ContainerPanel） ───────────────────────── */
 
 private fun invBlockNameZh(name: String): String {
     val n = name.substringAfter(':').ifBlank { name }
@@ -879,7 +925,6 @@ private fun InvContainerPanel(
         }
     }
 
-    // 容器快照：activeId 或 snapTick 变化时重拉。
     LaunchedEffect(botId, activeId, snapTick) {
         val cid = activeId ?: return@LaunchedEffect
         snapLoading = true
@@ -902,8 +947,7 @@ private fun InvContainerPanel(
                 BotManageApi.inventoryClick(session.baseUrl, session.token, botId, "container", slot, mouseButton, cid)
             }) {
                 is ApiResult.Ok -> {
-                    // inventoryClick 返回 ApiResult<Unit>：结果由快照刷新体现。
-                    onMessage(if (mouseButton == 0) "已点击槽位 ${slot + 1}" else "已右键槽位 ${slot + 1}")
+                    onMessage(if (mouseButton == 0) "已点击槽位 ${slot + 1}" else "已右键半组：槽位 ${slot + 1}")
                     selectedSlot = null
                     snapTick += 1
                 }
@@ -936,29 +980,25 @@ private fun InvContainerPanel(
 
     // v0.4.0 C4：返回上一层 —— 关闭当前窗口 → 恢复栈顶窗口信息 → snapTick 让快照重新拉。
     fun goBackLevel() {
-        if (busy || winStack.isEmpty()) return
         val cid = activeId ?: return
+        if (winStack.isEmpty() || busy) return
         busy = true
         scope.launch {
-            when (val r = withContext(Dispatchers.IO) { BotManageApi.closeContainer(session.baseUrl, session.token, botId, cid) }) {
-                is ApiResult.Ok -> {
-                    val prev = winStack.removeAt(winStack.lastIndex)
-                    activeId = prev.id
-                    activeBlock = prev.block
-                    activeSlots = prev.slots
-                    activeCoord = prev.coord
-                    snapItems = emptyList()
-                    selectedSlot = null
-                    snapTick += 1
-                    onMessage("已返回上一层容器")
-                }
-                is ApiResult.Err -> if (r.code == 401) onUnauthorized("登录已过期，请重新登录") else onError("返回上一层失败：${r.message}")
-            }
+            withContext(Dispatchers.IO) { BotManageApi.closeContainer(session.baseUrl, session.token, botId, cid) }
+            val prev = winStack.removeAt(winStack.lastIndex)
+            activeId = prev.id
+            activeBlock = prev.block
+            activeSlots = prev.slots
+            activeCoord = prev.coord
+            snapItems = emptyList()
+            selectedSlot = null
+            snapTick += 1
             busy = false
+            onMessage("已返回上一层容器")
         }
     }
 
-    // v0.4.0 C4：用方块打开 —— 对 activeCoord 调 inventoryActivateBlock（右键方块）。
+    // v0.4.0 C4：右键容器方块打开（activate-block）。
     fun activateBlockAtActive() {
         val coord = activeCoord ?: return
         if (busy) return
@@ -994,138 +1034,131 @@ private fun InvContainerPanel(
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("附加箱子", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, modifier = Modifier.weight(1f))
+            Text("附近容器", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
             PillButton(
-                text = if (scanning) "扫描中…" else "扫描附近容器",
+                text = if (scanning) "扫描中…" else "扫描容器",
                 onClick = { scan() },
-                modifier = Modifier.heightIn(min = 44.dp),
+                bg = VmColors.Accent,
+                fg = VmColors.White,
                 enabled = !scanning,
                 fontSize = 12,
+                verticalPadding = 8.dp,
             )
         }
-        if (!scanned) {
-            Text("未扫描 / 范围内无容器", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 4.dp))
-        } else if (containers.isEmpty()) {
-            Text("未发现容器方块", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 4.dp))
-        } else {
-            containers.forEach { c ->
-                val isActive = activeCoord == Triple(c.x, c.y, c.z)
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp))
-                        .background(if (isActive) VmColors.SuccessBg else VmColors.Elev)
-                        .border(1.dp, if (isActive) VmColors.Success else VmColors.Border, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(invBlockNameZh(c.name), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                        val p = item.position
-                        val distText = if (p != null) {
-                            val dx = c.x - p.x
-                            val dy = c.y - p.y
-                            val dz = c.z - p.z
-                            " · %.1f 米".format(sqrt(dx * dx + dy * dy + dz * dz))
-                        } else ""
-                        Text("(${c.x}, ${c.y}, ${c.z})$distText", fontSize = 11.sp, color = VmColors.Muted)
-                    }
-                    PillButton(
-                        text = if (isActive) "已打开" else "前往",
-                        onClick = { openAt(c) },
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        enabled = !busy,
-                        fontSize = 12,
+        Spacer(Modifier.height(8.dp))
+
+        val cid = activeId
+        if (cid != null) {
+            VmCard(padding = 12.dp, corner = 18.dp, borderColor = VmColors.Success.copy(alpha = 0.4f), modifier = Modifier.padding(bottom = 10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${invBlockNameZh(activeBlock)} · ${if (activeSlots > 0) activeSlots else 27} 格",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VmColors.Ink,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (winStack.isNotEmpty()) {
+                        OutlinedPillButton("返回上层", onClick = { goBackLevel() }, enabled = !busy, fontSize = 11)
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    OutlinedPillButton(if (snapLoading) "读取中…" else "刷新", onClick = { snapTick += 1 }, enabled = !snapLoading, fontSize = 11)
+                    Spacer(Modifier.width(6.dp))
+                    SoftPillButton("关闭", onClick = { closeActive() }, fg = VmColors.Warning, bg = VmColors.WarningBg, enabled = !busy, fontSize = 11)
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("点选拿/放，长按槽位用方块打开", fontSize = 10.sp, color = VmColors.Muted, modifier = Modifier.weight(1f))
+                    Text(
+                        "用方块打开",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (!busy && activeCoord != null) VmColors.AccentDeep else VmColors.Muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !busy && activeCoord != null) { blockOpenConfirm = true }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                val total = (if (activeSlots > 0) activeSlots else 27).coerceIn(1, 54)
+                val map = snapItems.associateBy { it.slot }
+                var rowIndex = 0
+                while (rowIndex * 9 < total) {
+                    Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (col in 0 until 9) {
+                            val idx = rowIndex * 9 + col
+                            if (idx < total) {
+                                InvSlotCell(
+                                    slot = map[idx],
+                                    selected = selectedSlot == idx,
+                                    moving = false,
+                                    corner = null,
+                                    onClick = { selectedSlot = idx },
+                                    onLongClick = { blockOpenConfirm = true },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    rowIndex += 1
+                }
+                val sel = selectedSlot
+                if (sel != null) {
+                    val s = map[sel]
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "槽位 ${sel + 1}：${if (s != null) invSlotName(s) + " ×${s.count}" else "空槽"}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = VmColors.Ink,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PillButton("左键拿/放", onClick = { clickSlot(sel, 0) }, modifier = Modifier.weight(1f), bg = VmColors.Ink, fg = VmColors.White, enabled = !busy, fontSize = 12)
+                        SoftPillButton("右键半组", onClick = { clickSlot(sel, 1) }, modifier = Modifier.weight(1f), fg = VmColors.AccentDeep, bg = VmColors.AccentSoft, enabled = !busy, fontSize = 12)
+                        OutlinedPillButton("取消", onClick = { selectedSlot = null }, fontSize = 12)
+                    }
                 }
             }
         }
 
-        val cid = activeId
-        if (cid != null) {
-            Spacer(Modifier.height(6.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "容器：${invBlockNameZh(activeBlock)} · ${if (activeSlots > 0) activeSlots else 27} 格",
-                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, modifier = Modifier.weight(1f),
-                )
-                if (winStack.isNotEmpty()) {
-                    PillButton(
-                        text = "返回上一层",
-                        onClick = { goBackLevel() },
-                        modifier = Modifier.heightIn(min = 44.dp),
-                        enabled = !busy,
-                        fontSize = 12,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                }
-                PillButton(
-                    text = if (snapLoading) "读取中…" else "刷新",
-                    onClick = { snapTick += 1 },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                    enabled = !snapLoading,
-                    fontSize = 12,
-                )
-                Spacer(Modifier.width(4.dp))
-                PillButton(
-                    text = "关闭",
-                    onClick = { closeActive() },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                    enabled = !busy,
-                    fontSize = 12,
-                    bg = VmColors.Warning,
-                )
+        if (!scanned) {
+            VmCard(padding = 12.dp) {
+                EmptyView("尚未扫描附近容器", hint = "点击上方「扫描容器」查找附近的箱子、木桶和潜影盒")
             }
-            Text("点击槽位 = 左键拿/放整组；先点「右键半组」再点槽位 = 右键拿/放半组", fontSize = 10.sp, color = VmColors.Muted)
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("长按槽位可「用方块打开」（右键方块）", fontSize = 10.sp, color = VmColors.Muted, modifier = Modifier.weight(1f))
-                PillButton(
-                    text = "用方块打开",
-                    onClick = { blockOpenConfirm = true },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                    enabled = !busy && activeCoord != null,
-                    fontSize = 12,
-                )
-            }
-            val total = (if (activeSlots > 0) activeSlots else 27).coerceIn(1, 54)
-            val map = snapItems.associateBy { it.slot }
-            var rowIndex = 0
-            while (rowIndex * 9 < total) {
-                Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    for (col in 0 until 9) {
-                        val idx = rowIndex * 9 + col
-                        if (idx < total) {
-                            InvSlotCell(
-                                slot = map[idx],
-                                selected = selectedSlot == idx,
-                                moving = false,
-                                corner = null,
-                                onClick = { selectedSlot = idx },
-                                onLongClick = { blockOpenConfirm = true },
-                                modifier = Modifier.weight(1f),
-                            )
-                        } else {
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
-                rowIndex += 1
-            }
-            val sel = selectedSlot
-            if (sel != null) {
-                val s = map[sel]
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "槽位 ${sel + 1}：${if (s != null) invSlotName(s) + " ×${s.count}" else "空"}",
-                        fontSize = 12.sp, color = VmColors.Ink, modifier = Modifier.weight(1f),
-                    )
-                    PillButton("左键拿/放", onClick = { clickSlot(sel, 0) }, modifier = Modifier.heightIn(min = 44.dp), enabled = !busy, fontSize = 12)
-                    Spacer(Modifier.width(4.dp))
-                    PillButton("右键半组", onClick = { clickSlot(sel, 1) }, modifier = Modifier.heightIn(min = 44.dp), enabled = !busy, fontSize = 12, bg = VmColors.Sec)
-                    Spacer(Modifier.width(4.dp))
-                    PillButton("取消", onClick = { selectedSlot = null }, modifier = Modifier.heightIn(min = 44.dp), enabled = true, fontSize = 12, bg = VmColors.Muted)
-                }
+        } else if (containers.isEmpty()) {
+            VmCard(padding = 12.dp) {
+                EmptyView("范围内未发现容器方块")
             }
         } else {
-            Text("未打开容器 · 从上方列表「前往」打开", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 6.dp))
+            VmCard(padding = 6.dp, corner = 18.dp) {
+                containers.forEachIndexed { idx, c ->
+                    val isActive = activeCoord == Triple(c.x, c.y, c.z)
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(invBlockNameZh(c.name), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                            val p = item.position
+                            val distText = if (p != null) {
+                                val dx = c.x - p.x
+                                val dy = c.y - p.y
+                                val dz = c.z - p.z
+                                " · %.1f 米".format(sqrt(dx * dx + dy * dy + dz * dz))
+                            } else ""
+                            Text("(${c.x}, ${c.y}, ${c.z})$distText", fontSize = 11.sp, color = VmColors.Muted)
+                        }
+                        if (isActive) {
+                            StatusChip("已打开", VmColors.Success, VmColors.SuccessBg)
+                        } else {
+                            SoftPillButton("前往打开", onClick = { openAt(c) }, enabled = !busy, fontSize = 12)
+                        }
+                    }
+                    if (idx < containers.lastIndex) ThinDivider(Modifier.padding(horizontal = 8.dp))
+                }
+            }
         }
     }
 
@@ -1144,7 +1177,7 @@ private fun InvContainerPanel(
                 TextButton(onClick = {
                     blockOpenConfirm = false
                     if (c != null) activateBlockAtActive()
-                }) { Text("用方块打开") }
+                }) { Text("用方块打开", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = { TextButton(onClick = { blockOpenConfirm = false }) { Text("取消") } },
         )

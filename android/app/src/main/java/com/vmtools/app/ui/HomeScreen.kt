@@ -20,8 +20,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,7 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vmtools.app.R
@@ -52,8 +56,7 @@ import org.json.JSONObject
 import java.time.LocalTime
 
 /**
- * 主页：GET /api/app/home/summary → 三格统计 + 当前任务 hero 卡 + 快捷入口 + 最近活动。
- * 加载失败显示错误态 + 重试；刷新按钮重新拉取。
+ * 主页：GET /api/app/home/summary → 状态概览 + 当前任务 Hero 卡 + 三格统计（可点击跳转）+ 快捷入口 + 最近活动。
  */
 @Composable
 fun HomeScreen(
@@ -62,11 +65,13 @@ fun HomeScreen(
     onOpenMf: () -> Unit,
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
+    onOpenBot: (String) -> Unit = {},
     onUnauthorized: (String) -> Unit,
 ) {
     val cacheKey = "home:summary"
-    // A2：先同步读本地缓存（有缓存立即显示，不闪 Loading），再后台拉新。
-    val cached = remember { AppCache.get(cacheKey)?.let { raw -> runCatching { parseHomeSummary(JSONObject(raw)) }.getOrNull() } }
+    val cached = remember {
+        AppCache.get(cacheKey)?.let { raw -> runCatching { parseHomeSummary(JSONObject(raw)) }.getOrNull() }
+    }
     var state by remember { mutableStateOf<UiState<HomeSummary>>(cached?.let { UiState.Success(it) } ?: UiState.Loading) }
     var reload by remember { mutableStateOf(0) }
     var cacheShown by remember { mutableStateOf(cached != null) }
@@ -94,7 +99,6 @@ fun HomeScreen(
             }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                // C5：刷新失败保留旧数据，只提示小错误（不清屏）。
                 else if (state is UiState.Success) refreshErr = r.message
                 else state = UiState.Error(r.message)
             }
@@ -115,6 +119,7 @@ fun HomeScreen(
                 onOpenMf = onOpenMf,
                 onOpenMcc = onOpenMcc,
                 onOpenTasks = onOpenTasks,
+                onOpenBot = onOpenBot,
                 onRefresh = { reload += 1 },
                 cacheShown = cacheShown,
                 cacheAt = cacheAt,
@@ -133,214 +138,463 @@ private fun HomeContent(
     onOpenMf: () -> Unit,
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
+    onOpenBot: (String) -> Unit,
     onRefresh: () -> Unit,
     cacheShown: Boolean,
     cacheAt: Long,
     refreshing: Boolean,
     refreshErr: String?,
 ) {
+    var showWarehouseExact by remember { mutableStateOf(false) }
+
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(top = 10.dp, bottom = 28.dp),
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 6.dp, bottom = 14.dp),
     ) {
         if (cacheShown || refreshErr != null) {
             CacheBanner(savedAt = cacheAt, updating = refreshing, error = refreshErr)
         }
+
+        // 顶部品牌与刷新栏（紧凑收紧垂直密度）
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
-                Modifier.size(40.dp).clip(RoundedCornerShape(14.dp)).background(VmColors.Ink),
+                Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(VmColors.Ink),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("V", color = VmColors.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
-            Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                Text("VMTools", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-                Text("你好，${session.gameId}", fontSize = 12.sp, color = VmColors.Sec)
+            Column(Modifier.weight(1f).padding(start = 10.dp, end = 6.dp)) {
+                Text("VMTools", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, maxLines = 1)
+                Text(
+                    "${greetingText()}，${session.gameId}",
+                    fontSize = 11.sp,
+                    color = VmColors.Sec,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            RoundIconButton(R.drawable.ic_refresh, "刷新", onRefresh)
+            StatusChip(
+                text = if (refreshing) "同步中" else "${data.stats.onlineBots} 在线",
+                fg = if (data.stats.onlineBots > 0) VmColors.Success else VmColors.Muted,
+                bg = if (data.stats.onlineBots > 0) VmColors.SuccessBg else VmColors.Elev,
+            )
+            Spacer(Modifier.width(6.dp))
+            RoundIconButton(R.drawable.ic_refresh, "刷新", onRefresh, size = 34.dp)
         }
 
-        Spacer(Modifier.height(14.dp))
-        Text(greetingText(), fontSize = 26.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-        Text("服务器运行正常，${data.stats.onlineBots} 个 Bot 在线", fontSize = 13.sp, color = VmColors.Muted)
+        Spacer(Modifier.height(10.dp))
 
-        Spacer(Modifier.height(14.dp))
+        // 当前任务 / 异常任务 Hero 卡
         val task = data.currentTask
         if (task != null) {
-            HeroCard(task, onOpen = { onOpenTask(task.taskId) })
+            HeroCard(
+                task = task,
+                onOpen = { onOpenTask(task.taskId) },
+                onOpenBot = { onOpenBot(task.botName) },
+            )
         } else {
-            VmCard {
-                Text("暂无运行中的地图画任务", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+            VmCard(padding = 14.dp, corner = 20.dp) {
+                Text("暂无运行中的地图画任务", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
                 Spacer(Modifier.height(4.dp))
-                Text("当前没有正在进行的任务，可去任务列表查看全部任务。", fontSize = 13.sp, color = VmColors.Muted)
+                Text("当前没有正在执行的任务，你可以前往任务列表查看或启动。", fontSize = 12.sp, color = VmColors.Muted)
                 Spacer(Modifier.height(10.dp))
-                PillButton("查看任务列表", onClick = onOpenTasks)
+                PillButton("前往任务列表", onClick = onOpenTasks, bg = VmColors.Accent, fg = VmColors.White, fontSize = 13, verticalPadding = 8.dp)
             }
         }
 
-        Spacer(Modifier.height(14.dp))
-        // A1：Row 取 IntrinsicSize.Min 高度，三个 StatCell fillMaxHeight → 三卡等高（「仓库」不再高一截）。
-        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCell(Modifier.weight(1f).fillMaxHeight(), "${data.stats.onlineBots} / ${data.stats.totalBots}", "在线 Bot")
-            StatCell(Modifier.weight(1f).fillMaxHeight(), data.stats.onlinePlayers.toString(), "在线玩家")
-            StatCell(Modifier.weight(1f).fillMaxHeight(), data.stats.warehouses.toString(), "仓库", "物品 ${formatInt(data.stats.totalItems)}")
-        }
-
-        SectionTitle("快捷入口")
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickCard(
-                Modifier.weight(1f), "MF", VmColors.AccentSoft, VmColors.Accent,
-                "MF Bot 管理", "${data.quick.mfOnline} 在线 / ${data.quick.mfTotal} 实例", onOpenMf,
-            )
-            QuickCard(
-                Modifier.weight(1f), "MC", VmColors.SuccessBg, VmColors.Success,
-                "MCC 管理", "${data.quick.mccOnline} 在线 / ${data.quick.mccTotal} 实例", onOpenMcc,
-            )
-        }
         Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickCard(
-                Modifier.weight(1f), "调", VmColors.WarningBg, VmColors.Warning,
-                "调度中心", "${data.quick.dispatchQueue} 个任务排队", onOpenTasks,
+
+        // 三格等高统计卡（统一数字基线；亿级大数默认缩写，点击仓库看精确值）
+        Row(
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StatCell(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                value = "${data.stats.onlineBots}/${data.stats.totalBots}",
+                label = "在线 Bot",
+                caption = "点此管理",
+                onClick = onOpenMf,
             )
-            QuickCard(
-                Modifier.weight(1f), "图", VmColors.DangerBg, VmColors.Danger,
-                "地图画建造", "${data.quick.mapArtRunning} 个任务运行中", onOpenTasks,
+            StatCell(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                value = formatCompactCount(data.stats.onlinePlayers.toLong()),
+                label = "在线玩家",
+                caption = "当前服",
+            )
+            StatCell(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                value = data.stats.warehouses.toString(),
+                label = "仓库",
+                caption = "共 ${formatCompactCount(data.stats.totalItems)} 件",
+                onClick = { showWarehouseExact = true },
             )
         }
 
-        SectionTitle("最近活动")
+        SectionTitle("快捷入口", actionLabel = "全部任务", onAction = onOpenTasks, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_terminal,
+                iconBg = VmColors.AccentSoft,
+                iconFg = VmColors.AccentDeep,
+                title = "MF Bot",
+                sub = "${data.quick.mfOnline}/${data.quick.mfTotal} 在线",
+                onClick = onOpenMf,
+            )
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_nav_manage,
+                iconBg = VmColors.SuccessBg,
+                iconFg = VmColors.Success,
+                title = "MCC 实例",
+                sub = "${data.quick.mccOnline}/${data.quick.mccTotal} 在线",
+                onClick = onOpenMcc,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_bolt,
+                iconBg = VmColors.WarningBg,
+                iconFg = VmColors.Warning,
+                title = "任务排队",
+                sub = "${data.quick.dispatchQueue} 排队中",
+                onClick = onOpenTasks,
+            )
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_image,
+                iconBg = VmColors.InfoBg,
+                iconFg = VmColors.Info,
+                title = "地图画建造",
+                sub = "${data.quick.mapArtRunning} 运行中",
+                onClick = onOpenTasks,
+            )
+        }
+
+        SectionTitle("最近活动", modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
         if (data.recentActivity.isEmpty()) {
-            EmptyView("暂无最近活动")
+            VmCard(padding = 12.dp, corner = 16.dp) {
+                Text("暂无最近活动", fontSize = 13.sp, color = VmColors.Muted)
+            }
         } else {
-            data.recentActivity.forEach { ActivityRow(it) }
+            VmCard(padding = 8.dp, corner = 16.dp) {
+                data.recentActivity.forEachIndexed { idx, it ->
+                    ActivityRow(it)
+                    if (idx < data.recentActivity.lastIndex) {
+                        ThinDivider(Modifier.padding(start = 34.dp, top = 2.dp, bottom = 2.dp))
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(8.dp))
-        Text("更新于 ${formatTime(data.generatedAt)}", fontSize = 11.sp, color = VmColors.Muted)
+        Text(
+            "更新于 ${formatTime(data.generatedAt)}",
+            fontSize = 11.sp,
+            color = VmColors.Muted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+
+    if (showWarehouseExact) {
+        AlertDialog(
+            onDismissRequest = { showWarehouseExact = false },
+            title = { Text("仓库库存精确统计") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InfoRow("仓库总数", "${formatInt(data.stats.warehouses.toLong())} 个")
+                    ThinDivider()
+                    InfoRow("物品总件数", "${formatInt(data.stats.totalItems)} 件")
+                    Text("提示：卡片默认缩写显示，点击可随时查看完整精确数值。", fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 4.dp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWarehouseExact = false }) {
+                    Text("知道了", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
     }
 }
 
 @Composable
-private fun HeroCard(task: HomeCurrentTask, onOpen: () -> Unit) {
-    val shape = RoundedCornerShape(30.dp)
+private fun HeroCard(task: HomeCurrentTask, onOpen: () -> Unit, onOpenBot: () -> Unit) {
+    val st = task.status.lowercase()
+    val isFailed = st == "failed" || st == "error" || st == "cancelled" || st == "canceled"
+    val isPaused = st == "paused"
+    val gradient = when {
+        isFailed -> listOf(Color(0xFFC24136), Color(0xFF9E3027))
+        isPaused -> listOf(Color(0xFFB57B26), Color(0xFF8C5D18))
+        else -> listOf(VmColors.Accent, VmColors.AccentDeep)
+    }
+    val doneFraction = (task.percent / 100.0).toFloat().coerceIn(0f, 1f)
+    val errTail = if (isFailed && doneFraction < 1f) (1f - doneFraction) else 0f
+    val shape = RoundedCornerShape(22.dp)
+
     Column(
-        Modifier.fillMaxWidth().clip(shape)
-            .background(Brush.linearGradient(listOf(VmColors.Accent, Color(0xFFE08A6C))))
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Brush.linearGradient(gradient))
             .clickable(onClick = onOpen)
-            .padding(horizontal = 22.dp, vertical = 20.dp),
+            .padding(horizontal = 16.dp, vertical = 13.dp),
     ) {
-        Box(
-            Modifier.clip(RoundedCornerShape(99.dp)).background(Color.White.copy(alpha = 0.22f))
-                .padding(horizontal = 10.dp, vertical = 3.dp),
-        ) {
-            Text("●  ${mapStatusLabel(task.status)} · 地图画建造", fontSize = 12.sp, color = VmColors.White)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(Color.White.copy(alpha = 0.22f))
+                    .padding(horizontal = 9.dp, vertical = 2.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isFailed) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_warning),
+                            contentDescription = null,
+                            tint = VmColors.White,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        "${mapStatusLabel(task.status)} · 地图画",
+                        fontSize = 11.sp,
+                        color = VmColors.White,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Text("${task.sizeX} × ${task.sizeZ}", fontSize = 11.sp, color = Color.White.copy(alpha = 0.85f), maxLines = 1)
         }
-        Spacer(Modifier.height(8.dp))
-        Text(task.name.ifBlank { "未命名任务" }, fontSize = 27.sp, fontWeight = FontWeight.Bold, color = VmColors.White)
+        Spacer(Modifier.height(7.dp))
         Text(
-            "${task.taskId} · ${task.sizeX} × ${task.sizeZ} · ${task.botName}",
-            fontSize = 13.sp, color = Color.White.copy(alpha = 0.82f),
+            task.name.ifBlank { "未命名任务" },
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            color = VmColors.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(6.dp))
+        Text(
+            "${task.botName.ifBlank { "未分配 Bot" }} · ${shortId(task.taskId)}",
+            fontSize = 11.sp,
+            color = Color.White.copy(alpha = 0.82f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(7.dp))
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
                 formatPercent(task.percent),
-                fontSize = 42.sp, fontWeight = FontWeight.Bold, color = VmColors.White,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.Bold,
+                color = VmColors.White,
                 modifier = Modifier.weight(1f),
+                maxLines = 1,
             )
             Column(horizontalAlignment = Alignment.End) {
                 Text(
                     "${formatInt(task.placed)} / ${formatInt(task.total)} 块",
-                    fontSize = 12.sp, color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 12.sp,
+                    color = Color.White.copy(alpha = 0.92f),
+                    maxLines = 1,
                 )
-                Text(
-                    "${formatRate(task.rate)} · ${formatEta(task.etaSeconds)}",
-                    fontSize = 12.sp, color = Color.White.copy(alpha = 0.85f),
-                )
+                if (!isFailed && !isPaused) {
+                    Text(
+                        "${formatRate(task.rate)} · ${formatEta(task.etaSeconds)}",
+                        fontSize = 10.sp,
+                        color = Color.White.copy(alpha = 0.82f),
+                        maxLines = 1,
+                    )
+                } else {
+                    val missing = (task.total - task.placed).coerceAtLeast(0L)
+                    Text(
+                        if (missing > 0) "尚缺 ${formatInt(missing)} 块" else "等待排查",
+                        fontSize = 10.sp,
+                        color = Color.White.copy(alpha = 0.9f),
+                        maxLines = 1,
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        LinearProgressIndicator(
-            progress = (task.percent / 100.0).toFloat().coerceIn(0f, 1f),
-            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(99.dp)),
+        Spacer(Modifier.height(6.dp))
+        VmProgressBar(
+            progress = doneFraction,
+            height = 6.dp,
             color = VmColors.White,
             trackColor = Color.White.copy(alpha = 0.25f),
+            errorTailFraction = errTail,
+            errorColor = Color.White.copy(alpha = 0.35f),
         )
-        Spacer(Modifier.height(10.dp))
-        Row {
-            Text("查看任务 →", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VmColors.White)
+        Spacer(Modifier.height(9.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(Color.White.copy(alpha = 0.22f))
+                    .clickable(onClick = onOpen)
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    when {
+                        isFailed -> "查看原因 / 补建"
+                        isPaused -> "继续建造"
+                        else -> "查看详情"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VmColors.White,
+                    maxLines = 1,
+                )
+            }
+            if (task.botName.isNotBlank()) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(99.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(99.dp))
+                        .clickable(onClick = onOpenBot)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        "管理 Bot",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VmColors.White,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Icon(
+                painter = painterResource(R.drawable.ic_chevron_right),
+                contentDescription = "进入详情",
+                tint = VmColors.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
 
 @Composable
-private fun StatCell(modifier: Modifier, value: String, label: String, caption: String? = null) {
-    val shape = RoundedCornerShape(22.dp)
+private fun StatCell(
+    modifier: Modifier,
+    value: String,
+    label: String,
+    caption: String? = null,
+    onClick: (() -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(16.dp)
     Column(
-        modifier = modifier.clip(shape).background(VmColors.Card).border(1.dp, VmColors.Border, shape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+        modifier = modifier
+            .clip(shape)
+            .background(VmColors.Card)
+            .border(1.dp, VmColors.Border, shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.Top,
     ) {
-        Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-        Text(label, fontSize = 12.sp, color = VmColors.Muted)
-        if (caption != null) Text(caption, fontSize = 10.sp, color = VmColors.Muted)
+        Text(
+            value,
+            fontSize = 19.sp,
+            lineHeight = 22.sp,
+            fontWeight = FontWeight.Bold,
+            color = VmColors.Ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(label, fontSize = 11.sp, color = VmColors.Sec, fontWeight = FontWeight.Medium, maxLines = 1)
+        if (!caption.isNullOrBlank()) {
+            Text(
+                caption,
+                fontSize = 10.sp,
+                color = if (onClick != null) VmColors.AccentDeep else VmColors.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
 private fun QuickCard(
     modifier: Modifier,
-    badge: String,
-    badgeBg: Color,
-    badgeFg: Color,
+    iconRes: Int,
+    iconBg: Color,
+    iconFg: Color,
     title: String,
     sub: String,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(24.dp)
+    val shape = RoundedCornerShape(16.dp)
     Row(
-        modifier = modifier.clip(shape).background(VmColors.Card).border(1.dp, VmColors.Border, shape)
-            .clickable(onClick = onClick).padding(12.dp),
+        modifier = modifier
+            .clip(shape)
+            .background(VmColors.Card)
+            .border(1.dp, VmColors.Border, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            Modifier.size(42.dp).clip(RoundedCornerShape(15.dp)).background(badgeBg),
+            Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(iconBg),
             contentAlignment = Alignment.Center,
         ) {
-            Text(badge, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = badgeFg)
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = iconFg,
+                modifier = Modifier.size(18.dp),
+            )
         }
-        Column(Modifier.weight(1f).padding(start = 10.dp)) {
-            Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-            Text(sub, fontSize = 11.sp, color = VmColors.Muted)
+        Column(Modifier.weight(1f).padding(start = 9.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(sub, fontSize = 10.sp, color = VmColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
 private fun ActivityRow(item: ActivityItem) {
-    val dotColor = when (item.kind) {
-        "map_art" -> VmColors.Accent
-        "bot" -> VmColors.Success
-        "error" -> VmColors.Danger
-        else -> VmColors.Muted
+    val (dotBg, dotColor, iconRes) = when (item.kind) {
+        "map_art" -> Triple(VmColors.AccentSoft, VmColors.AccentDeep, R.drawable.ic_image)
+        "bot" -> Triple(VmColors.SuccessBg, VmColors.Success, R.drawable.ic_terminal)
+        "error" -> Triple(VmColors.DangerBg, VmColors.Danger, R.drawable.ic_warning)
+        else -> Triple(VmColors.Track, VmColors.Muted, R.drawable.ic_bolt)
     }
     Row(
-        Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(18.dp))
-            .background(VmColors.Card).border(1.dp, VmColors.Border, RoundedCornerShape(18.dp))
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(28.dp).clip(CircleShape).background(VmColors.AccentSoft), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+        Box(Modifier.size(24.dp).clip(CircleShape).background(dotBg), contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = dotColor,
+                modifier = Modifier.size(13.dp),
+            )
         }
         Text(
             item.text,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             color = VmColors.Ink,
-            modifier = Modifier.weight(1f).padding(start = 10.dp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = 8.dp),
         )
         Spacer(Modifier.width(6.dp))
-        Text(formatTime(item.time), fontSize = 11.sp, color = VmColors.Muted)
+        Text(formatTime(item.time), fontSize = 10.sp, color = VmColors.Muted, maxLines = 1)
     }
 }
 

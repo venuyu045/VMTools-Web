@@ -12,10 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,11 +46,10 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
- * v0.3.0 · 攻击 tab（MF 独有）：
- * - GET combat/status 显示当前模式 / 启用 / 主手武器耐久
- * - 挂机（不移动）& PVP（移动攻击）配置表单（字段齐全）→ POST combat/auto-attack
- * - 守护当前位置 → POST combat/guard；停止攻击 → POST combat/stop
- * - 附近实体列表（距离/名称/攻击按钮）→ POST combat/attack；攻击最近
+ * 攻击 Tab（MF 独有，重构版）：
+ * - 状态卡 + 核心控制（停止攻击 / 攻击最近 / 模式切换 / 总开关）；
+ * - 其余表单按「范围与目标」「攻击节奏与防挂机」「PVP 技巧与预设」折叠分组，大幅降噪；
+ * - 去掉按钮文案里的 `(auto-attack)` / `(guard)` 开发者括号尾巴。
  */
 @Composable
 fun BotCombatTab(
@@ -80,7 +79,6 @@ fun BotCombatTab(
     var err by remember(botId) { mutableStateOf<String?>(null) }
     var busy by remember(botId) { mutableStateOf(false) }
 
-    // 表单状态（字符串输入，提交时校验转数字）
     var enabled by remember(botId) { mutableStateOf(false) }
     var mode by remember(botId) { mutableStateOf("idle") }
     var scanRadius by remember(botId) { mutableStateOf("8") }
@@ -97,6 +95,10 @@ fun BotCombatTab(
     var antiAfk by remember(botId) { mutableStateOf(true) }
     var antiAfkSec by remember(botId) { mutableStateOf("60") }
 
+    var rangeExpanded by remember(botId) { mutableStateOf(true) }
+    var rhythmExpanded by remember(botId) { mutableStateOf(false) }
+    var pvpExpanded by remember(botId) { mutableStateOf(false) }
+
     var entities by remember(botId) { mutableStateOf<List<CombatEntityItem>>(emptyList()) }
     var entityTick by remember(botId) { mutableStateOf(0) }
     var entityLoading by remember(botId) { mutableStateOf(false) }
@@ -106,7 +108,6 @@ fun BotCombatTab(
         else err = r.message.ifBlank { "操作失败，请重试" }
     }
 
-    // 把 combat/status 的 config 回填到表单。
     fun fillFromConfig(cfg: JSONObject?) {
         if (cfg == null) return
         enabled = cfg.optBoolean("enabled", false)
@@ -162,7 +163,6 @@ fun BotCombatTab(
         entityLoading = false
     }
 
-    // 校验并构造 auto-attack 的 body；不合法时把中文错误写入 err 并返回 null。
     fun buildAutoBody(): JSONObject? {
         val sr = scanRadius.trim().toIntOrNull()
         if (sr == null || sr !in 1..64) {
@@ -340,15 +340,16 @@ fun BotCombatTab(
         }
     }
 
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("攻击（MF 独有）", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-            PillButton("刷新", onClick = { reload += 1; entityTick += 1 }, modifier = Modifier.heightIn(min = 44.dp), fontSize = 12, enabled = !loading)
-        }
-        if (loadErr != null) CombatBanner("加载战斗状态失败：$loadErr", true)
+    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+        SectionTitle(
+            title = "战斗控制",
+            actionLabel = if (loading) "刷新中…" else "刷新",
+            onAction = { reload += 1; entityTick += 1 },
+        )
+        if (loadErr != null) VmNoticeBanner("加载战斗状态失败：$loadErr", tone = NoticeTone.Danger, modifier = Modifier.padding(bottom = 6.dp))
         val m1 = msg
-        if (!m1.isNullOrBlank()) CombatBanner(m1, false)
-        if (!err.isNullOrBlank()) CombatBanner("操作失败：$err", true)
+        if (!m1.isNullOrBlank()) VmNoticeBanner(m1, tone = NoticeTone.Success, onDismiss = { msg = null }, modifier = Modifier.padding(bottom = 6.dp))
+        if (!err.isNullOrBlank()) VmNoticeBanner(err ?: "", tone = NoticeTone.Danger, onDismiss = { err = null }, modifier = Modifier.padding(bottom = 6.dp))
 
         when {
             status == null && loading -> LoadingView()
@@ -358,10 +359,11 @@ fun BotCombatTab(
                 if (st != null) {
                     val active = st.str("active_mode").orEmpty()
                     val stEnabled = st.optJSONObject("config")?.optBoolean("enabled", false) ?: false
+                    val isOn = active.isNotBlank() || stEnabled
                     val badge = when {
-                        active == "guard" -> "● 守护中"
-                        active == "auto" || stEnabled -> "● 攻击中"
-                        else -> "○ 未启用"
+                        active == "guard" -> "守护中"
+                        active == "auto" || stEnabled -> "攻击中"
+                        else -> "未启用"
                     }
                     val dur = st.optJSONObject("durability")
                     val ratio = (dur?.optDouble("ratio", 1.0) ?: 1.0).coerceIn(0.0, 1.0)
@@ -370,149 +372,230 @@ fun BotCombatTab(
                         .ifBlank { dur?.str("display_name").orEmpty() }
                         .ifBlank { dur?.str("name").orEmpty() }
                         .ifBlank { "空手 / 无耐久" }
-                    VmCard(padding = 12.dp) {
+
+                    VmCard(padding = 14.dp) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("战斗状态", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, modifier = Modifier.weight(1f))
+                            Column(Modifier.weight(1f)) {
+                                Text("当前状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+                                Text(
+                                    "附近实体 ${st.optInt("entity_count", 0)} · 模式 ${when (active) { "auto" -> "自动攻击"; "guard" -> "守护"; else -> "待命" }}",
+                                    fontSize = 11.sp,
+                                    color = VmColors.Muted,
+                                )
+                            }
                             StatusChip(
                                 badge,
-                                if (active.isNotBlank() || stEnabled) VmColors.Success else VmColors.Muted,
-                                if (active.isNotBlank() || stEnabled) VmColors.SuccessBg else VmColors.Elev,
+                                if (isOn) VmColors.Success else VmColors.Muted,
+                                if (isOn) VmColors.SuccessBg else VmColors.Track,
                             )
                         }
-                        Text(
-                            "当前模式：${when (active) { "auto" -> "自动攻击"; "guard" -> "守护"; else -> "未启用" }} · 实体数 ${st.optInt("entity_count", 0)}",
-                            fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 4.dp),
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("主手武器：$durName", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.weight(1f))
+                            Text("$pct%", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        VmProgressBar(
+                            progress = ratio.toFloat(),
+                            height = 6.dp,
+                            color = if (pct < 10) VmColors.Danger else if (pct < 30) VmColors.Warning else VmColors.Success,
                         )
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("主手武器：$durName  $pct%", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.weight(1f))
-                        }
-                        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(VmColors.Elev)) {
-                            Box(
-                                Modifier.fillMaxWidth(ratio.toFloat()).height(6.dp).clip(RoundedCornerShape(3.dp))
-                                    .background(if (pct < 10) VmColors.Danger else if (pct < 30) VmColors.Warning else VmColors.Success),
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SoftPillButton(
+                                "停止攻击",
+                                onClick = { stopCombat() },
+                                modifier = Modifier.weight(1f),
+                                fg = VmColors.Danger,
+                                bg = VmColors.DangerBg,
+                                enabled = !busy,
+                                fontSize = 13,
                             )
-                        }
-                        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            PillButton("停止攻击", onClick = { stopCombat() }, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13, bg = VmColors.Danger)
-                            PillButton("攻击最近", onClick = { attackNearest() }, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 13)
+                            PillButton(
+                                "攻击最近",
+                                onClick = { attackNearest() },
+                                modifier = Modifier.weight(1f),
+                                bg = VmColors.Ink,
+                                fg = VmColors.White,
+                                enabled = !busy,
+                                fontSize = 13,
+                            )
                         }
                     }
                 }
 
-                // ── 配置表单 ──
-                Text("自动攻击配置", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.padding(top = 12.dp))
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CombatModeChip("挂机（不移动）", mode == "idle", Modifier.weight(1f)) { mode = "idle" }
-                    CombatModeChip("PVP（移动攻击）", mode == "pvp", Modifier.weight(1f)) { mode = "pvp" }
+                Spacer(Modifier.height(10.dp))
+                VmCard(padding = 14.dp) {
+                    VmSegmentedControl(
+                        options = listOf("挂机（原地）", "PVP（追击）"),
+                        selectedIndex = if (mode == "pvp") 1 else 0,
+                        onSelect = { mode = if (it == 1) "pvp" else "idle" },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    VmSwitchRow(
+                        title = "启用自动攻击",
+                        subtitle = if (mode == "idle") "原地攻击半径内目标" else "寻路追击目标并攻击",
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                    )
                 }
-                Text(
-                    if (mode == "idle") "站在原地，只打攻击半径内的目标" else "寻路追到攻击半径内攻击",
-                    fontSize = 11.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp),
-                )
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("启用自动攻击", fontSize = 13.sp, color = VmColors.Ink, modifier = Modifier.weight(1f))
-                    Switch(checked = enabled, onCheckedChange = { enabled = it })
-                }
-                CombatField("扫描半径（格）", scanRadius) { scanRadius = it }
-                CombatField("攻击半径（格）", attackRadius) { attackRadius = it }
-                Text("目标类型（可多选，不选 = 全部实体）", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 4.dp))
-                val typeOptions = listOf("armor_stand" to "盔甲架", "player" to "玩家", "hostile" to "敌对生物", "object" to "物件类", "all" to "全部实体")
-                typeOptions.chunked(3).forEach { row ->
-                    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        row.forEach { (value, label) ->
-                            CombatTypeChip(
-                                label = label,
-                                selected = value in targetTypes,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                targetTypes = if (value in targetTypes) targetTypes - value else targetTypes + value
+
+                Spacer(Modifier.height(8.dp))
+                VmExpandableCard(
+                    title = "范围与目标",
+                    subtitle = "扫描 ${scanRadius} 格 · 攻击 ${attackRadius} 格",
+                    expanded = rangeExpanded,
+                    onToggle = { rangeExpanded = !rangeExpanded },
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CombatCompactField("扫描半径（格）", scanRadius, Modifier.weight(1f)) { scanRadius = it }
+                        CombatCompactField("攻击半径（格）", attackRadius, Modifier.weight(1f)) { attackRadius = it }
+                    }
+                    Text("目标类型（不选 = 全部）", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+                    val typeOptions = listOf("armor_stand" to "盔甲架", "player" to "玩家", "hostile" to "敌对生物", "object" to "物件类", "all" to "全部实体")
+                    typeOptions.chunked(3).forEach { row ->
+                        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { (value, label) ->
+                                VmFilterChip(
+                                    text = label,
+                                    selected = value in targetTypes,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        targetTypes = if (value in targetTypes) targetTypes - value else targetTypes + value
+                                    },
+                                )
+                            }
+                            if (row.size < 3) {
+                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
                 }
-                CombatField("攻击间隔（tick）", intervalTick) { intervalTick = it }
-                Text("20 tick = 1 秒", fontSize = 10.sp, color = VmColors.Muted)
-                Text("攻击节奏", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 4.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CombatModeChip("自动（按武器攻速）", intervalMode == "auto", Modifier.weight(1f)) { intervalMode = "auto" }
-                    CombatModeChip("手动（用上面间隔）", intervalMode == "manual", Modifier.weight(1f)) { intervalMode = "manual" }
-                }
-                CombatField("耐久阈值（%）", stopPct) { stopPct = it }
-                Text("PVP 技巧", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.padding(top = 4.dp))
-                val trickRows = listOf(
-                    Triple("冲刺攻击", sprintAttack) { v: Boolean -> sprintAttack = v },
-                    Triple("跳劈", jumpCrit) { v: Boolean -> jumpCrit = v },
-                    Triple("W-tap", wtap) { v: Boolean -> wtap = v },
-                    Triple("S-tap", stap) { v: Boolean -> stap = v },
-                    Triple("环绕走位", strafe) { v: Boolean -> strafe = v },
-                )
-                trickRows.chunked(2).forEach { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        row.forEach { (label, checked, setter) ->
-                            CombatCheckChip(label, checked, Modifier.weight(1f)) { setter(!checked) }
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
+
+                Spacer(Modifier.height(8.dp))
+                VmExpandableCard(
+                    title = "节奏与防挂机",
+                    subtitle = "间隔 ${intervalTick} tick · 耐久阈值 ${stopPct}%",
+                    expanded = rhythmExpanded,
+                    onToggle = { rhythmExpanded = !rhythmExpanded },
+                ) {
+                    VmSegmentedControl(
+                        options = listOf("自动攻速", "手动间隔"),
+                        selectedIndex = if (intervalMode == "manual") 1 else 0,
+                        onSelect = { intervalMode = if (it == 1) "manual" else "auto" },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CombatCompactField("间隔（tick）", intervalTick, Modifier.weight(1f)) { intervalTick = it }
+                        CombatCompactField("耐久阈值（%）", stopPct, Modifier.weight(1f)) { stopPct = it }
                     }
-                }
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PillButton(
-                        "激进预设",
-                        onClick = {
-                            sprintAttack = true; jumpCrit = true; wtap = false; stap = false; strafe = true
-                            msg = "已套用激进预设，请点「保存并应用」"
-                        },
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 12,
-                    )
-                    PillButton(
-                        "稳健预设",
-                        onClick = {
-                            sprintAttack = true; jumpCrit = false; wtap = false; stap = false; strafe = false
-                            msg = "已套用稳健预设，请点「保存并应用」"
-                        },
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 12,
-                        bg = VmColors.Sec,
-                    )
-                }
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("防挂机心跳", fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.weight(1f))
-                    Switch(checked = antiAfk, onCheckedChange = { antiAfk = it })
-                }
-                CombatField("心跳间隔（秒）", antiAfkSec) { antiAfkSec = it }
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PillButton("保存并应用（auto-attack）", onClick = { saveAutoAttack() }, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 12)
-                }
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PillButton("守护当前位置（guard）", onClick = { saveGuard() }, modifier = Modifier.weight(1f).heightIn(min = 44.dp), enabled = !busy, fontSize = 12, bg = VmColors.Sec)
+                    Text("20 tick = 1 秒", fontSize = 10.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 2.dp))
+                    Spacer(Modifier.height(6.dp))
+                    VmSwitchRow(title = "防挂机心跳", checked = antiAfk, onCheckedChange = { antiAfk = it })
+                    CombatCompactField("心跳间隔（秒）", antiAfkSec, Modifier.fillMaxWidth()) { antiAfkSec = it }
                 }
 
-                // ── 附近实体 ──
-                Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("附近实体（${entities.size}）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-                    PillButton("重新扫描", onClick = { entityTick += 1 }, modifier = Modifier.heightIn(min = 44.dp), fontSize = 12, enabled = !entityLoading)
-                }
-                if (entityLoading) Text("实体扫描中…", fontSize = 12.sp, color = VmColors.Muted)
-                if (!entityLoading && entities.isEmpty()) Text("范围内无实体", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(top = 4.dp))
-                entities.forEach { e ->
-                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("${combatZhName(e.name)}（${e.name}）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                            Text("距离 ${"%.1f".format(e.distance)} 米 · ${e.type}", fontSize = 11.sp, color = VmColors.Muted)
+                Spacer(Modifier.height(8.dp))
+                VmExpandableCard(
+                    title = "PVP 技巧与预设",
+                    subtitle = "冲刺 / 跳劈 / W-tap / S-tap / 环绕",
+                    expanded = pvpExpanded,
+                    onToggle = { pvpExpanded = !pvpExpanded },
+                ) {
+                    val trickRows = listOf(
+                        Triple("冲刺攻击", sprintAttack) { v: Boolean -> sprintAttack = v },
+                        Triple("跳劈", jumpCrit) { v: Boolean -> jumpCrit = v },
+                        Triple("W-tap", wtap) { v: Boolean -> wtap = v },
+                        Triple("S-tap", stap) { v: Boolean -> stap = v },
+                        Triple("环绕走位", strafe) { v: Boolean -> strafe = v },
+                    )
+                    trickRows.chunked(2).forEach { row ->
+                        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { (label, checked, setter) ->
+                                CombatCheckChip(label, checked, Modifier.weight(1f)) { setter(!checked) }
+                            }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
-                        PillButton(
-                            "攻击",
-                            onClick = { attackOne(e.id, combatZhName(e.name)) },
-                            modifier = Modifier.heightIn(min = 44.dp),
+                    }
+                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedPillButton(
+                            "套用激进预设",
+                            onClick = {
+                                sprintAttack = true; jumpCrit = true; wtap = false; stap = false; strafe = true
+                                msg = "已套用激进预设，请点击「保存配置」生效"
+                            },
+                            modifier = Modifier.weight(1f),
                             enabled = !busy,
                             fontSize = 12,
                         )
+                        OutlinedPillButton(
+                            "套用稳健预设",
+                            onClick = {
+                                sprintAttack = true; jumpCrit = false; wtap = false; stap = false; strafe = false
+                                msg = "已套用稳健预设，请点击「保存配置」生效"
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !busy,
+                            fontSize = 12,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillButton(
+                        "保存配置",
+                        onClick = { saveAutoAttack() },
+                        modifier = Modifier.weight(1f),
+                        bg = VmColors.Accent,
+                        fg = VmColors.White,
+                        enabled = !busy,
+                        fontSize = 14,
+                    )
+                    OutlinedPillButton(
+                        "守护当前位置",
+                        onClick = { saveGuard() },
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                        fontSize = 14,
+                    )
+                }
+
+                SectionTitle(
+                    title = "附近实体（${entities.size}）",
+                    actionLabel = if (entityLoading) "扫描中…" else "重新扫描",
+                    onAction = { entityTick += 1 },
+                )
+                if (!entityLoading && entities.isEmpty()) {
+                    VmCard(padding = 10.dp) {
+                        EmptyView("扫描范围内无实体")
+                    }
+                } else if (entities.isNotEmpty()) {
+                    VmCard(padding = 6.dp, corner = 18.dp) {
+                        entities.forEachIndexed { idx, e ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${combatZhName(e.name)}（${e.name}）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
+                                    Text("距离 ${"%.1f".format(e.distance)} 米 · ${e.type}", fontSize = 11.sp, color = VmColors.Muted)
+                                }
+                                SoftPillButton(
+                                    "攻击",
+                                    onClick = { attackOne(e.id, combatZhName(e.name)) },
+                                    enabled = !busy,
+                                    fontSize = 12,
+                                )
+                            }
+                            if (idx < entities.lastIndex) ThinDivider(Modifier.padding(horizontal = 8.dp))
+                        }
                     }
                 }
             }
         }
     }
 }
-
-/* ───────────────────────── 本文件私有小组件 ───────────────────────── */
 
 private data class CombatEntityItem(
     val id: Int = 0,
@@ -534,7 +617,7 @@ private fun parseCombatEntities(o: JSONObject): List<CombatEntityItem> {
                 displayName = e.str("displayName", ""),
                 type = e.str("type", ""),
                 distance = e.optDouble("distance", 0.0),
-            )
+            ),
         )
     }
     return out
@@ -577,67 +660,42 @@ private fun CombatNotice(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun CombatBanner(text: String, danger: Boolean) {
-    Box(
-        Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp))
-            .background(if (danger) VmColors.DangerBg else VmColors.SuccessBg).padding(8.dp),
-    ) {
-        Text(text, fontSize = 12.sp, color = if (danger) VmColors.Danger else VmColors.Success)
-    }
-}
-
-@Composable
-private fun CombatField(label: String, value: String, onChange: (String) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 12.sp, color = VmColors.Sec, modifier = Modifier.width(100.dp))
-        OutlinedTextField(
-            value = value,
-            onValueChange = onChange,
-            modifier = Modifier.weight(1f),
-            singleLine = true,
-            textStyle = TextStyle(fontSize = 13.sp),
-        )
-    }
-}
-
-@Composable
-private fun CombatModeChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(12.dp)
-    Box(
-        modifier = modifier.heightIn(min = 44.dp).clip(shape)
-            .background(if (selected) VmColors.AccentSoft else VmColors.Elev)
-            .border(1.dp, if (selected) VmColors.Accent else VmColors.Border, shape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text, fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = if (selected) VmColors.Accent else VmColors.Sec)
-    }
-}
-
-@Composable
-private fun CombatTypeChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(99.dp)
-    Box(
-        modifier = modifier.heightIn(min = 44.dp).clip(shape)
-            .background(if (selected) VmColors.AccentSoft else VmColors.Elev)
-            .border(1.dp, if (selected) VmColors.Accent else VmColors.Border, shape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontSize = 11.sp, color = if (selected) VmColors.Accent else VmColors.Sec)
-    }
+private fun CombatCompactField(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label, fontSize = 11.sp) },
+        modifier = modifier,
+        singleLine = true,
+        textStyle = TextStyle(fontSize = 13.sp),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        shape = RoundedCornerShape(12.dp),
+        colors = vmTextFieldColors(),
+    )
 }
 
 @Composable
 private fun CombatCheckChip(label: String, checked: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(10.dp)
     Box(
-        modifier = modifier.heightIn(min = 44.dp).clip(shape)
+        modifier = modifier
+            .heightIn(min = 38.dp)
+            .clip(shape)
             .background(if (checked) VmColors.AccentSoft else VmColors.Elev)
             .border(1.dp, if (checked) VmColors.Accent else VmColors.Border, shape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text((if (checked) "✓ " else "") + label, fontSize = 12.sp, color = if (checked) VmColors.Accent else VmColors.Sec)
+        Text(
+            (if (checked) "✓ " else "") + label,
+            fontSize = 12.sp,
+            fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (checked) VmColors.AccentDeep else VmColors.Sec,
+        )
     }
 }

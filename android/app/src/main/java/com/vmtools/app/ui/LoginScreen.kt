@@ -1,17 +1,24 @@
 package com.vmtools.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -26,6 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -41,8 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 登录页：服务器地址（默认 https://www.venusyu045.cn，可改）+ Game ID + 密码。
- * POST /api/auth/login；role 必须是 admin / site_admin，否则提示无权限；token 存 SharedPreferences。
+ * 登录页：聚焦 Game ID + 密码，服务器地址默认收起到可展开面板（减少干扰）。
  */
 @Composable
 fun LoginScreen(
@@ -53,6 +61,7 @@ fun LoginScreen(
 ) {
     val context = LocalContext.current
     var baseUrl by remember { mutableStateOf(initialBaseUrl) }
+    var showServerField by remember { mutableStateOf(false) }
     var gameId by remember { mutableStateOf(initialGameId) }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -64,6 +73,7 @@ fun LoginScreen(
         if (loading) return
         val normalized = ApiClient.normalizeBaseUrl(baseUrl)
         if (!ApiClient.isValidBaseUrl(normalized)) {
+            showServerField = true
             error = "服务器地址格式不正确，请填写 http(s):// 开头的地址"
             return
         }
@@ -99,99 +109,141 @@ fun LoginScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(VmColors.Bg)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(VmColors.Bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp).padding(top = 56.dp, bottom = 32.dp),
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(top = 64.dp, bottom = 32.dp),
         ) {
             Box(
-                modifier = Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(VmColors.Ink),
+                modifier = Modifier.size(54.dp).clip(RoundedCornerShape(16.dp)).background(VmColors.Ink),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("V", color = VmColors.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(18.dp))
-            Text("VMTools", fontSize = 32.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
-            Text("安卓管理端 · 管理员登录", fontSize = 14.sp, color = VmColors.Sec)
+            Text("VMTools", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+            Text("安卓管理端 · 仅限管理员账号登录", fontSize = 13.sp, color = VmColors.Sec)
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(22.dp))
 
             if (!notice.isNullOrBlank()) {
-                Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VmColors.WarningBg)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(notice, fontSize = 13.sp, color = VmColors.Warning)
-                }
-                Spacer(Modifier.height(12.dp))
+                VmNoticeBanner(notice, tone = NoticeTone.Warning, modifier = Modifier.padding(bottom = 12.dp))
             }
             val errText = error
             if (!errText.isNullOrBlank()) {
-                Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VmColors.DangerBg)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(errText, fontSize = 13.sp, color = VmColors.Danger)
-                }
-                Spacer(Modifier.height(12.dp))
+                VmNoticeBanner(errText, tone = NoticeTone.Danger, onDismiss = { error = null }, modifier = Modifier.padding(bottom = 12.dp))
             }
 
-            OutlinedTextField(
-                value = baseUrl,
-                onValueChange = { baseUrl = it },
-                label = { Text("服务器地址") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-            )
-            Spacer(Modifier.height(4.dp))
-            Text("默认 https://www.venusyu045.cn，可改（保存到本机）", fontSize = 11.sp, color = VmColors.Muted)
+            VmCard(padding = 16.dp, corner = 22.dp) {
+                OutlinedTextField(
+                    value = gameId,
+                    onValueChange = { gameId = it },
+                    label = { Text("Game ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = vmTextFieldColors(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                )
 
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = gameId,
-                onValueChange = { gameId = it },
-                label = { Text("Game ID") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-            )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Text(
+                            if (showPassword) "隐藏" else "显示",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VmColors.AccentDeep,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showPassword = !showPassword }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = vmTextFieldColors(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { doLogin() }),
+                )
 
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
-                label = { Text("密码") },
-                singleLine = true,
-                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
+                Spacer(Modifier.height(16.dp))
+                PillButton(
+                    text = if (loading) "登录中…" else "登录",
+                    onClick = { doLogin() },
+                    modifier = Modifier.fillMaxWidth(),
+                    bg = VmColors.Accent,
+                    fg = VmColors.White,
+                    enabled = !loading,
+                    fontSize = 15,
+                    verticalPadding = 13.dp,
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showServerField = !showServerField }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        if (showPassword) "隐藏" else "显示",
-                        fontSize = 12.sp,
-                        color = VmColors.Accent,
-                        modifier = Modifier.clickable { showPassword = !showPassword }.padding(8.dp),
+                        "服务器：${baseUrl.ifBlank { "未填写" }}",
+                        fontSize = 11.sp,
+                        color = VmColors.Muted,
+                        modifier = Modifier.weight(1f),
                     )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-            )
+                    Text(
+                        if (showServerField) "收起" else "更改",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = VmColors.AccentDeep,
+                    )
+                }
 
-            Spacer(Modifier.height(22.dp))
-            PillButton(
-                text = if (loading) "登录中…" else "登录",
-                onClick = { doLogin() },
-                modifier = Modifier.fillMaxWidth(),
-                bg = VmColors.Accent,
-                fg = VmColors.White,
-                enabled = !loading,
-                fontSize = 16,
-            )
+                AnimatedVisibility(visible = showServerField) {
+                    Column(Modifier.padding(top = 8.dp)) {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            label = { Text("服务器地址") },
+                            placeholder = { Text("https://www.venusyu045.cn", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = vmTextFieldColors(),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text("默认 https://www.venusyu045.cn，修改后保存到本机", fontSize = 11.sp, color = VmColors.Muted)
+                    }
+                }
+            }
 
             Spacer(Modifier.height(18.dp))
             Text(
-                "v${BuildConfig.VERSION_NAME} · 仅限 admin / site_admin 账号",
+                "v${BuildConfig.VERSION_NAME} · admin / site_admin 专用",
                 fontSize = 11.sp,
                 color = VmColors.Muted,
+                modifier = Modifier.padding(start = 4.dp),
             )
         }
     }
