@@ -214,28 +214,36 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
         return ok, msg
 
     # 非 printer 模式（column/strip）仍需全量 layers 重建供旧协调器使用；仅在此时才读全表。
-    from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
-    _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
-    _layers: dict[int, list[tuple[int, int, int, str]]] = {}
-    _ox, _oy, _oz = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
-    for _r in _rows:
-        _layers.setdefault(_r.y - _oy, []).append(
-            (_r.x - _ox, _r.y - _oy, _r.z - _oz, _r.expected_block))
+    # 2026-12-23 v0.4.0 QA P0-2a：默认 column 任务也走这里 → 原 db.query(_MABS).all() + _layers 循环
+    # + create_coordinator 的 _build_2d_matrix 全是同步全表（470k 行秒级）→ 全部 asyncio.to_thread。
+    def _load_nonprinter_layers_sync():
+        from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
+        _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
+        layers: dict[int, list[tuple[int, int, int, str]]] = {}
+        ox_, oy_, oz_ = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
+        for _r in _rows:
+            layers.setdefault(_r.y - oy_, []).append(
+                (_r.x - ox_, _r.y - oy_, _r.z - oz_, _r.expected_block))
+        return layers
+
+    _layers = await asyncio.to_thread(_load_nonprinter_layers_sync)
     if not _layers:
         return False, "任务无方块数据（投影解析结果缺失），无法启动"
 
-    coord = create_coordinator(
-        task_id=task_id,
-        projection_data={
-            "layers": _layers,
-            "regions": {"Main": {
-                "size": {"x": task.projection_size_x, "z": task.projection_size_z},
-            }},
-        },
-        origin_x=task.origin_x,
-        origin_y=task.origin_y,
-        origin_z=task.origin_z,
-        build_mode=build_mode,
+    coord = await asyncio.to_thread(
+        lambda: create_coordinator(
+            task_id=task_id,
+            projection_data={
+                "layers": _layers,
+                "regions": {"Main": {
+                    "size": {"x": task.projection_size_x, "z": task.projection_size_z},
+                }},
+            },
+            origin_x=task.origin_x,
+            origin_y=task.origin_y,
+            origin_z=task.origin_z,
+            build_mode=build_mode,
+        )
     )
 
     try:
