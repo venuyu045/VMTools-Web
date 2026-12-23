@@ -316,6 +316,11 @@ object ApiClient {
         )
     ) { Unit }
 
+    /** v0.4.0 A3：轻量数据版本号（GET /api/app/revision）→ revision 字符串（1.5s 轮询用）。 */
+    fun appRevision(baseUrl: String, token: String): ApiResult<String> = mapResult(
+        request("GET", baseUrl, "/api/app/revision", token = token)
+    ) { o -> o.str("revision") }
+
     /**
      * 取二进制资源（皮肤站头像）：GET path，带 Authorization: Bearer token。
      * 成功 → ByteArray；任何失败（404/网络/解析）→ null（调用方回退首字母头像）。

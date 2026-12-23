@@ -101,6 +101,9 @@ fun HomeScreen(
         }
     }
 
+    // v0.4.0 A4：首页接 /api/app/revision 版本号轮询（1.5s 轻量检查，版本变了才 reload）。
+    ContentRevisionEffect(session) { reload += 1 }
+
     Box(Modifier.fillMaxSize()) {
         when (val s = state) {
             is UiState.Loading -> LoadingView()

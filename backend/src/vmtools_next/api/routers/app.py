@@ -2124,3 +2124,165 @@ async def get_map_art_task_bots_inventory(
         return {"bots": bots}
     except Exception:
         return {"bots": []}
+
+
+# ──────────────────────────────────────────────
+# 1.8 GET /api/app/revision — 全站数据版本号（v0.4.0 实时快速内容刷新）
+# ──────────────────────────────────────────────
+#
+# App 前台每 1.5s 只调这一个极轻端点：revision 没变 → 不拉当前屏的大 JSON；
+# 变了 → 当前屏 reload。parts 全部来自单表 max(updated_at)+count 级的便宜查询，
+# 不做 MapArtBlockState 全表 count（贵，见 22 号 §2.1）。
+# 不加 TTL 缓存：每次 4~6 条轻查询已足够快，而缓存会延迟「数据刚变」的感知；
+# 「改数据 → revision 必须变」的正确性优先（宁可多几条索引聚合）。
+
+from vmtools_next.data.models.dispatch import BotStatusSnapshot  # noqa: E402
+
+
+def _revision_ts_text(value: Any) -> str:
+    """聚合出的 updated_at → 稳定字符串（datetime / sqlite 返回的 str / None 都兼容）。"""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _revision_max_count(db: Session, model: Any, *criteria: Any) -> str:
+    """单表 max(updated_at)+count 的标量串（'<max>|<count>'）；缺表/异常 → ''。"""
+    try:
+        query = db.query(func.max(model.updated_at), func.count()).select_from(model)
+        if criteria:
+            query = query.filter(*criteria)
+        max_updated, count = query.one()
+        return f"{_revision_ts_text(max_updated)}|{int(count or 0)}"
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
+def _revision_count(db: Session, query: Any) -> int:
+    """标量 COUNT 查询 → int；异常 → 0（回滚 session，避免后续查询连锁失败）。"""
+    try:
+        return int(query.scalar() or 0)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return 0
+
+
+def _revision_instance_engine_signature(db: Session) -> tuple[str, str]:
+    """mcc_instances 按 bot_engine 分组：各自 max(updated_at)+count → (mf, mcc)。"""
+    try:
+        rows = (
+            db.query(
+                MccInstanceModel.bot_engine,
+                func.max(MccInstanceModel.updated_at),
+                func.count(),
+            )
+            .filter(MccInstanceModel.deleted_at.is_(None))
+            .group_by(MccInstanceModel.bot_engine)
+            .all()
+        )
+        by_engine = {
+            str(row[0] or ""): f"{_revision_ts_text(row[1])}|{int(row[2] or 0)}"
+            for row in rows
+        }
+        return by_engine.get("mineflayer", ""), by_engine.get("mcc", "")
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return "", ""
+
+
+def _revision_tracker_versions() -> dict[str, int]:
+    """dispatch_service._TRACKERS 的 {task_id: version} 快照（纯内存，无 DB）。"""
+    try:
+        from vmtools_next.core import dispatch_service
+
+        trackers = getattr(dispatch_service, "_TRACKERS", None) or {}
+        lock = getattr(dispatch_service, "_TRACKERS_LOCK", None)
+        if lock is not None:
+            with lock:
+                items = list(trackers.items())
+        else:
+            items = list(trackers.items())
+        out: dict[str, int] = {}
+        for task_id, tracker in items:
+            try:
+                out[str(task_id)] = int(getattr(tracker, "version", 0) or 0)
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return {}
+
+
+def _app_revision_parts(db: Session) -> dict:
+    """组装 /api/app/revision 的 parts（每个 part 都是便宜聚合的标量串）。"""
+    snapshot = _revision_max_count(db, BotStatusSnapshot)
+    inst_mf, inst_mcc = _revision_instance_engine_signature(db)
+    map_art_task = _revision_max_count(db, MapArtTask)
+    queued = _revision_count(
+        db,
+        db.query(func.count(DispatchTaskQueue.id)).filter(
+            DispatchTaskQueue.status == "queued"
+        ),
+    )
+    mcc_bots = _revision_count(db, db.query(func.count(MccBotModel.bot_id)))
+    try:
+        wh_count, wh_items = db.query(
+            func.count(WarehouseModel.warehouse_id),
+            func.coalesce(func.sum(WarehouseModel.total_items), 0),
+        ).one()
+        warehouse = f"{int(wh_count or 0)}|{int(wh_items or 0)}"
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        warehouse = ""
+
+    tasks = _revision_tracker_versions()
+    tracker_sum = sum(tasks.values())
+
+    return {
+        "home": (
+            f"snapshot={snapshot};instances={inst_mf}+{inst_mcc};"
+            f"map_art={map_art_task};queue={queued};mcc_bots={mcc_bots};"
+            f"warehouse={warehouse}"
+        ),
+        "mf_bots": f"snapshot={snapshot};instances={inst_mf}",
+        "mcc_instances": f"snapshot={snapshot};instances={inst_mcc}",
+        "map_art": f"map_art={map_art_task};tracker_sum={tracker_sum}",
+        "tasks": tasks,
+    }
+
+
+@router.get("/revision")
+def get_app_revision(db: Session = Depends(get_db), _user=Depends(require_admin)):
+    """全站数据版本号：{"revision": "<16位hex>", "parts": {...}}（只读、绝不 500）。
+
+    revision = sha1(json.dumps(parts, sort_keys=True, ensure_ascii=False)) 前 16 位。
+    任一部分查询异常 → 该 part 退化为 ""/0，仍返回 200。
+    """
+    try:
+        parts = _app_revision_parts(db)
+        revision = hashlib.sha1(
+            json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        return {"revision": revision, "parts": parts}
+    except Exception as exc:  # 最后一道兜底：绝不 500
+        logger.debug("app revision fallback: %s", exc)
+        parts = {"home": "", "mf_bots": "", "mcc_instances": "", "map_art": "", "tasks": {}}
+        revision = hashlib.sha1(
+            json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        return {"revision": revision, "parts": parts}

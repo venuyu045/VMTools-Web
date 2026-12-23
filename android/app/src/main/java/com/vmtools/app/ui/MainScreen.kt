@@ -54,6 +54,8 @@ fun MainScreen(
     var tab by remember { mutableStateOf(MainTab.Home) }
     var taskId by remember { mutableStateOf<String?>(null) }
     var manageTab by remember { mutableStateOf(0) }
+    // v0.4.0 B5：非 null 时「管理」tab 显示 BotStatusScreen（"mcc" / "mineflayer"），null 回列表。
+    var statusEngine by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         containerColor = VmColors.Bg,
@@ -62,7 +64,10 @@ fun MainScreen(
                 Modifier.fillMaxWidth().background(VmColors.Bg)
                     .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 12.dp),
             ) {
-                VmBottomBar(current = tab, onSelect = { tab = it })
+                VmBottomBar(current = tab, onSelect = { next ->
+                    statusEngine = null
+                    tab = next
+                })
             }
         },
     ) { inner ->
@@ -71,8 +76,8 @@ fun MainScreen(
                 MainTab.Home -> HomeScreen(
                     session = session,
                     onOpenTask = { id -> taskId = id; tab = MainTab.Tasks },
-                    onOpenMf = { manageTab = 0; tab = MainTab.Manage },
-                    onOpenMcc = { manageTab = 1; tab = MainTab.Manage },
+                    onOpenMf = { manageTab = 0; statusEngine = null; tab = MainTab.Manage },
+                    onOpenMcc = { manageTab = 1; statusEngine = null; tab = MainTab.Manage },
                     onOpenTasks = { tab = MainTab.Tasks },
                     onUnauthorized = onUnauthorized,
                 )
@@ -82,13 +87,26 @@ fun MainScreen(
                     onSelectTask = { taskId = it },
                     onUnauthorized = onUnauthorized,
                 )
-                MainTab.Manage -> MfBotScreen(
-                    session = session,
-                    subTab = manageTab,
-                    onSubTabChange = { manageTab = it },
-                    onOpenTask = { id -> taskId = id; tab = MainTab.Tasks },
-                    onUnauthorized = onUnauthorized,
-                )
+                MainTab.Manage -> {
+                    val engine = statusEngine
+                    if (engine != null) {
+                        BotStatusScreen(
+                            session = session,
+                            engine = engine,
+                            onBack = { statusEngine = null },
+                            onUnauthorized = onUnauthorized,
+                        )
+                    } else {
+                        MfBotScreen(
+                            session = session,
+                            subTab = manageTab,
+                            onSubTabChange = { manageTab = it },
+                            onOpenTask = { id -> taskId = id; tab = MainTab.Tasks },
+                            onUnauthorized = onUnauthorized,
+                            onOpenBotStatus = { statusEngine = it },
+                        )
+                    }
+                }
                 MainTab.Profile -> ProfileScreen(
                     session = session,
                     onLogout = onLogout,

@@ -377,4 +377,15 @@ object BotManageApi {
             conn?.disconnect()
         }
     }
+
+    /* ───────────────────────── v0.4.0：Bot 状态总览（只读） ───────────────────────── */
+
+    /**
+     * 状态页：GET /api/mcc-bots/status/overview?engine=mcc|mineflayer
+     * 响应 items 列表 + residences_total，解析为 BotStatusOverview。
+     */
+    fun statusOverview(baseUrl: String, token: String, engine: String): ApiResult<BotStatusOverview> = map(
+        ApiClient.request("GET", baseUrl, "/api/mcc-bots/status/overview?engine=${enc(engine)}", null, token),
+        ::parseBotStatusOverview,
+    )
 }

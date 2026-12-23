@@ -1,6 +1,7 @@
 package com.vmtools.app.ui
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -54,6 +57,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.Session
@@ -61,7 +66,11 @@ import com.vmtools.app.data.TerminalHistoryResponse
 import com.vmtools.app.data.TerminalLogLine
 import com.vmtools.app.data.parseTerminalHistory
 import com.vmtools.app.ui.theme.VmColors
+import java.io.File
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -153,6 +162,26 @@ private fun BotTerminalPaneBody(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
+    // C3：前后台感知 —— ON_STOP 暂停轮询（appActive=false 时循环只 delay 不请求），
+    // ON_START 恢复并把 resumeTick+1 让轮询 LaunchedEffect 立即重启补拉一次。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var appActive by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    var resumeTick by remember { mutableStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> appActive = false
+                Lifecycle.Event.ON_START -> {
+                    appActive = true
+                    resumeTick += 1
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // 服务器返回的终端行（seq 升序）。
     var lines by remember { mutableStateOf<List<TerminalLogLine>>(emptyList()) }
     var lastSeq by remember { mutableStateOf(0) }
@@ -177,6 +206,7 @@ private fun BotTerminalPaneBody(
     var showClearConfirm by remember { mutableStateOf(false) }
 
     var history by remember { mutableStateOf<List<String>>(emptyList()) }
+    var historyIndex by remember { mutableStateOf(-1) }
 
     // 命令历史：每实例独立存 SharedPreferences，最多 50 条（C7）。
     LaunchedEffect(instanceId) {
@@ -196,7 +226,7 @@ private fun BotTerminalPaneBody(
     LaunchedEffect(query) { matchIndex = 0 }
 
     // ── C2：首拉 tail=500，之后每 1500ms 用 after_seq=lastSeq 增量轮询（只追加 seq > lastSeq 的行） ──
-    LaunchedEffect(reloadKey, instanceId) {
+    LaunchedEffect(reloadKey, instanceId, resumeTick) {
         if (lines.isEmpty()) initialLoading = true
         loadError = null
         when (val first = withContext(Dispatchers.IO) {
@@ -212,6 +242,7 @@ private fun BotTerminalPaneBody(
                 connected = true
                 while (true) {
                     delay(TERMINAL_POLL_MS)
+                    if (!appActive) continue // C3：退后台不轮询
                     when (val r = withContext(Dispatchers.IO) {
                         fetchTerminalHistory(session.baseUrl, session.token, instanceId, 500, lastSeq)
                     }) {
@@ -300,6 +331,7 @@ private fun BotTerminalPaneBody(
                         input = ""
                         val updated = (listOf(text) + history.filter { it != text }).take(50)
                         history = updated
+                        historyIndex = -1
                         saveCommandHistory(ctx, instanceId, updated)
                         reloadKey += 1 // 立即刷新一次（下一轮 after_seq 轮询也会拿到 server 的 stdin 回显）
                     }
@@ -319,6 +351,39 @@ private fun BotTerminalPaneBody(
         val i = ((to % matches.size) + matches.size) % matches.size
         matchIndex = i
         scope.launch { listState.animateScrollToItem(matches[i]) }
+    }
+
+    // C5：历史上下键 —— 在最近 50 条命令历史里循环（history[0] 是最新一条）。
+    fun historyPrev() {
+        if (history.isEmpty()) return
+        historyIndex = if (historyIndex < 0) 0 else (historyIndex + 1) % history.size
+        input = history[historyIndex]
+    }
+
+    fun historyNext() {
+        if (history.isEmpty()) return
+        historyIndex = if (historyIndex <= 0) history.lastIndex else historyIndex - 1
+        input = history[historyIndex]
+    }
+
+    // C1：导出当前屏幕上的终端文本 → filesDir/downloads/vmtools-terminal-{instanceId}-{yyyyMMdd-HHmmss}.txt
+    fun exportTerminalLogs() {
+        try {
+            val dir = File(ctx.filesDir, "downloads")
+            if (!dir.exists()) dir.mkdirs()
+            val now = Date()
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
+            val file = File(dir, "vmtools-terminal-$instanceId-$stamp.txt")
+            val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+            val body = displayLines.joinToString("\n") { d ->
+                val t = if (d.localEcho) clock.format(now) else formatClockTime(d.createdAt)
+                "[$t] [${d.stream.ifBlank { "-" }}] ${d.content}"
+            }
+            file.writeText(if (body.isEmpty()) body else body + "\n", Charsets.UTF_8)
+            Toast.makeText(ctx, "日志已导出：${file.absolutePath}", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "导出日志失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -362,6 +427,7 @@ private fun BotTerminalPaneBody(
             )
             TermActionChip("清屏", onClick = { showClearConfirm = true })
             TermActionChip("重载历史", onClick = { reloadKey += 1 })
+            TermActionChip("导出日志", onClick = { exportTerminalLogs() })
             TermActionChip("字号 −", onClick = { if (fontSize > 9f) fontSize -= 1f })
             TermActionChip("字号 +", onClick = { if (fontSize < 20f) fontSize += 1f })
             Text("${displayLines.size} 行", fontSize = 11.sp, color = VmColors.Muted)
@@ -426,11 +492,25 @@ private fun BotTerminalPaneBody(
             }
         }
 
+        // ── C5：历史上下键（↑ 上一条 / ↓ 下一条，循环当前历史；下方 chips 保留）──
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TermActionChip("↑ 上一条", onClick = { historyPrev() }, enabled = history.isNotEmpty())
+            TermActionChip("↓ 下一条", onClick = { historyNext() }, enabled = history.isNotEmpty())
+            if (history.isNotEmpty()) {
+                Text("命令历史 ${if (historyIndex in history.indices) "${historyIndex + 1}/${history.size}" else ""}",
+                    fontSize = 11.sp, color = VmColors.Muted)
+            }
+        }
+
         // ── C4：输入框 + 发送 ──
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = input,
-                onValueChange = { input = it },
+                onValueChange = { input = it; historyIndex = -1 },
                 placeholder = { Text("输入命令或聊天，回车发送（/ 开头为服务器命令）", fontSize = 12.sp, color = VmColors.Muted) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),

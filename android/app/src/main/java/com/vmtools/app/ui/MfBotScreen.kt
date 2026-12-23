@@ -97,6 +97,7 @@ fun MfBotScreen(
     onSubTabChange: (Int) -> Unit,
     onOpenTask: (String) -> Unit,
     onUnauthorized: (String) -> Unit,
+    onOpenBotStatus: (String) -> Unit = {},
 ) {
     var state by remember(subTab) { mutableStateOf<UiState<MfBotsResponse>>(UiState.Loading) }
     var reload by remember(subTab) { mutableStateOf(0) }
@@ -157,6 +158,9 @@ fun MfBotScreen(
             }
         }
     }
+
+    // v0.4.0 A4（QA P1-1）：列表页也接 /api/app/revision 版本号驱动自动刷新（1.5s 轻量检查，变才 reload）
+    ContentRevisionEffect(session) { reload += 1 }
 
     // 每次打开新建弹窗时拉一次账号模板下拉数据。
     LaunchedEffect(showCreate) {
@@ -377,6 +381,15 @@ fun MfBotScreen(
         ) {
             SubTabPill("MF 管理", subTab == 0) { onSubTabChange(0) }
             SubTabPill("MCC 管理", subTab == 1) { onSubTabChange(1) }
+            Spacer(Modifier.weight(1f))
+            // v0.4.0 B5：进入 BotStatusScreen（按当前 subTab 选引擎：0=MF / 1=MCC）。
+            PillButton(
+                text = if (subTab == 0) "MF 状态" else "MCC 状态",
+                onClick = { onOpenBotStatus(if (subTab == 0) "mineflayer" else "mcc") },
+                modifier = Modifier.heightIn(min = 44.dp),
+                bg = VmColors.Accent, fg = VmColors.White,
+                fontSize = 12,
+            )
         }
 
         val qMsg = feedbackMsg

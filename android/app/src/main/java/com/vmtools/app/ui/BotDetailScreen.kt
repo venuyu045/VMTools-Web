@@ -1,5 +1,10 @@
 package com.vmtools.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -536,6 +542,7 @@ private fun DetailPreviewBlock(
     error: String?,
     onToggle: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     VmCard(padding = 10.dp, modifier = Modifier.padding(top = 8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -554,10 +561,41 @@ private fun DetailPreviewBlock(
             when {
                 loading -> Text("3D 预览加载中…", fontSize = 12.sp, color = VmColors.Muted)
                 !error.isNullOrBlank() -> Text("3D 预览加载失败：$error", fontSize = 12.sp, color = VmColors.Danger)
-                url != null -> ViewerWebView(url = url, modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(12.dp)))
+                url != null -> {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "浏览器打开",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VmColors.Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(VmColors.AccentSoft)
+                                .clickable { openViewerInBrowser(ctx, url) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    ViewerWebView(url = url, modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(12.dp)))
+                }
                 else -> Text("3D 预览未加载", fontSize = 12.sp, color = VmColors.Muted)
             }
         }
+    }
+}
+
+/** C2：系统浏览器打开 3D 预览（带 viewer token 的同一 URL）；无浏览器时 Toast 提示。 */
+private fun openViewerInBrowser(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Toast.makeText(context, "打开浏览器失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
     }
 }
 

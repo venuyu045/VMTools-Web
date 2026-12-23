@@ -111,6 +111,7 @@ private fun MapArtTaskList(
     var cacheAt by remember { mutableStateOf(if (cached != null) AppCache.savedAt(cacheKey) else 0L) }
     var refreshing by remember { mutableStateOf(false) }
     var refreshErr by remember { mutableStateOf<String?>(null) }
+    var showUpload by remember { mutableStateOf(false) }
 
     LaunchedEffect(reload) {
         if (state !is UiState.Success) state = UiState.Loading
@@ -139,6 +140,9 @@ private fun MapArtTaskList(
         }
     }
 
+    // v0.4.0 A4：任务列表接 /api/app/revision 版本号，变了才 reload（1.5s 轻量检查）。
+    ContentRevisionEffect(session) { reload += 1 }
+
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(top = 10.dp, bottom = 28.dp),
@@ -147,6 +151,15 @@ private fun MapArtTaskList(
             title = "地图画建造",
             subtitle = "地图画任务 · 选择要查看的任务",
             trailing = { RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1 }) },
+        )
+        // v0.4.0 D1：「＋ 上传新投影」入口（列表顶部，显眼）。
+        PillButton(
+            text = "＋ 上传新投影",
+            onClick = { showUpload = true },
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            bg = VmColors.Accent,
+            fg = VmColors.White,
+            fontSize = 15,
         )
         if (cacheShown || refreshErr != null) {
             CacheBanner(savedAt = cacheAt, updating = refreshing, error = refreshErr)
@@ -164,6 +177,14 @@ private fun MapArtTaskList(
                 }
             }
         }
+    }
+
+    if (showUpload) {
+        ProjectionUploadDialog(
+            session = session,
+            onDismiss = { showUpload = false },
+            onCreated = { reload += 1 },
+        )
     }
 }
 
@@ -294,10 +315,13 @@ private fun MapArtDetail(
         }
     }
 
-    // 详情页每 5 秒自动刷新 summary（不重复拉 preview、logs、inventory，省流量；QA P2-1）。
+    // v0.4.0 A4：详情页改 /api/app/revision 版本号驱动——1.5s 轻量检查，变了才 autoTick += 1
+    // （只刷 summary，不重复拉 preview、logs、inventory，省流量；QA P2-1）。
+    // 另保留 30 秒兜底循环（不再 5 秒盲刷）。
+    ContentRevisionEffect(session) { autoTick += 1 }
     LaunchedEffect(taskId) {
         while (true) {
-            delay(5_000)
+            delay(30_000)
             autoTick += 1
         }
     }
@@ -518,7 +542,7 @@ private fun MapArtDetail(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                Text("数据更新于 ${formatTime(sum.updatedAt)} · 每 5 秒自动刷新", fontSize = 11.sp, color = VmColors.Muted)
+                Text("数据更新于 ${formatTime(sum.updatedAt)} · 版本变化自动刷新（1.5 秒检查）", fontSize = 11.sp, color = VmColors.Muted)
             }
         }
     }

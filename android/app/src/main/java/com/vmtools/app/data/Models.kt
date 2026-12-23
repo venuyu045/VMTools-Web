@@ -582,3 +582,82 @@ data class InstanceActionResult(
     val mcpPort: Int = 0,
     val message: String = "",
 )
+
+/* ───────────────────────── v0.4.0：Bot 状态总览（/api/mcc-bots/status/overview） ───────────────────────── */
+
+/** 最近领地（MccBotStatusItem.nearest_residence）。 */
+data class BotStatusNearestResidence(
+    val label: String = "",
+    val owner: String = "",
+    val world: String = "",
+    val distance: Double = 0.0,
+    val position: BotPosition? = null,
+)
+
+/** 当前工作（MccBotStatusItem.current_task）。 */
+data class BotStatusTask(
+    val type: String = "",
+    val name: String = "",
+    val status: String = "",
+    val progress: Double? = null,
+)
+
+/** GET /api/mcc-bots/status/overview 的单个 bot 条目（多个字段可能为 null）。 */
+data class BotStatusItem(
+    val botId: String = "",
+    val name: String = "",
+    val status: String = "",
+    val mcUsername: String = "",
+    val currentHealth: Double? = null,
+    val currentFood: Int? = null,
+    val currentLocation: BotPosition? = null,
+    val mcpPort: Int? = null,
+    val viewerPort: Int? = null,
+    val lastHeartbeat: String? = null,
+    val nearestResidence: BotStatusNearestResidence? = null,
+    val currentTask: BotStatusTask? = null,
+)
+
+/** GET /api/mcc-bots/status/overview 的响应：{items:[...], residences_total}。 */
+data class BotStatusOverview(
+    val items: List<BotStatusItem> = emptyList(),
+    val residencesTotal: Int = 0,
+)
+
+fun parseBotStatusOverview(o: JSONObject): BotStatusOverview = BotStatusOverview(
+    items = o.objList("items").map { it ->
+        val loc = it.optJSONObject("current_location")
+        val nr = it.optJSONObject("nearest_residence")
+        val task = it.optJSONObject("current_task")
+        BotStatusItem(
+            botId = it.str("bot_id"),
+            name = it.str("name"),
+            status = it.str("status"),
+            mcUsername = it.str("mc_username"),
+            currentHealth = it.numOrNull("current_health"),
+            currentFood = it.intOrNull("current_food"),
+            currentLocation = loc?.let { l -> BotPosition(l.num("x"), l.num("y"), l.num("z")) },
+            mcpPort = it.intOrNull("mcp_port"),
+            viewerPort = it.intOrNull("viewer_port"),
+            lastHeartbeat = it.strOrNull("last_heartbeat"),
+            nearestResidence = nr?.let { r ->
+                BotStatusNearestResidence(
+                    label = r.str("label"),
+                    owner = r.str("owner"),
+                    world = r.str("world"),
+                    distance = r.num("distance"),
+                    position = r.optJSONObject("position")?.let { p -> BotPosition(p.num("x"), p.num("y"), p.num("z")) },
+                )
+            },
+            currentTask = task?.let { t ->
+                BotStatusTask(
+                    type = t.str("type"),
+                    name = t.str("name"),
+                    status = t.str("status"),
+                    progress = t.numOrNull("progress"),
+                )
+            },
+        )
+    },
+    residencesTotal = o.int("residences_total"),
+)
