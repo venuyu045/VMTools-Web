@@ -64,8 +64,12 @@ fun MainScreen(
     var statusEngine by remember { mutableStateOf<String?>(null) }
     // 支持按 botId / botName / slug 跳转到管理页后自动解析成真实 instanceId（避免直接传 botId 进详情页 404）。
     var pendingBotLookup by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    // v0.5.0：功能中心与四个新管理页（不占底部 tab 的二级 overlay）。
+    // null | "hub" | "projection" | "auto_trade" | "warehouse"
+    var overlay by remember { mutableStateOf<String?>(null) }
 
-    val inDetailPage = (tab == MainTab.Tasks && !taskId.isNullOrBlank()) ||
+    val inDetailPage = overlay != null ||
+        (tab == MainTab.Tasks && !taskId.isNullOrBlank()) ||
         (tab == MainTab.Manage && (!botDetailId.isNullOrBlank() || !statusEngine.isNullOrBlank()))
 
     // 统一跳往指定 Bot 详情页（优先通过列表自动匹配真实 instanceId，兼容主页 botName 与地图画 botId）
@@ -84,6 +88,8 @@ fun MainScreen(
     // 系统返回键 / 侧滑返回：二级页先退回列表，其他一级页先退回主页。
     BackHandler(enabled = inDetailPage || tab != MainTab.Home) {
         when {
+            overlay == "hub" -> overlay = null
+            overlay != null -> overlay = "hub"
             tab == MainTab.Tasks && !taskId.isNullOrBlank() -> taskId = null
             tab == MainTab.Manage && !botDetailId.isNullOrBlank() -> botDetailId = null
             tab == MainTab.Manage && !statusEngine.isNullOrBlank() -> statusEngine = null
@@ -119,7 +125,37 @@ fun MainScreen(
                 .statusBarsPadding()
                 .padding(inner),
         ) {
-            when (tab) {
+            if (overlay != null) {
+                when (overlay) {
+                    "hub" -> FeatureHubScreen(
+                        session = session,
+                        onBack = { overlay = null },
+                        onOpenProjection = { overlay = "projection" },
+                        onOpenAutoTrade = { overlay = "auto_trade" },
+                        onOpenWarehouse = { overlay = "warehouse" },
+                        onOpenMapArt = {
+                            overlay = null
+                            taskId = null
+                            tab = MainTab.Tasks
+                        },
+                    )
+                    "projection" -> ProjectionBuildScreen(
+                        session = session,
+                        onBack = { overlay = "hub" },
+                        onUnauthorized = onUnauthorized,
+                    )
+                    "auto_trade" -> AutoTradeScreen(
+                        session = session,
+                        onBack = { overlay = "hub" },
+                        onUnauthorized = onUnauthorized,
+                    )
+                    "warehouse" -> WarehouseScreen(
+                        session = session,
+                        onBack = { overlay = "hub" },
+                        onUnauthorized = onUnauthorized,
+                    )
+                }
+            } else when (tab) {
                 MainTab.Home -> HomeScreen(
                     session = session,
                     onOpenTask = { id ->
@@ -145,6 +181,7 @@ fun MainScreen(
                     onOpenBot = { botNameOrId ->
                         openBotById(botNameOrId, 0)
                     },
+                    onOpenHub = { overlay = "hub" },
                     onUnauthorized = onUnauthorized,
                 )
                 MainTab.Tasks -> MapArtScreen(
@@ -186,6 +223,7 @@ fun MainScreen(
                                 tab = MainTab.Tasks
                             },
                             onOpenBotStatus = { statusEngine = it },
+                            onOpenHub = { overlay = "hub" },
                             onUnauthorized = onUnauthorized,
                         )
                     }

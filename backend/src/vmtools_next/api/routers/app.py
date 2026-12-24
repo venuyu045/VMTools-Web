@@ -22,6 +22,8 @@
 - GET /api/app/map-art/tasks/{task_id}/preview       2D 本地预览（降采样 + runs）
 - GET /api/app/map-art/tasks/{task_id}/logs          地图画实时日志（最近 N 条）
 - GET /api/app/map-art/tasks/{task_id}/bots/inventory 地图画 Bot 背包快照
+- GET /api/app/warehouses/overview                   仓库扫描总览（v0.5.0）
+- POST /api/app/warehouses/{warehouse_id}/scan-control 仓库扫描控制（v0.5.0）
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -54,7 +57,14 @@ from vmtools_next.data.models.build_map_art import (
 from vmtools_next.data.models.dispatch import DispatchTaskQueue
 from vmtools_next.data.models.logistics import MccBotModel
 from vmtools_next.data.models.mcc_remote import MccAccountProfileModel, MccInstanceModel
-from vmtools_next.data.models.warehouse import WarehouseModel
+from vmtools_next.data.models.projection_build import ProjectionBuildTask
+from vmtools_next.data.models.warehouse import (
+    MaterialItemModel,
+    ScanQueueModel,
+    ScanStatusModel,
+    WarehouseModel,
+    WarehouseScanComparisonModel,
+)
 
 logger = logging.getLogger("vmtools.app_api")
 
@@ -2225,6 +2235,104 @@ def _revision_tracker_versions() -> dict[str, int]:
         return {}
 
 
+def _revision_warehouse_part(db: Session) -> str:
+    """warehouse part：<count>|<sum(total_items)>|<max_scan_comparison_updated_at>|<scan_queue_count>
+    |<scan_status_count>|<scan_progress_sum>|<scan_scanned_sum>|<scan_items_sum>|<scan_status_sig>。
+
+    前三张表各一条聚合（WarehouseModel / WarehouseScanComparisonModel / ScanQueueModel）；
+    后五段是 ScanStatusModel 的轻量聚合（每仓一行；v0.5.0 QA P1-2：扫描进度必须能被
+    revision 感知，否则扫描中页面不刷新）。缺表/异常 → ""（不 500）。
+    """
+    try:
+        wh_count, wh_items = db.query(
+            func.count(WarehouseModel.warehouse_id),
+            func.coalesce(func.sum(WarehouseModel.total_items), 0),
+        ).one()
+        cmp_updated = db.query(func.max(WarehouseScanComparisonModel.updated_at)).scalar()
+        queue_count = db.query(func.count(ScanQueueModel.queue_id)).scalar()
+        sc_count, sc_progress, sc_scanned, sc_items = db.query(
+            func.count(ScanStatusModel.warehouse_fk),
+            func.coalesce(func.sum(ScanStatusModel.progress), 0.0),
+            func.coalesce(func.sum(ScanStatusModel.scanned_containers), 0),
+            func.coalesce(func.sum(ScanStatusModel.items_scanned), 0),
+        ).one()
+        # 状态字符串聚合：只读每仓一行的小表（不是大表），用于感知 queued→scanning→paused
+        # 这类「数字没变也得算变化」的状态迁移。
+        status_rows = db.query(ScanStatusModel.status).all()
+        status_sig = ",".join(sorted(str(r[0] or "") for r in status_rows))
+        return (
+            f"{int(wh_count or 0)}|{int(wh_items or 0)}|"
+            f"{_revision_ts_text(cmp_updated)}|{int(queue_count or 0)}|"
+            f"{int(sc_count or 0)}|{float(sc_progress or 0):.3f}|"
+            f"{int(sc_scanned or 0)}|{int(sc_items or 0)}|{status_sig}"
+        )
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
+def _revision_auto_trade_part() -> str:
+    """auto_trade part：villager_trade 插件内存状态签名。
+
+    格式：<sum(total_bought)>|<sum(total_dropped)>|<running_count>|<last_result_ts_max>。
+    纯内存只读（不查库）；插件未加载 / 任何异常 → ""。
+    """
+    try:
+        import sys
+
+        main = sys.modules.get("vmtools_next.main")
+        getter = getattr(main, "get_plugin_manager", None) if main is not None else None
+        if not callable(getter):
+            return ""
+        pm = getter()
+        plugins = getattr(pm, "plugins", None) if pm is not None else None
+        plugin = plugins.get("villager_trade") if hasattr(plugins, "get") else None
+        if plugin is None:
+            return ""
+
+        def _sum_dict(name: str) -> int:
+            state = getattr(plugin, name, None)
+            total = 0
+            if isinstance(state, dict):
+                for value in state.values():
+                    try:
+                        total += int(value or 0)
+                    except Exception:
+                        continue
+            return total
+
+        running = 0
+        tasks = getattr(plugin, "_tasks", None)
+        if isinstance(tasks, dict):
+            for task in tasks.values():
+                try:
+                    if task is not None and not task.done():
+                        running += 1
+                except Exception:
+                    continue
+
+        last_ts = ""
+        last_result = getattr(plugin, "_last_result", None)
+        if isinstance(last_result, dict):
+            for rec in last_result.values():
+                try:
+                    ts = rec.get("ts") if isinstance(rec, dict) else None
+                    if ts and str(ts) > last_ts:
+                        last_ts = str(ts)
+                except Exception:
+                    continue
+
+        return (
+            f"{_sum_dict('_total_bought')}|{_sum_dict('_total_dropped')}|"
+            f"{running}|{last_ts}"
+        )
+    except Exception:
+        return ""
+
+
 def _app_revision_parts(db: Session) -> dict:
     """组装 /api/app/revision 的 parts（每个 part 都是便宜聚合的标量串）。"""
     snapshot = _revision_max_count(db, BotStatusSnapshot)
@@ -2252,6 +2360,9 @@ def _app_revision_parts(db: Session) -> dict:
 
     tasks = _revision_tracker_versions()
     tracker_sum = sum(tasks.values())
+    projection_build = _revision_max_count(db, ProjectionBuildTask)
+    warehouse_part = _revision_warehouse_part(db)
+    auto_trade = _revision_auto_trade_part()
 
     return {
         "home": (
@@ -2263,6 +2374,9 @@ def _app_revision_parts(db: Session) -> dict:
         "mcc_instances": f"snapshot={snapshot};instances={inst_mcc}",
         "map_art": f"map_art={map_art_task};tracker_sum={tracker_sum}",
         "tasks": tasks,
+        "projection_build": projection_build,
+        "warehouse": warehouse_part,
+        "auto_trade": auto_trade,
     }
 
 
@@ -2281,8 +2395,237 @@ def get_app_revision(db: Session = Depends(get_db), _user=Depends(require_admin)
         return {"revision": revision, "parts": parts}
     except Exception as exc:  # 最后一道兜底：绝不 500
         logger.debug("app revision fallback: %s", exc)
-        parts = {"home": "", "mf_bots": "", "mcc_instances": "", "map_art": "", "tasks": {}}
+        parts = {
+            "home": "",
+            "mf_bots": "",
+            "mcc_instances": "",
+            "map_art": "",
+            "tasks": {},
+            "projection_build": "",
+            "warehouse": "",
+            "auto_trade": "",
+        }
         revision = hashlib.sha1(
             json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:16]
         return {"revision": revision, "parts": parts}
+
+
+# ──────────────────────────────────────────────
+# 1.9 GET /api/app/warehouses/overview — 仓库扫描总览（v0.5.0）
+# ──────────────────────────────────────────────
+
+
+def _app_scan_queue_manager():
+    """取全局 ScanQueueManager（main 已加载时可用）；未初始化/异常 → None（不抛）。"""
+    try:
+        import sys
+
+        main = sys.modules.get("vmtools_next.main")
+        getter = getattr(main, "get_scan_queue_manager", None) if main is not None else None
+        if not callable(getter):
+            return None
+        return getter()
+    except Exception:
+        return None
+
+
+def _warehouse_queue_positions(queue_items: Any) -> dict[str, int]:
+    """list_queue() 结果 → {warehouse_id: 1-based 排队位置}（只看 pending，1=队首）。"""
+    try:
+        pending = [
+            q for q in (queue_items or [])
+            if isinstance(q, dict) and q.get("status") == "pending"
+        ]
+        pending.sort(
+            key=lambda q: (str(q.get("created_at") or ""), str(q.get("queue_id") or ""))
+        )
+        positions: dict[str, int] = {}
+        for idx, q in enumerate(pending, 1):
+            wid = str(q.get("warehouse_id") or "")
+            if wid and wid not in positions:
+                positions[wid] = idx
+        return positions
+    except Exception:
+        return {}
+
+
+@router.get("/warehouses/overview")
+async def get_app_warehouse_overview(
+    db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """仓库扫描总览：一请求返回全部仓库 + 扫描状态 + 队列位置（v0.5.0）。
+
+    预取 warehouse / scan_status / material 聚合三份 + 一次 list_queue()，无 N+1。
+    空库 → {"items": [], "total": 0}；任何异常不 500。
+    """
+    items: list[dict] = []
+    try:
+        warehouses = (
+            db.query(WarehouseModel).order_by(WarehouseModel.warehouse_id.asc()).all()
+        )
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        warehouses = []
+
+    material_counts: dict[str, int] = {}
+    try:
+        rows = (
+            db.query(MaterialItemModel.warehouse_fk, func.count(MaterialItemModel.id))
+            .group_by(MaterialItemModel.warehouse_fk)
+            .all()
+        )
+        material_counts = {str(wh_fk): int(cnt or 0) for wh_fk, cnt in rows}
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        material_counts = {}
+
+    scan_map: dict[str, Any] = {}
+    try:
+        for st in db.query(ScanStatusModel).all():
+            scan_map[str(st.warehouse_fk)] = st
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        scan_map = {}
+
+    queue_positions: dict[str, int] = {}
+    try:
+        qm = _app_scan_queue_manager()
+        if qm is not None:
+            queue_positions = _warehouse_queue_positions(await qm.list_queue())
+    except Exception:
+        queue_positions = {}
+
+    for wh in warehouses:
+        try:
+            wid = str(wh.warehouse_id or "")
+            st = scan_map.get(wid)
+            items.append(
+                {
+                    "warehouse_id": wid,
+                    "name": str(wh.name or ""),
+                    "container_count": _as_int(wh.container_count, 0),
+                    "total_items": _as_int(wh.total_items, 0),
+                    "material_count": material_counts.get(wid, 0),
+                    "last_scan_time": _iso(wh.last_scan_time) or None,
+                    "scan_status": str(getattr(st, "status", None) or "idle") if st else "idle",
+                    "scan_progress": _as_float(getattr(st, "progress", 0.0), 0.0) if st else 0.0,
+                    "scan_scanned": _as_int(getattr(st, "scanned_containers", 0), 0) if st else 0,
+                    "scan_total": _as_int(getattr(st, "total_containers", 0), 0) if st else 0,
+                    "scan_items": _as_int(getattr(st, "items_scanned", 0), 0) if st else 0,
+                    "queue_position": queue_positions.get(wid),
+                }
+            )
+        except Exception:
+            continue
+
+    return {"items": items, "total": len(items)}
+
+
+# ──────────────────────────────────────────────
+# 1.10 POST /api/app/warehouses/{warehouse_id}/scan-control — 仓库扫描控制（v0.5.0）
+# ──────────────────────────────────────────────
+
+
+class AppScanControlRequest(BaseModel):
+    """scan-control 请求体：action 必填；start 需 bot_id；pause/resume/cancel 可带 queue_id。"""
+
+    action: str = ""
+    bot_id: Optional[str] = None
+    queue_id: Optional[str] = None
+
+
+_SCAN_CONTROL_SUCCESS_MESSAGE = {
+    "pause": "扫描已暂停",
+    "resume": "扫描已继续",
+    "cancel": "扫描已取消",
+}
+
+
+@router.post("/warehouses/{warehouse_id}/scan-control")
+async def post_app_warehouse_scan_control(
+    warehouse_id: str,
+    body: AppScanControlRequest,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """仓库扫描控制（v0.5.0）：语义照 socketio_handlers.scan_control。
+
+    start → ScanQueueManager.enqueue(warehouse_id, bot_id)；
+    pause/resume/cancel → 有 queue_id 用 queue_id，否则按 warehouse_id 找 active queue，
+    再调 ScanQueueManager.control(queue_id, action)。
+    """
+    action = str(body.action or "").strip().lower()
+    if action not in ("start", "pause", "resume", "cancel"):
+        raise HTTPException(status_code=400, detail=f"非法扫描操作: {body.action}")
+
+    bot_id = str(body.bot_id or "").strip()
+    if action == "start" and not bot_id:
+        raise HTTPException(status_code=400, detail="start 需要提供 bot_id")
+
+    qm = _app_scan_queue_manager()
+    if qm is None:
+        raise HTTPException(status_code=503, detail="扫描队列管理器未初始化")
+
+    try:
+        if action == "start":
+            result = await qm.enqueue(warehouse_id, bot_id)
+            if not isinstance(result, dict):
+                result = {}
+            if result.get("ok"):
+                queue_id = str(result.get("queue_id") or "")
+                message = (
+                    f"已加入扫描队列（queue={queue_id[:8]}）" if queue_id else "已加入扫描队列"
+                )
+                response = {"ok": True, "message": message}
+                if queue_id:
+                    response["queue_id"] = queue_id
+                return response
+            return {"ok": False, "message": result.get("error") or "入队失败"}
+
+        queue_id = str(body.queue_id or "").strip()
+        if not queue_id:
+            try:
+                q = (
+                    db.query(ScanQueueModel)
+                    .filter(
+                        ScanQueueModel.warehouse_id == warehouse_id,
+                        ScanQueueModel.status.in_(["pending", "running", "paused"]),
+                    )
+                    .order_by(ScanQueueModel.created_at.desc())
+                    .first()
+                )
+                if q is not None:
+                    queue_id = str(q.queue_id or "")
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+
+        if not queue_id:
+            return {"ok": False, "message": "未找到活动的扫描任务"}
+
+        result = await qm.control(queue_id, action)
+        if not isinstance(result, dict):
+            result = {}
+        if result.get("ok"):
+            return {
+                "ok": True,
+                "message": _SCAN_CONTROL_SUCCESS_MESSAGE.get(action, action),
+            }
+        return {"ok": False, "message": result.get("error") or "操作失败"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("app scan-control 失败: %s", exc)
+        raise HTTPException(status_code=500, detail="扫描控制失败")

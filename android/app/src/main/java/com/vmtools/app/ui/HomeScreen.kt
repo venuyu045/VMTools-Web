@@ -66,6 +66,7 @@ fun HomeScreen(
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
     onOpenBot: (String) -> Unit = {},
+    onOpenHub: () -> Unit = {},
     onUnauthorized: (String) -> Unit,
 ) {
     val cacheKey = "home:summary"
@@ -120,6 +121,7 @@ fun HomeScreen(
                 onOpenMcc = onOpenMcc,
                 onOpenTasks = onOpenTasks,
                 onOpenBot = onOpenBot,
+                onOpenHub = onOpenHub,
                 onRefresh = { reload += 1 },
                 cacheShown = cacheShown,
                 cacheAt = cacheAt,
@@ -139,6 +141,7 @@ private fun HomeContent(
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
     onOpenBot: (String) -> Unit,
+    onOpenHub: () -> Unit,
     onRefresh: () -> Unit,
     cacheShown: Boolean,
     cacheAt: Long,
@@ -234,7 +237,7 @@ private fun HomeContent(
             )
         }
 
-        SectionTitle("快捷入口", actionLabel = "全部任务", onAction = onOpenTasks, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+        SectionTitle("快捷入口", actionLabel = "全部功能 ›", onAction = onOpenHub, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             QuickCard(
                 modifier = Modifier.weight(1f),

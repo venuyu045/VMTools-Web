@@ -515,16 +515,17 @@ private fun InvInventoryGrid(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(2f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            InvSlotCell(slotMap[41], detailSlotIndex == 41, moveFrom == 41, null, { onSlotClick(41) }, Modifier.weight(1f))
-                            InvSlotCell(slotMap[42], detailSlotIndex == 42, moveFrom == 42, null, { onSlotClick(42) }, Modifier.weight(1f))
+                            // v0.5.0：InvSlotCell 新增 onLongClick 形参后，旧的位置实参 Modifier 会被当成 onLongClick（类型不符）→ 改 named。
+                            InvSlotCell(slotMap[41], detailSlotIndex == 41, moveFrom == 41, null, { onSlotClick(41) }, modifier = Modifier.weight(1f))
+                            InvSlotCell(slotMap[42], detailSlotIndex == 42, moveFrom == 42, null, { onSlotClick(42) }, modifier = Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            InvSlotCell(slotMap[43], detailSlotIndex == 43, moveFrom == 43, null, { onSlotClick(43) }, Modifier.weight(1f))
-                            InvSlotCell(slotMap[44], detailSlotIndex == 44, moveFrom == 44, null, { onSlotClick(44) }, Modifier.weight(1f))
+                            InvSlotCell(slotMap[43], detailSlotIndex == 43, moveFrom == 43, null, { onSlotClick(43) }, modifier = Modifier.weight(1f))
+                            InvSlotCell(slotMap[44], detailSlotIndex == 44, moveFrom == 44, null, { onSlotClick(44) }, modifier = Modifier.weight(1f))
                         }
                     }
                     Text("→", fontSize = 13.sp, color = VmColors.Muted)
-                    InvSlotCell(slotMap[45], detailSlotIndex == 45, moveFrom == 45, "出", { onSlotClick(45) }, Modifier.weight(1f))
+                    InvSlotCell(slotMap[45], detailSlotIndex == 45, moveFrom == 45, "出", { onSlotClick(45) }, modifier = Modifier.weight(1f))
                 }
             }
         }

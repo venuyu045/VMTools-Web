@@ -1,4 +1,4 @@
-# VMTools 安卓 APP · v0.4.0（2026-12-23，第四版：剩余 Bot 管理补齐 + 实时刷新 + 投影上传 + 启停性能）
+# VMTools 安卓 APP · v0.5.0（2026-12-23，第五版：地图画补货配置 + 投影建造 2.0 + 自动交易 + 仓库扫描）
 
 > 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
 > 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
@@ -8,18 +8,19 @@
 > **v0.2.0（2026-12-22，第二版）**：主页三格等高 / AppCache 本地缓存 / 预览双指缩放拖动+色板彩色 / 材料色块 / 地图画全状态机控制+6 统计+Bot 增删+日志+背包 / Bot 详情页 + 皮肤站头像。详见 `_work/android_app_discussion_2026-12-21/14-安卓APP第二版-需求审视与实施方案-2026-12-22.md`、`15-…实施报告`、`16-…QA报告`。
 > **v0.3.0（2026-12-22，第三版）**：**Bot 管理全量移植** —— 列表页全量（排序/一键停止/强制终止/新建实例/删除/自动重连）+ 详情 7 tab（终端/账号/文件/背包/攻击/功能/插件）+ 实时终端（黑底、可拖动、1.5s 增量轮询、可发消息、§/ANSI 着色）+ 3D 预览 WebView + 移动控制/容器。详见 `_work/android_app_discussion_2026-12-21/18~21` 号报告。
 > **v0.4.0（2026-12-23，第四版）**：**剩余 Bot 管理**（BotStatusView 的 MCC 状态/MF 状态两页 + 终端导出日志/浏览器打开/后台暂停轮询/ContainerPanel 窗口栈/命令历史↑↓）+ **/api/app/revision 实时快速内容刷新** + **手机端新投影文件上传→新建任务** + **地图画启停网络优化**（control 快路径 + _placed_by_mat 30s 缓存）。详见 `_work/android_app_discussion_2026-12-21/22~25` 号报告。
+> **v0.5.0（2026-12-23，第五版）**：**Gitee 最新 UI 大重构 0260f7cf 接入（先修 5 处编译错）** + **地图画建造剩余（补货配置四段：指令/潜影盒/食物/睡眠 + 编辑任务/删除）** + **投影建造 2.0 全页** + **自动交易全页** + **仓库扫描（总览/搜索/详情/扫描控制/对比）** + **功能中心**。详见 `_work/android_app_discussion_2026-12-21/26~29` 号报告。
 
 ## 版本与产物
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | `0.4.0` / `7` |
+| versionName / versionCode | `0.5.0` / `8` |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 签名 | Android debug 签名（apksigner v2 通过） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.4.0.apk`（9,448,628 B） |
-| APK SHA-256 | `c259c9b06049651cfcc34f40aff78674b3d6345cf07d914f9eff3a80b83ce084` |
+| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.5.0.apk`（12,002,770 B） |
+| APK SHA-256 | `4f2e502997fdffcf5b274d71931e34610c980daf5ae4422aa12aa1a9cd661ceb` |
 | 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
 
 ## 怎么编译

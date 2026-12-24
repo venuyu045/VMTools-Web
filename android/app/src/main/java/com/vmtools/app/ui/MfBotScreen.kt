@@ -102,6 +102,7 @@ fun MfBotScreen(
     onConsumeBotLookup: () -> Unit = {},
     onOpenTask: (String) -> Unit,
     onOpenBotStatus: (String) -> Unit = {},
+    onOpenHub: () -> Unit = {},
     onUnauthorized: (String) -> Unit,
 ) {
     var state by remember(subTab) { mutableStateOf<UiState<MfBotsResponse>>(UiState.Loading) }
@@ -437,6 +438,13 @@ fun MfBotScreen(
                         size = 34.dp,
                     )
                     DropdownMenu(expanded = showHeaderMenu, onDismissRequest = { showHeaderMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("功能中心（投影建造 / 自动交易 / 仓库扫描）") },
+                            onClick = {
+                                showHeaderMenu = false
+                                onOpenHub()
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text(if (subTab == 0) "MF 状态总览" else "MCC 状态总览") },
                             onClick = {

@@ -302,14 +302,34 @@ class ScanQueueManager:
                 return {"ok": False, "error": "Scan queue item not found"}
             scanner = self._scanners.get(queue_id)
 
+            def _sync_scan_status(value: str) -> None:
+                """v0.5.0 QA P1-1：pause/resume 不只改 queue，还要把 scan_status 同步成同一态。
+
+                此前 pause 只改 ScanQueueModel.status，ScanStatusModel.status 仍是 scanning
+                → App 的「继续」按钮永远出不来（网页靠 socket 的 scan_queue_update 覆盖才显示）。
+                """
+                try:
+                    st = db.query(ScanStatusModel).filter(
+                        ScanStatusModel.warehouse_fk == q.warehouse_id).first()
+                    if st is not None:
+                        st.status = value
+                        db.commit()
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+
             if action == "pause":
                 if q.status == "running" and scanner is not None:
                     await scanner.pause()
                     q.status = "paused"
                     db.commit()
+                    _sync_scan_status("paused")
                 elif q.status == "pending":
                     q.status = "paused"
                     db.commit()
+                    _sync_scan_status("paused")
                 else:
                     return {"ok": False, "error": "任务不在可暂停状态"}
             elif action == "resume":
@@ -317,8 +337,10 @@ class ScanQueueManager:
                     if scanner is not None:
                         await scanner.resume()
                         q.status = "running"
+                        _sync_scan_status("scanning")
                     else:
                         q.status = "pending"
+                        _sync_scan_status("queued")
                     db.commit()
                     await self._schedule_once()
                 else:

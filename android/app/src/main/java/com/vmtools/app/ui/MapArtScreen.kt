@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,6 +59,7 @@ import com.vmtools.app.data.MapArtLogsResponse
 import com.vmtools.app.data.MapArtMaterial
 import com.vmtools.app.data.MapArtPreview
 import com.vmtools.app.data.MapArtSummary
+import com.vmtools.app.data.MapArtSupplyApi
 import com.vmtools.app.data.MapArtTaskItem
 import com.vmtools.app.data.MapArtTasksResponse
 import com.vmtools.app.data.MfBotItem
@@ -92,14 +94,24 @@ fun MapArtScreen(
     onOpenBot: (String, Int) -> Unit = { _, _ -> },
     onUnauthorized: (String) -> Unit,
 ) {
+    // v0.5.0：补货配置二级页（点「⋯ → 补货配置」进入，返回回详情）
+    var showSupplyScreen by remember(taskId) { mutableStateOf(false) }
     if (taskId.isNullOrBlank()) {
         MapArtTaskList(session, onSelectTask = { onSelectTask(it) }, onUnauthorized = onUnauthorized)
+    } else if (showSupplyScreen) {
+        MapArtSupplyScreen(
+            session = session,
+            taskId = taskId,
+            onBack = { showSupplyScreen = false },
+            onUnauthorized = onUnauthorized,
+        )
     } else {
         MapArtDetail(
             session = session,
             taskId = taskId,
             onBack = { onSelectTask(null) },
             onOpenBot = onOpenBot,
+            onOpenSupply = { showSupplyScreen = true },
             onUnauthorized = onUnauthorized,
         )
     }
@@ -326,6 +338,7 @@ private fun MapArtDetail(
     taskId: String,
     onBack: () -> Unit,
     onOpenBot: (String, Int) -> Unit,
+    onOpenSupply: () -> Unit = {},
     onUnauthorized: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -360,6 +373,9 @@ private fun MapArtDetail(
     var diagExpanded by remember(taskId) { mutableStateOf(false) }
     var showDoneMaterials by remember(taskId) { mutableStateOf(false) }
     var showAddBot by remember(taskId) { mutableStateOf(false) }
+    var showEditTaskDialog by remember(taskId) { mutableStateOf(false) }
+    var showDeleteTaskDialog by remember(taskId) { mutableStateOf(false) }
+    var deleteTaskBusy by remember(taskId) { mutableStateOf(false) }
     var detailSection by remember(taskId) { mutableStateOf(0) } // 0 Bot与背包 / 1 日志 / 2 材料 / 3 参数
     var logsState by remember(taskId) { mutableStateOf<UiState<MapArtLogsResponse>>(UiState.Loading) }
     var logsErr by remember(taskId) { mutableStateOf<String?>(null) }
@@ -591,6 +607,56 @@ private fun MapArtDetail(
         )
     }
 
+    if (showEditTaskDialog && summaryData != null) {
+        EditTaskDialog(
+            session = session,
+            taskId = taskId,
+            initialName = summaryData.name,
+            initialOriginX = summaryData.originX,
+            initialOriginY = summaryData.originY,
+            initialOriginZ = summaryData.originZ,
+            onDismiss = { showEditTaskDialog = false },
+            onSaved = {
+                showEditTaskDialog = false
+                reload += 1
+                showToast("任务信息已保存")
+            },
+            onUnauthorized = onUnauthorized,
+        )
+    }
+
+    if (showDeleteTaskDialog && summaryData != null) {
+        AlertDialog(
+            onDismissRequest = { if (!deleteTaskBusy) showDeleteTaskDialog = false },
+            title = { Text("确认删除任务？") },
+            text = { Text("将永久删除任务「${summaryData.name.ifBlank { "未命名任务" }}」及其补货配置，删除后无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !deleteTaskBusy,
+                    onClick = {
+                        if (!deleteTaskBusy) {
+                            deleteTaskBusy = true
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) {
+                                    MapArtSupplyApi.deleteTask(session.baseUrl, session.token, taskId)
+                                }
+                                deleteTaskBusy = false
+                                when (r) {
+                                    is ApiResult.Ok -> { showDeleteTaskDialog = false; onBack() }
+                                    is ApiResult.Err -> {
+                                        if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                                        else showToast("删除失败：${r.message}", NoticeTone.Danger)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) { Text(if (deleteTaskBusy) "删除中…" else "确认删除", color = VmColors.Danger, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteTaskDialog = false }) { Text("取消") } },
+        )
+    }
+
     Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
             // 固定紧凑顶部 Header（任务名 + 可复制短 ID + 状态徽章 + 刷新 + ⋯ 菜单收纳高危操作）
@@ -645,6 +711,38 @@ private fun MapArtDetail(
                                 onClick = { showHeaderMenu = false; showFullscreenPreview = true },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("补货配置") },
+                            onClick = { showHeaderMenu = false; onOpenSupply() },
+                        )
+                        val editBlocked = summaryData == null ||
+                            summaryData.status.lowercase() in setOf("running", "completed")
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text("编辑任务")
+                                    if (editBlocked) {
+                                        Text("运行中 / 已完成不可编辑", fontSize = 10.sp, color = VmColors.Muted)
+                                    }
+                                }
+                            },
+                            enabled = !editBlocked,
+                            onClick = { showHeaderMenu = false; showEditTaskDialog = true },
+                        )
+                        val deleteBlocked = summaryData == null ||
+                            summaryData.status.lowercase() !in setOf("draft", "cancelled", "canceled", "completed")
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text("删除任务", color = if (deleteBlocked) VmColors.Muted else VmColors.Danger)
+                                    if (deleteBlocked) {
+                                        Text("仅草稿 / 已取消 / 已完成可删除", fontSize = 10.sp, color = VmColors.Muted)
+                                    }
+                                }
+                            },
+                            enabled = !deleteBlocked,
+                            onClick = { showHeaderMenu = false; showDeleteTaskDialog = true },
+                        )
                         if (summaryData != null && !isTaskRunning) {
                             DropdownMenuItem(
                                 text = { Text("清空重新开始", color = VmColors.Danger) },
@@ -1399,4 +1497,133 @@ private fun MaterialRow(m: MapArtMaterial, completed: Boolean) {
             trackColor = VmColors.Track,
         )
     }
+}
+
+/**
+ * v0.5.0 · 地图画「编辑任务」对话框：任务名称 + origin_x / origin_y / origin_z。
+ * 仅非 running / completed 状态可从「⋯」菜单打开；保存成功后由调用方 reload += 1。
+ */
+@Composable
+private fun EditTaskDialog(
+    session: Session,
+    taskId: String,
+    initialName: String,
+    initialOriginX: Double,
+    initialOriginY: Double,
+    initialOriginZ: Double,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+    onUnauthorized: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(initialName) }
+    var ox by remember { mutableStateOf(formatCoord(initialOriginX)) }
+    var oy by remember { mutableStateOf(formatCoord(initialOriginY)) }
+    var oz by remember { mutableStateOf(formatCoord(initialOriginZ)) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun submit() {
+        if (busy) return
+        val nx = ox.trim().toIntOrNull()
+        val ny = oy.trim().toIntOrNull()
+        val nz = oz.trim().toIntOrNull()
+        if (name.isBlank()) {
+            error = "任务名称不能为空"
+            return
+        }
+        if (nx == null || ny == null || nz == null) {
+            error = "原点坐标必须是整数"
+            return
+        }
+        busy = true
+        error = null
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                MapArtSupplyApi.updateTask(
+                    baseUrl = session.baseUrl,
+                    token = session.token,
+                    taskId = taskId,
+                    name = name.trim(),
+                    originX = nx,
+                    originY = ny,
+                    originZ = nz,
+                )
+            }
+            busy = false
+            when (r) {
+                is ApiResult.Ok -> onSaved()
+                is ApiResult.Err -> {
+                    if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                    else error = r.message
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("编辑任务") },
+        text = {
+            Column {
+                Text(
+                    "修改任务名称与原点坐标。修改原点会整体平移方块坐标并清空已放置进度。",
+                    fontSize = 12.sp, color = VmColors.Muted,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("任务名称", fontSize = 12.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 13.sp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = vmTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = ox,
+                        onValueChange = { ox = it },
+                        label = { Text("origin_x", fontSize = 12.sp) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontSize = 13.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = vmTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = oy,
+                        onValueChange = { oy = it },
+                        label = { Text("origin_y", fontSize = 12.sp) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontSize = 13.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = vmTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = oz,
+                        onValueChange = { oz = it },
+                        label = { Text("origin_z", fontSize = 12.sp) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontSize = 13.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = vmTextFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (!error.isNullOrBlank()) {
+                    Text(error ?: "", fontSize = 12.sp, color = VmColors.Danger, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = { submit() }) {
+                Text(if (busy) "保存中…" else "保存", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } },
+    )
 }
