@@ -82,9 +82,11 @@ fun BotStatusScreen(
     var updatedAt by remember(engine) { mutableStateOf("") }
     var refreshErr by remember(engine) { mutableStateOf<String?>(null) }
 
-    // B6：进入页面立即拉一次，之后每 10 秒自动刷新；reload 变化 = 手动刷新（重启 effect）。
-    LaunchedEffect(engine, reload) {
+    val foreground = rememberAppForeground()
+    // 仅前台轮询，退后台暂停，避免持续耗电/耗流量。
+    LaunchedEffect(engine, reload, foreground) {
         if (state !is UiState.Success) state = UiState.Loading
+        if (!foreground) return@LaunchedEffect
         while (true) {
             val r = withContext(Dispatchers.IO) {
                 BotManageApi.statusOverview(session.baseUrl, session.token, engine)

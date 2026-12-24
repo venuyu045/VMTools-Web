@@ -98,6 +98,17 @@ _SCAN_STATUS_LABEL = {
     "cancelled": "已取消",
 }
 
+_PROJECTION_STATUS_LABEL = {
+    "draft": "草稿",
+    "pending": "排队中",
+    "running": "运行中",
+    "paused": "已暂停",
+    "completed": "已完成",
+    "failed": "失败",
+    "stopped": "已停止",
+    "cancelled": "已取消",
+}
+
 
 def _iso(dt) -> Optional[str]:
     return dt.isoformat() if dt else None
@@ -270,6 +281,26 @@ def _batch_current_tasks(db: Session) -> dict[str, dict]:
                 "status": "running", "progress": progress,
             }
 
+    # 2.5) 投影建造 2.0（仅 running/paused，优先级高于仓库扫描）
+    try:
+        from vmtools_next.data.models.projection_build import ProjectionBuildTask
+        proj_tasks = db.query(ProjectionBuildTask).filter(
+            ProjectionBuildTask.status.in_(["running", "paused"]),
+        ).order_by(ProjectionBuildTask.updated_at.desc()).all()
+        for pt in proj_tasks:
+            if pt.bot_id and pt.bot_id not in task_by_bot:
+                pct = None
+                if pt.total_blocks:
+                    pct = round((pt.placed_blocks or 0) / pt.total_blocks * 100, 1)
+                task_by_bot[pt.bot_id] = {
+                    "type": "projection",
+                    "name": f"投影·{pt.name}",
+                    "status": pt.status,
+                    "progress": pct,
+                }
+    except Exception:
+        pass
+
     # 3) 仓库扫描
     scans = db.query(ScanQueueModel).filter(
         ScanQueueModel.status.in_(["running", "paused"]),
@@ -364,9 +395,75 @@ def tasks_overview(
                 WarehouseModel.warehouse_id.in_(wh_ids)).all():
             wh_name_map[w.warehouse_id] = w.name or w.warehouse_id
 
+    # 投影建造 2.0 任务（2026-12-24 补：此前任务中心漏掉投影建造与自动交易）
+    proj_tasks = []
+    try:
+        from vmtools_next.data.models.projection_build import ProjectionBuildTask
+        proj_tasks = db.query(ProjectionBuildTask).order_by(
+            ProjectionBuildTask.created_at.desc()
+        ).limit(100).all()
+    except Exception as e:
+        logger.debug("overview projection_build query failed: {}", e)
+        proj_tasks = []
+
     tasks: list[dict] = []
     for t in map_art_tasks:
         tasks.append(_map_art_to_task(t, assignments_by_task.get(t.task_id, [])))
+    for pt in proj_tasks:
+        bid = str(pt.bot_id or "").strip()
+        tasks.append({
+            "type": "projection",
+            "id": pt.task_id,
+            "name": pt.name or "未命名投影建造",
+            "status": pt.status,
+            "status_label": _PROJECTION_STATUS_LABEL.get(pt.status, pt.status),
+            "progress": {
+                "placed": pt.placed_blocks or 0,
+                "total": pt.total_blocks or 0,
+            },
+            "bots": [{"bot_id": bid, "bot_name": bid, "state": pt.status}] if bid else [],
+            "engine": "mineflayer",
+            "detail_url": "/projection-build",
+            "pause_reason": None,
+            "error_message": pt.error_message or None,
+            "created_at": _iso(pt.created_at),
+            "started_at": _iso(pt.started_at),
+            "finished_at": _iso(pt.completed_at),
+            "duration_seconds": _duration_seconds(pt.started_at, pt.completed_at),
+        })
+    # 内存中运行中的村民自动交易（villager_trade）
+    try:
+        from vmtools_next.api.routers.app import _get_villager_trade_plugin
+        vt_plugin = _get_villager_trade_plugin()
+        vt_tasks = getattr(vt_plugin, "_tasks", None) if vt_plugin is not None else None
+        if isinstance(vt_tasks, dict):
+            vt_bought = getattr(vt_plugin, "_total_bought", None) or {}
+            vt_dropped = getattr(vt_plugin, "_total_dropped", None) or {}
+            for bid, t_obj in list(vt_tasks.items()):
+                if t_obj is None or t_obj.done() or not bid:
+                    continue
+                bought = int(vt_bought.get(bid) or 0) if isinstance(vt_bought, dict) else 0
+                dropped = int(vt_dropped.get(bid) or 0) if isinstance(vt_dropped, dict) else 0
+                tasks.append({
+                    "type": "auto_trade",
+                    "id": str(bid),
+                    "name": f"自动交易·{bid}",
+                    "status": "running",
+                    "status_label": "交易中",
+                    "progress": {"percent": 0},
+                    "bots": [{"bot_id": str(bid), "bot_name": str(bid), "state": "running"}],
+                    "engine": "mineflayer",
+                    "detail_url": "/auto-trade",
+                    "pause_reason": None,
+                    "total_bought": bought,
+                    "total_dropped": dropped,
+                    "created_at": None,
+                    "started_at": None,
+                    "finished_at": None,
+                    "duration_seconds": None,
+                })
+    except Exception as e:
+        logger.debug("overview auto_trade query failed: {}", e)
     # 性能（2026-12-06 审查修复）：物流任务的引擎此前逐条 ``_resolve_engine_safe``
     # 查询 DB（每次一条 SQL）→ 100 条 run 即 100 次。改为一次性批量解析。
     logistics_engine_map = _resolve_engines_bulk(db, [r.bot_id for r in logistics_runs])

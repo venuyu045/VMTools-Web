@@ -88,8 +88,10 @@
         <el-tabs v-model="activeTab" class="task-tabs">
           <el-tab-pane label="全部" name="all" />
           <el-tab-pane label="地图画建造" name="map_art" />
+          <el-tab-pane label="投影建造" name="projection" />
           <el-tab-pane label="物流任务" name="logistics" />
           <el-tab-pane label="仓库扫描" name="scan" />
+          <el-tab-pane label="自动交易" name="auto_trade" />
         </el-tabs>
       </div>
       <el-table :data="pagedTasks" v-loading="loading" stripe empty-text="暂无任务" size="default">
@@ -153,7 +155,7 @@ import { useSocketIO } from '@/composables/useSocketIO'
 import { fmtApiTime } from '@/utils/time'
 
 interface TaskRow {
-  type: 'map_art' | 'logistics' | 'scan' | 'manual'
+  type: 'map_art' | 'projection' | 'logistics' | 'scan' | 'auto_trade' | 'manual'
   id: string
   name: string
   status: string
@@ -174,6 +176,9 @@ interface TaskRow {
   /** 物流细节 */
   current_state?: string | null
   loop_count?: number
+  /** 自动交易细节 */
+  total_bought?: number
+  total_dropped?: number
 }
 
 interface BotInfo {
@@ -259,7 +264,14 @@ const botCards = computed(() => {
 })
 
 function taskTypeLabel(type: string): string {
-  return { manual: '手动', map_art: '地图画', logistics: '物流', scan: '仓库扫描' }[type] || type
+  return {
+    manual: '手动',
+    map_art: '地图画',
+    projection: '投影建造',
+    logistics: '物流',
+    scan: '仓库扫描',
+    auto_trade: '自动交易',
+  }[type] || type
 }
 
 function taskPct(t: TaskRow): number {
@@ -288,6 +300,12 @@ function taskProgressText(t: TaskRow): string {
     if (t.current_state && t.current_state !== 'IDLE') bits.push(t.current_state)
     const pct = taskPct(t)
     return bits.length ? `${pct}%${bits.map(b => ` · ${b}`).join('')}` : `${pct}%`
+  }
+  // 自动交易：累计买入/丢出
+  if (t.type === 'auto_trade') {
+    const parts: string[] = [`累计买入 ${t.total_bought || 0}`]
+    if (t.total_dropped) parts.push(`丢出 ${t.total_dropped}`)
+    return parts.join(' · ')
   }
   if (t.progress.percent != null) return `${taskPct(t)}%`
   return `${t.progress.placed || 0} / ${t.progress.total || 0} 方块`
@@ -439,7 +457,10 @@ onBeforeUnmount(() => {
    注：scoped 编译会把以 html 开头的选择器额外产出一条「去前缀」规则，导致覆盖失效，故用 [data-theme="dark"] */
 .task-type.map_art { background: var(--accent-soft); color: #A94E2C; }
 [data-theme="dark"] .task-type.map_art { color: var(--accent); }
+.task-type.projection { background: rgba(91, 127, 168, 0.16); color: #365A80; }
+[data-theme="dark"] .task-type.projection { color: #8EB2DA; }
 .task-type.logistics { background: var(--info-bg); color: var(--info); }
+.task-type.auto_trade { background: var(--warning-bg); color: var(--warning); }
 /* 仓库扫描：橄榄绿（chart-3 系），亮色下压深一档保证 11px 文字可读 */
 .task-type.scan { background: rgba(138, 154, 91, 0.18); color: #55622F; }
 [data-theme="dark"] .task-type.scan { color: #9CAB6B; }

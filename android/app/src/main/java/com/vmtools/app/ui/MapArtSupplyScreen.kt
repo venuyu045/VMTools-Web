@@ -485,8 +485,8 @@ fun MapArtSupplyScreen(
         }
     }
 
-    // v0.5.0 I6：接版本号驱动自动刷新（与 MapArtScreen 同款；退后台由 ContentRevisionEffect 生命周期门控）
-    ContentRevisionEffect(session) { reload += 1 }
+    // 按 map_art 分片监听（避免无关模块变动触发补货页重拉）
+    ContentRevisionEffect(session, part = "map_art") { if (!cfgDirty) reload += 1 }
 
     /* ───────────────────────── 保存动作 ───────────────────────── */
 

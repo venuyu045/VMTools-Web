@@ -199,8 +199,8 @@ private fun ProjectionBuildListPage(
         }
     }
 
-    // v0.5.0：/api/app/revision 的 projection_build part 变了才 reload（1.5s 轻量版本检查）。
-    ContentRevisionEffect(session) { reload += 1 }
+    // 按 projection_build 分片精确监听，避免无关表变动触发重拉。
+    ContentRevisionEffect(session, part = "projection_build") { reload += 1 }
 
     // 点卡片展开的 /status 详情（同字段 + printer_status）。
     LaunchedEffect(expandedId, reload, detailReload) {
@@ -209,7 +209,7 @@ private fun ProjectionBuildListPage(
             detailState = null
             return@LaunchedEffect
         }
-        detailState = UiState.Loading
+        if (detailState !is UiState.Success) detailState = UiState.Loading
         val r = withContext(Dispatchers.IO) { ProjectionBuildApi.getTaskStatus(session.baseUrl, session.token, id) }
         when (r) {
             is ApiResult.Ok -> detailState = UiState.Success(r.data)

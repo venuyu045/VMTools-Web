@@ -6,7 +6,11 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.ui.graphics.Color
 import com.vmtools.app.ui.theme.VmColors
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -39,13 +43,57 @@ fun formatEta(seconds: Long?): String {
     }
 }
 
+/**
+ * 统一解析服务端 ISO 时间戳并转换为设备本地时区。
+ * - 兼容带时区（Z / +00:00 / +08:00）与 SQLite 常见的无时区 naive UTC 字符串；
+ * - 兼容空格分隔（"yyyy-MM-dd HH:mm:ss"）。
+ */
+private fun parseServerTimeToLocal(iso: String?): ZonedDateTime? {
+    if (iso.isNullOrBlank()) return null
+    val normalized = iso.trim().replace(' ', 'T')
+    return try {
+        OffsetDateTime.parse(normalized).atZoneSameInstant(ZoneId.systemDefault())
+    } catch (_: Exception) {
+        try {
+            LocalDateTime.parse(normalized)
+                .atOffset(ZoneOffset.UTC)
+                .atZoneSameInstant(ZoneId.systemDefault())
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
 fun formatTime(iso: String?): String {
     if (iso.isNullOrBlank()) return "—"
-    return try {
-        OffsetDateTime.parse(iso).format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-    } catch (_: Exception) {
-        iso.take(16).replace("T", " ")
+    return parseServerTimeToLocal(iso)
+        ?.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+        ?: iso.trim().take(16).replace("T", " ")
+}
+
+/** ISO 时间 → 人类友好的相对时间（如「刚刚」「5 分钟前」「3 小时前」，超过 2 天回退到 MM-dd HH:mm）。 */
+fun formatRelativeTime(iso: String?): String {
+    if (iso.isNullOrBlank()) return "—"
+    val local = parseServerTimeToLocal(iso) ?: return formatTime(iso)
+    val diffSec = ((System.currentTimeMillis() - local.toInstant().toEpochMilli()) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "刚刚"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前"
+        diffSec < 86400L -> "${diffSec / 3600L} 小时前"
+        diffSec < 172800L -> "昨天"
+        else -> local.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
     }
+}
+
+/** 统一任务类型中文名。 */
+fun taskTypeLabelZh(type: String): String = when (type.lowercase()) {
+    "map_art" -> "地图画"
+    "projection" -> "投影建造"
+    "scan" -> "仓库扫描"
+    "logistics" -> "物流任务"
+    "auto_trade" -> "自动交易"
+    "manual" -> "手动工作"
+    else -> type.ifBlank { "任务" }
 }
 
 fun formatCoord(v: Double): String =
@@ -122,19 +170,22 @@ data class StatusColors(val fg: Color, val bg: Color)
 
 fun mapStatusLabel(status: String): String = when (status.lowercase()) {
     "running" -> "运行中"
+    "scanning" -> "扫描中"
     "paused" -> "已暂停"
-    "completed" -> "已完成"
-    "cancelled", "canceled" -> "已停止"
-    "failed" -> "失败"
-    "pending" -> "排队中"
+    "completed", "finished" -> "已完成"
+    "stopped" -> "已停止"
+    "cancelled", "canceled" -> "已取消"
+    "failed", "error" -> "失败"
+    "pending", "queued" -> "排队中"
     "draft" -> "草稿"
+    "idle" -> "空闲"
     else -> status.ifBlank { "未知" }
 }
 
 fun mapStatusColors(status: String): StatusColors = when (status.lowercase()) {
-    "running", "completed" -> StatusColors(VmColors.Success, VmColors.SuccessBg)
-    "paused", "pending" -> StatusColors(VmColors.Warning, VmColors.WarningBg)
-    "failed" -> StatusColors(VmColors.Danger, VmColors.DangerBg)
+    "running", "scanning", "completed", "finished" -> StatusColors(VmColors.Success, VmColors.SuccessBg)
+    "paused", "pending", "queued" -> StatusColors(VmColors.Warning, VmColors.WarningBg)
+    "failed", "error" -> StatusColors(VmColors.Danger, VmColors.DangerBg)
     else -> StatusColors(VmColors.Muted, VmColors.Elev)
 }
 
@@ -390,14 +441,13 @@ fun formatCacheTime(ms: Long): String {
     }
 }
 
-/** 日志时间戳 → 「HH:mm:ss」（解析失败退回原字符串截取）。 */
+/** 日志时间戳 → 本地时区「HH:mm:ss」（兼容带时区与 naive UTC，解析失败退回原字符串截取）。 */
 fun formatClockTime(iso: String?): String {
     if (iso.isNullOrBlank()) return "—"
-    return try {
-        OffsetDateTime.parse(iso).format(DateTimeFormatter.ofPattern("HH:mm:ss"))
-    } catch (_: Exception) {
-        iso.substringAfter("T", iso).take(8)
-    }
+    val trimmed = iso.trim()
+    return parseServerTimeToLocal(trimmed)
+        ?.format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+        ?: trimmed.substringAfter('T', trimmed).let { it.substringAfter(' ', it) }.take(8)
 }
 
 /** 建造模式中文名（与网页 buildModeLabel 同口径）。 */

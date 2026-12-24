@@ -142,7 +142,9 @@ fun BotDetailScreen(
         }
     }
 
-    LaunchedEffect(instanceId) {
+    val foreground = rememberAppForeground()
+    LaunchedEffect(instanceId, foreground) {
+        if (!foreground) return@LaunchedEffect
         while (true) {
             latencyMs = withContext(Dispatchers.IO) { BotManageApi.pingMs(session.baseUrl) }
             delay(5000)
@@ -152,11 +154,12 @@ fun BotDetailScreen(
     val loadedItem: MfBotItem? = (state as? UiState.Success<MfBotItem>)?.data
     val liveBotId = if (subTab == 0) loadedItem?.botId.orEmpty() else ""
 
-    LaunchedEffect(liveBotId) {
+    LaunchedEffect(liveBotId, foreground) {
         if (liveBotId.isBlank()) {
             liveState = null
             return@LaunchedEffect
         }
+        if (!foreground) return@LaunchedEffect
         while (true) {
             val r = withContext(Dispatchers.IO) { BotManageApi.getBotState(session.baseUrl, session.token, liveBotId) }
             if (r is ApiResult.Ok) liveState = r.data

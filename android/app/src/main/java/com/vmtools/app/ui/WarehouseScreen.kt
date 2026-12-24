@@ -142,11 +142,12 @@ private fun warehouseScanActionText(action: String): String = when (action) {
 @Composable
 fun WarehouseScreen(
     session: Session,
+    initialWarehouseId: String? = null,
     onBack: () -> Unit,
     onUnauthorized: (String) -> Unit,
 ) {
     // 同一个 Composable 内的两级页面状态：null = 仓库列表，非 null = 该仓详情。
-    var selectedWarehouseId by remember { mutableStateOf<String?>(null) }
+    var selectedWarehouseId by remember(initialWarehouseId) { mutableStateOf(initialWarehouseId) }
     val currentId = selectedWarehouseId
 
     // 详情页系统返回 → 回仓库列表（不退出到功能中心）。
@@ -223,7 +224,7 @@ private fun WarehouseListPage(
         }
     }
 
-    ContentRevisionEffect(session) { reload += 1 }
+    ContentRevisionEffect(session, part = "warehouse") { reload += 1 }
 
     val clearSearch: () -> Unit = {
         query = ""
@@ -662,7 +663,7 @@ private fun WarehouseDetailPage(
         }
     }
 
-    ContentRevisionEffect(session) { reload += 1 }
+    ContentRevisionEffect(session, part = "warehouse") { reload += 1 }
 
     fun runScanControl(action: String, botId: String? = null) {
         if (controlBusy) return

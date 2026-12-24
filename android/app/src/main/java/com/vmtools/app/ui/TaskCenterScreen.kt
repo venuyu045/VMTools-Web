@@ -1,0 +1,691 @@
+package com.vmtools.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.vmtools.app.R
+import com.vmtools.app.data.ApiClient
+import com.vmtools.app.data.ApiResult
+import com.vmtools.app.data.AppCache
+import com.vmtools.app.data.Session
+import com.vmtools.app.data.UnifiedTaskItem
+import com.vmtools.app.data.UnifiedTasksOverview
+import com.vmtools.app.data.parseUnifiedTasksOverview
+import com.vmtools.app.ui.theme.VmColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+private enum class UnifiedStatusFilter(val label: String) {
+    All("全部"),
+    Running("运行中"),
+    ActiveWait("暂停/排队"),
+    Completed("已完成"),
+    Failed("失败/停止"),
+}
+
+private data class TypeChipDef(val key: String, val label: String)
+
+private val TASK_TYPE_CHIPS = listOf(
+    TypeChipDef("all", "全部"),
+    TypeChipDef("map_art", "地图画"),
+    TypeChipDef("projection", "投影建造"),
+    TypeChipDef("scan", "仓库扫描"),
+    TypeChipDef("logistics", "物流"),
+    TypeChipDef("auto_trade", "自动交易"),
+    TypeChipDef("manual", "手动"),
+)
+
+private fun unifiedStatusBucket(status: String): String = when (status.trim().lowercase()) {
+    "running", "scanning" -> "running"
+    "paused" -> "paused"
+    "pending", "queued" -> "queued"
+    "completed", "finished" -> "completed"
+    "failed", "error", "stopped", "cancelled", "canceled" -> "failed"
+    else -> "draft"
+}
+
+private fun unifiedTypeColors(type: String): Pair<Color, Color> = when (type.lowercase()) {
+    "map_art" -> VmColors.AccentDeep to VmColors.AccentSoft
+    "projection" -> VmColors.Info to VmColors.InfoBg
+    "scan" -> VmColors.Success to VmColors.SuccessBg
+    "logistics" -> Color(0xFF4F5D8A) to Color(0xFFE8ECF5)
+    "auto_trade" -> VmColors.Warning to VmColors.WarningBg
+    "manual" -> VmColors.Sec to VmColors.Track
+    else -> VmColors.Sec to VmColors.Elev
+}
+
+private fun unifiedTypeIcon(type: String): Int = when (type.lowercase()) {
+    "map_art" -> R.drawable.ic_image
+    "projection" -> R.drawable.ic_bolt
+    "scan" -> R.drawable.ic_folder
+    "logistics" -> R.drawable.ic_nav_tasks
+    "auto_trade" -> R.drawable.ic_terminal
+    "manual" -> R.drawable.ic_nav_manage
+    else -> R.drawable.ic_nav_tasks
+}
+
+/**
+ * 统一任务中心（底部「任务」Tab 主页）：
+ * - 跨全类型展示：地图画 / 投影建造 2.0 / 仓库扫描 / 物流 / 自动交易 / 手动工作；
+ * - 顶部置顶「正在运行」高亮卡片，确保一眼看清当前全部活跃任务；
+ * - 下方支持搜索 + 类型筛选（自动收起 0 条目的冷门类型）+ 状态筛选；
+ * - 仅监听 /api/app/revision 的 all_tasks 分片，避免无关表更新引起重拉。
+ */
+@Composable
+fun TaskCenterScreen(
+    session: Session,
+    onOpenMapArtTask: (String) -> Unit,
+    onOpenMapArtList: () -> Unit,
+    onOpenProjection: () -> Unit,
+    onOpenWarehouse: (String?) -> Unit,
+    onOpenAutoTrade: () -> Unit,
+    onOpenBot: (String) -> Unit,
+    onRunningCountChange: (Int) -> Unit = {},
+    onUnauthorized: (String) -> Unit,
+) {
+    val cacheKey = "tasks:overview"
+    val cached = remember {
+        AppCache.get(cacheKey)?.let { raw ->
+            runCatching { parseUnifiedTasksOverview(JSONObject(raw)) }.getOrNull()
+        }
+    }
+    var state by remember {
+        mutableStateOf<UiState<UnifiedTasksOverview>>(cached?.let { UiState.Success(it) } ?: UiState.Loading)
+    }
+    var reload by remember { mutableStateOf(0) }
+    var refreshing by remember { mutableStateOf(false) }
+    var refreshErr by remember { mutableStateOf<String?>(null) }
+    var offlineCache by remember { mutableStateOf(cached != null) }
+    var cacheAt by remember { mutableStateOf(if (cached != null) AppCache.savedAt(cacheKey) else 0L) }
+
+    var query by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf("all") }
+    var statusFilter by remember { mutableStateOf(UnifiedStatusFilter.All) }
+    var showCreateMenu by remember { mutableStateOf(false) }
+    var showUploadMapArt by remember { mutableStateOf(false) }
+    var logisticsDetail by remember { mutableStateOf<UnifiedTaskItem?>(null) }
+
+    LaunchedEffect(reload) {
+        if (state !is UiState.Success) state = UiState.Loading
+        refreshing = true
+        val r = withContext(Dispatchers.IO) { ApiClient.tasksOverviewRaw(session.baseUrl, session.token) }
+        refreshing = false
+        when (r) {
+            is ApiResult.Ok -> {
+                val parsed = runCatching { parseUnifiedTasksOverview(JSONObject(r.data)) }.getOrNull()
+                if (parsed != null) {
+                    AppCache.put(cacheKey, r.data)
+                    state = UiState.Success(parsed)
+                    offlineCache = false
+                    cacheAt = AppCache.savedAt(cacheKey)
+                    refreshErr = null
+                    onRunningCountChange(parsed.stats.running)
+                } else if (state !is UiState.Success) {
+                    state = UiState.Error("任务数据解析失败")
+                }
+            }
+            is ApiResult.Err -> {
+                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else if (state is UiState.Success) refreshErr = r.message
+                else state = UiState.Error(r.message)
+            }
+        }
+    }
+
+    // 仅监听 all_tasks 分片：地图画、投影、扫描、物流、自动交易、手动工作任一变动即刷新
+    ContentRevisionEffect(session, part = "all_tasks") { reload += 1 }
+
+    val openTask: (UnifiedTaskItem) -> Unit = { item ->
+        when (item.type.lowercase()) {
+            "map_art" -> onOpenMapArtTask(item.id)
+            "projection" -> onOpenProjection()
+            "scan" -> onOpenWarehouse(item.warehouseId.ifBlank { null })
+            "auto_trade" -> onOpenAutoTrade()
+            "manual" -> {
+                val targetBot = item.bots.firstOrNull()?.botId.orEmpty().ifBlank { item.botName }
+                if (targetBot.isNotBlank()) onOpenBot(targetBot)
+            }
+            "logistics" -> logisticsDetail = item
+            else -> {}
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 8.dp, bottom = 20.dp),
+    ) {
+        val successData = (state as? UiState.Success)?.data
+        val subtitle = when {
+            refreshing && successData != null -> "正在同步最新任务…"
+            successData != null && successData.stats.running > 0 ->
+                "${successData.stats.running} 个运行中 · 共 ${successData.total} 条任务"
+            successData != null -> "当前空闲 · 共 ${successData.total} 条记录"
+            else -> "地图画 · 投影 · 扫描 · 物流 · 自动交易"
+        }
+
+        PageHeader(
+            title = "任务中心",
+            subtitle = subtitle,
+            trailing = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        RoundIconButton(
+                            iconRes = R.drawable.ic_add,
+                            contentDescription = "新建任务",
+                            onClick = { showCreateMenu = true },
+                            size = 34.dp,
+                            tint = VmColors.White,
+                            bg = VmColors.Accent,
+                            borderColor = VmColors.Accent,
+                        )
+                        DropdownMenu(
+                            expanded = showCreateMenu,
+                            onDismissRequest = { showCreateMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("上传地图画投影") },
+                                onClick = {
+                                    showCreateMenu = false
+                                    showUploadMapArt = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("进入地图画任务管理") },
+                                onClick = {
+                                    showCreateMenu = false
+                                    onOpenMapArtList()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("进入投影建造 2.0") },
+                                onClick = {
+                                    showCreateMenu = false
+                                    onOpenProjection()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("进入仓库扫描") },
+                                onClick = {
+                                    showCreateMenu = false
+                                    onOpenWarehouse(null)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("进入自动交易") },
+                                onClick = {
+                                    showCreateMenu = false
+                                    onOpenAutoTrade()
+                                },
+                            )
+                        }
+                    }
+                    RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1 }, size = 34.dp)
+                }
+            },
+        )
+
+        // 仅在同步失败时弹出提示条，平时同步中由副标题承载，避免布局跳动
+        if (refreshErr != null) {
+            CacheBanner(savedAt = cacheAt, updating = false, error = refreshErr)
+        } else if (offlineCache && refreshing) {
+            Spacer(Modifier.height(2.dp))
+        }
+
+        when (val s = state) {
+            is UiState.Loading -> LoadingView()
+            is UiState.Error -> ErrorView(s.message, onRetry = { reload += 1 })
+            is UiState.Success -> {
+                val data = s.data
+                val allTasks = data.tasks
+
+                // 三格紧凑统计（点击直接切换状态筛选）
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TaskStatPill(
+                        modifier = Modifier.weight(1f),
+                        value = data.stats.running,
+                        label = "运行中",
+                        selected = statusFilter == UnifiedStatusFilter.Running,
+                        activeFg = VmColors.AccentDeep,
+                        activeBg = VmColors.AccentSoft,
+                        onClick = {
+                            statusFilter = if (statusFilter == UnifiedStatusFilter.Running) UnifiedStatusFilter.All else UnifiedStatusFilter.Running
+                        },
+                    )
+                    TaskStatPill(
+                        modifier = Modifier.weight(1f),
+                        value = data.stats.paused + data.stats.queued,
+                        label = "暂停/排队",
+                        selected = statusFilter == UnifiedStatusFilter.ActiveWait,
+                        activeFg = VmColors.Warning,
+                        activeBg = VmColors.WarningBg,
+                        onClick = {
+                            statusFilter = if (statusFilter == UnifiedStatusFilter.ActiveWait) UnifiedStatusFilter.All else UnifiedStatusFilter.ActiveWait
+                        },
+                    )
+                    TaskStatPill(
+                        modifier = Modifier.weight(1f),
+                        value = data.stats.completed,
+                        label = "已完成",
+                        selected = statusFilter == UnifiedStatusFilter.Completed,
+                        activeFg = VmColors.Success,
+                        activeBg = VmColors.SuccessBg,
+                        onClick = {
+                            statusFilter = if (statusFilter == UnifiedStatusFilter.Completed) UnifiedStatusFilter.All else UnifiedStatusFilter.Completed
+                        },
+                    )
+                }
+
+                // 搜索框
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索任务名、ID 或 Bot…", fontSize = 13.sp, color = VmColors.Muted) },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            tint = VmColors.Muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            Box(
+                                Modifier.size(30.dp).clip(CircleShape).clickable { query = "" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = "清除",
+                                    tint = VmColors.Muted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = vmTextFieldColors(),
+                )
+
+                // 类型筛选（只显示「全部」、核心三类、以及数量 > 0 的类型，收起空类型保持清爽）
+                val visibleTypeChips = TASK_TYPE_CHIPS.filter { chip ->
+                    chip.key == "all" ||
+                        chip.key in setOf("map_art", "projection", "scan") ||
+                        (data.stats.byType[chip.key] ?: 0) > 0 ||
+                        typeFilter == chip.key
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    visibleTypeChips.forEach { chip ->
+                        val count = if (chip.key == "all") allTasks.size else (data.stats.byType[chip.key] ?: 0)
+                        VmFilterChip(
+                            text = if (count > 0 || chip.key == "all") "${chip.label} $count" else chip.label,
+                            selected = typeFilter == chip.key,
+                            onClick = { typeFilter = chip.key },
+                        )
+                    }
+                }
+
+                // 状态筛选
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 2.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    UnifiedStatusFilter.values().forEach { f ->
+                        VmFilterChip(
+                            text = f.label,
+                            selected = statusFilter == f,
+                            onClick = { statusFilter = f },
+                        )
+                    }
+                }
+
+                // 过滤结果
+                val q = query.trim().lowercase()
+                val shown = allTasks.filter { t ->
+                    val typeOk = typeFilter == "all" || t.type.equals(typeFilter, ignoreCase = true)
+                    val bucket = unifiedStatusBucket(t.status)
+                    val statusOk = when (statusFilter) {
+                        UnifiedStatusFilter.All -> true
+                        UnifiedStatusFilter.Running -> bucket == "running"
+                        UnifiedStatusFilter.ActiveWait -> bucket == "paused" || bucket == "queued"
+                        UnifiedStatusFilter.Completed -> bucket == "completed"
+                        UnifiedStatusFilter.Failed -> bucket == "failed"
+                    }
+                    val queryOk = q.isEmpty() ||
+                        t.name.lowercase().contains(q) ||
+                        t.id.lowercase().contains(q) ||
+                        t.botName.lowercase().contains(q) ||
+                        t.bots.any { it.botName.lowercase().contains(q) || it.botId.lowercase().contains(q) }
+                    typeOk && statusOk && queryOk
+                }
+
+                val runningShown = shown.filter { unifiedStatusBucket(it.status) == "running" }
+                val otherShown = shown.filter { unifiedStatusBucket(it.status) != "running" }
+
+                when {
+                    allTasks.isEmpty() -> VmCard {
+                        EmptyView(
+                            text = "暂无任何任务记录",
+                            hint = "点击右上角「+」可上传地图画或前往投影建造 / 仓库扫描。",
+                        )
+                    }
+                    shown.isEmpty() -> VmCard {
+                        EmptyView(
+                            text = "没有匹配的任务",
+                            hint = "尝试切换类型/状态筛选或清空搜索关键词。",
+                        )
+                    }
+                    else -> {
+                        if (runningShown.isNotEmpty() && statusFilter == UnifiedStatusFilter.All) {
+                            SectionTitle(
+                                title = "正在进行 (${runningShown.size})",
+                                modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+                            )
+                            runningShown.forEach { task ->
+                                UnifiedTaskCard(task = task, highlight = true, onClick = { openTask(task) })
+                            }
+                            if (otherShown.isNotEmpty()) {
+                                SectionTitle(
+                                    title = "历史与待处理 (${otherShown.size})",
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                                )
+                            }
+                            otherShown.forEach { task ->
+                                UnifiedTaskCard(task = task, highlight = false, onClick = { openTask(task) })
+                            }
+                        } else {
+                            shown.forEach { task ->
+                                UnifiedTaskCard(
+                                    task = task,
+                                    highlight = unifiedStatusBucket(task.status) == "running",
+                                    onClick = { openTask(task) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showUploadMapArt) {
+        ProjectionUploadDialog(
+            session = session,
+            onDismiss = { showUploadMapArt = false },
+            onCreated = { reload += 1 },
+        )
+    }
+
+    logisticsDetail?.let { item ->
+        AlertDialog(
+            onDismissRequest = { logisticsDetail = null },
+            title = { Text(item.name.ifBlank { "物流任务" }) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InfoRow("状态", item.statusLabel.ifBlank { mapStatusLabel(item.status) })
+                    if (item.botName.isNotBlank()) InfoRow("负责 Bot", item.botName)
+                    if (item.currentState.isNotBlank()) InfoRow("当前步骤", item.currentState)
+                    if (item.loopCount > 0) InfoRow("循环次数", "${item.loopCount} 次")
+                    if (item.progressText.isNotBlank()) InfoRow("进度摘要", item.progressText)
+                    if (item.updatedAt.isNotBlank()) InfoRow("时间", formatTime(item.updatedAt))
+                    if (item.errorMessage.isNotBlank()) {
+                        ThinDivider()
+                        Text(item.errorMessage, fontSize = 12.sp, color = VmColors.Danger)
+                    }
+                    Text(
+                        "提示：物流模板编辑与启停目前请使用网页端「物流管理」。",
+                        fontSize = 11.sp,
+                        color = VmColors.Muted,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                if (item.botName.isNotBlank()) {
+                    TextButton(onClick = {
+                        val targetBot = item.bots.firstOrNull()?.botId.orEmpty().ifBlank { item.botName }
+                        logisticsDetail = null
+                        onOpenBot(targetBot)
+                    }) {
+                        Text("查看 Bot", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { logisticsDetail = null }) { Text("关闭") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun TaskStatPill(
+    modifier: Modifier,
+    value: Int,
+    label: String,
+    selected: Boolean,
+    activeFg: Color,
+    activeBg: Color,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    val bg = if (selected) activeBg else VmColors.Card
+    val border = if (selected) activeFg.copy(alpha = 0.5f) else VmColors.Border
+    val fg = if (selected || value > 0) activeFg else VmColors.Ink
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            value.toString(),
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = fg,
+            maxLines = 1,
+        )
+        Text(
+            label,
+            fontSize = 11.sp,
+            color = if (selected) activeFg else VmColors.Sec,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun UnifiedTaskCard(
+    task: UnifiedTaskItem,
+    highlight: Boolean,
+    onClick: () -> Unit,
+) {
+    val (typeFg, typeBg) = unifiedTypeColors(task.type)
+    val statusColors = mapStatusColors(task.status)
+    val bucket = unifiedStatusBucket(task.status)
+    val showProgress = task.total > 0 || task.percent > 0.0 || bucket == "completed"
+    val progressFrac = (task.percent / 100.0).toFloat().coerceIn(0f, 1f)
+    val barColor = when (bucket) {
+        "failed" -> VmColors.Danger
+        "completed" -> VmColors.Success
+        "paused", "queued" -> VmColors.Warning
+        else -> VmColors.Accent
+    }
+
+    VmCard(
+        padding = 12.dp,
+        corner = 18.dp,
+        borderColor = if (highlight) VmColors.Accent.copy(alpha = 0.48f) else VmColors.Border,
+        bgColor = if (highlight) VmColors.Elev else VmColors.Card,
+        modifier = Modifier.padding(bottom = 8.dp),
+        onClick = onClick,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(typeBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(unifiedTypeIcon(task.type)),
+                    contentDescription = null,
+                    tint = typeFg,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Column(Modifier.weight(1f).padding(start = 9.dp, end = 6.dp)) {
+                Text(
+                    task.name.ifBlank { "未命名任务" },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = VmColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        task.typeLabel.ifBlank { taskTypeLabelZh(task.type) },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = typeFg,
+                        maxLines = 1,
+                    )
+                    if (task.botName.isNotBlank()) {
+                        Text("·", fontSize = 11.sp, color = VmColors.Muted)
+                        Text(
+                            task.botName,
+                            fontSize = 11.sp,
+                            color = VmColors.Sec,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (task.sizeX > 0 && task.sizeZ > 0) {
+                        Text("·", fontSize = 11.sp, color = VmColors.Muted)
+                        val dim = if (task.sizeY > 0) "${task.sizeX}×${task.sizeY}×${task.sizeZ}" else "${task.sizeX}×${task.sizeZ}"
+                        Text(dim, fontSize = 11.sp, color = VmColors.Muted, maxLines = 1)
+                    }
+                }
+            }
+            StatusChip(
+                text = task.statusLabel.ifBlank { mapStatusLabel(task.status) },
+                fg = statusColors.fg,
+                bg = statusColors.bg,
+            )
+        }
+
+        if (showProgress) {
+            Spacer(Modifier.height(9.dp))
+            VmProgressBar(
+                progress = if (bucket == "completed" && progressFrac <= 0f) 1f else progressFrac,
+                height = 5.dp,
+                color = barColor,
+                errorTailFraction = if (bucket == "failed" && progressFrac < 1f) (1f - progressFrac) else 0f,
+            )
+        }
+
+        Spacer(Modifier.height(7.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                task.progressText.ifBlank { formatPercent(task.percent) },
+                fontSize = 12.sp,
+                color = VmColors.Sec,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            val timeIso = task.finishedAt.ifBlank { task.updatedAt }
+            if (timeIso.isNotBlank()) {
+                Text(
+                    formatRelativeTime(timeIso),
+                    fontSize = 11.sp,
+                    color = VmColors.Muted,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(2.dp))
+            Icon(
+                painter = painterResource(R.drawable.ic_chevron_right),
+                contentDescription = null,
+                tint = VmColors.Muted,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+
+        if (bucket == "failed" && task.errorMessage.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                task.errorMessage.lineSequence().firstOrNull()?.take(60).orEmpty(),
+                fontSize = 11.sp,
+                color = VmColors.Danger,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}

@@ -91,13 +91,19 @@ fun MapArtScreen(
     session: Session,
     taskId: String?,
     onSelectTask: (String?) -> Unit,
+    onBackToCenter: (() -> Unit)? = null,
     onOpenBot: (String, Int) -> Unit = { _, _ -> },
     onUnauthorized: (String) -> Unit,
 ) {
     // v0.5.0：补货配置二级页（点「⋯ → 补货配置」进入，返回回详情）
     var showSupplyScreen by remember(taskId) { mutableStateOf(false) }
     if (taskId.isNullOrBlank()) {
-        MapArtTaskList(session, onSelectTask = { onSelectTask(it) }, onUnauthorized = onUnauthorized)
+        MapArtTaskList(
+            session = session,
+            onSelectTask = { onSelectTask(it) },
+            onBack = onBackToCenter,
+            onUnauthorized = onUnauthorized,
+        )
     } else if (showSupplyScreen) {
         MapArtSupplyScreen(
             session = session,
@@ -123,6 +129,7 @@ fun MapArtScreen(
 private fun MapArtTaskList(
     session: Session,
     onSelectTask: (String) -> Unit,
+    onBack: (() -> Unit)? = null,
     onUnauthorized: (String) -> Unit,
 ) {
     val cacheKey = "mapart:tasks"
@@ -167,8 +174,8 @@ private fun MapArtTaskList(
         }
     }
 
-    // v0.4.0 A4：任务列表接 /api/app/revision 版本号，变了才 reload（1.5s 轻量检查）。
-    ContentRevisionEffect(session) { reload += 1 }
+    // 任务列表按 map_art 分片监听（避免无关表变动触发重拉）
+    ContentRevisionEffect(session, part = "map_art") { reload += 1 }
 
     Column(
         Modifier
@@ -180,6 +187,7 @@ private fun MapArtTaskList(
         PageHeader(
             title = "地图画建造",
             subtitle = if (state is UiState.Success) "共 ${(state as UiState.Success<MapArtTasksResponse>).data.total} 个任务" else "选择要查看的任务",
+            onBack = onBack,
             trailing = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     RoundIconButton(
@@ -446,7 +454,7 @@ private fun MapArtDetail(
     val currentStatus = (summaryState as? UiState.Success)?.data?.status?.lowercase().orEmpty()
     val isTaskRunning = currentStatus == "running"
     if (isTaskRunning) {
-        ContentRevisionEffect(session) { autoTick += 1 }
+        ContentRevisionEffect(session, part = "map_art") { autoTick += 1 }
     }
     LaunchedEffect(taskId, isTaskRunning) {
         if (!isTaskRunning) return@LaunchedEffect

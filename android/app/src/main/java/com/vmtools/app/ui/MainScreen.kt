@@ -55,27 +55,58 @@ fun MainScreen(
     onLogout: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(MainTab.Home) }
-    var taskId by remember { mutableStateOf<String?>(null) }
+    // 非 null 时「任务」tab 进入地图画列表("")或某条地图画详情(taskId)；null 显示统一任务中心。
+    var mapArtRoute by remember { mutableStateOf<String?>(null) }
     var manageTab by remember { mutableStateOf(0) }
     // 把 Bot 详情状态提升到主框架：进入二级页时自动隐藏底部导航栏，并统一接管系统返回键。
     var botDetailId by remember { mutableStateOf<String?>(null) }
     var botDetailInitialTab by remember { mutableStateOf(0) }
-    // v0.4.0 B5：非 null 时「管理」tab 显示 BotStatusScreen（"mcc" / "mineflayer"），null 回列表。
+    // 非 null 时「管理」tab 显示 BotStatusScreen（"mcc" / "mineflayer"），null 回列表。
     var statusEngine by remember { mutableStateOf<String?>(null) }
     // 支持按 botId / botName / slug 跳转到管理页后自动解析成真实 instanceId（避免直接传 botId 进详情页 404）。
     var pendingBotLookup by remember { mutableStateOf<Pair<String, Int>?>(null) }
-    // v0.5.0：功能中心与四个新管理页（不占底部 tab 的二级 overlay）。
-    // null | "hub" | "projection" | "auto_trade" | "warehouse"
+    // 二级 overlay：null | "hub" | "projection" | "auto_trade" | "warehouse"
     var overlay by remember { mutableStateOf<String?>(null) }
+    var overlayReturnToHub by remember { mutableStateOf(false) }
+    var overlayWarehouseId by remember { mutableStateOf<String?>(null) }
+    // 底部「任务」Tab 活跃运行任务计数角标（低调圆点提示）
+    var runningTaskCount by remember { mutableStateOf(0) }
+
+    val openOverlay: (String, Boolean, String?) -> Unit = { target, fromHub, whId ->
+        overlayReturnToHub = fromHub
+        overlayWarehouseId = whId
+        overlay = target
+    }
+
+    val closeOverlay: () -> Unit = {
+        when {
+            overlay == "hub" -> {
+                overlay = null
+                overlayReturnToHub = false
+                overlayWarehouseId = null
+            }
+            overlay != null && overlayReturnToHub -> {
+                overlayWarehouseId = null
+                overlay = "hub"
+            }
+            else -> {
+                overlay = null
+                overlayReturnToHub = false
+                overlayWarehouseId = null
+            }
+        }
+    }
 
     val inDetailPage = overlay != null ||
-        (tab == MainTab.Tasks && !taskId.isNullOrBlank()) ||
+        (tab == MainTab.Tasks && mapArtRoute != null) ||
         (tab == MainTab.Manage && (!botDetailId.isNullOrBlank() || !statusEngine.isNullOrBlank()))
 
     // 统一跳往指定 Bot 详情页（优先通过列表自动匹配真实 instanceId，兼容主页 botName 与地图画 botId）
     val openBotById: (String, Int) -> Unit = { key, initialTab ->
         val trimmed = key.trim()
         if (trimmed.isNotBlank()) {
+            overlay = null
+            overlayReturnToHub = false
             manageTab = 0
             statusEngine = null
             botDetailId = null
@@ -85,12 +116,18 @@ fun MainScreen(
         }
     }
 
-    // 系统返回键 / 侧滑返回：二级页先退回列表，其他一级页先退回主页。
+    val openMapArt: (String) -> Unit = { route ->
+        overlay = null
+        overlayReturnToHub = false
+        mapArtRoute = route
+        tab = MainTab.Tasks
+    }
+
+    // 系统返回键 / 侧滑返回：二级页先退回来源页，其他一级页先退回主页。
     BackHandler(enabled = inDetailPage || tab != MainTab.Home) {
         when {
-            overlay == "hub" -> overlay = null
-            overlay != null -> overlay = "hub"
-            tab == MainTab.Tasks && !taskId.isNullOrBlank() -> taskId = null
+            overlay != null -> closeOverlay()
+            tab == MainTab.Tasks && mapArtRoute != null -> mapArtRoute = null
             tab == MainTab.Manage && !botDetailId.isNullOrBlank() -> botDetailId = null
             tab == MainTab.Manage && !statusEngine.isNullOrBlank() -> statusEngine = null
             tab != MainTab.Home -> tab = MainTab.Home
@@ -110,10 +147,17 @@ fun MainScreen(
                         .navigationBarsPadding()
                         .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
                 ) {
-                    VmBottomBar(current = tab, onSelect = { next ->
-                        statusEngine = null
-                        tab = next
-                    })
+                    VmBottomBar(
+                        current = tab,
+                        runningTaskCount = runningTaskCount,
+                        onSelect = { next ->
+                            statusEngine = null
+                            if (next == MainTab.Tasks && tab == MainTab.Tasks) {
+                                mapArtRoute = null
+                            }
+                            tab = next
+                        },
+                    )
                 }
             }
         },
@@ -129,39 +173,36 @@ fun MainScreen(
                 when (overlay) {
                     "hub" -> FeatureHubScreen(
                         session = session,
-                        onBack = { overlay = null },
-                        onOpenProjection = { overlay = "projection" },
-                        onOpenAutoTrade = { overlay = "auto_trade" },
-                        onOpenWarehouse = { overlay = "warehouse" },
-                        onOpenMapArt = {
-                            overlay = null
-                            taskId = null
-                            tab = MainTab.Tasks
-                        },
+                        onBack = { closeOverlay() },
+                        onOpenProjection = { openOverlay("projection", true, null) },
+                        onOpenAutoTrade = { openOverlay("auto_trade", true, null) },
+                        onOpenWarehouse = { openOverlay("warehouse", true, null) },
+                        onOpenMapArt = { openMapArt("") },
                     )
                     "projection" -> ProjectionBuildScreen(
                         session = session,
-                        onBack = { overlay = "hub" },
+                        onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
                     )
                     "auto_trade" -> AutoTradeScreen(
                         session = session,
-                        onBack = { overlay = "hub" },
+                        onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
                     )
                     "warehouse" -> WarehouseScreen(
                         session = session,
-                        onBack = { overlay = "hub" },
+                        initialWarehouseId = overlayWarehouseId,
+                        onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
                     )
                 }
             } else when (tab) {
                 MainTab.Home -> HomeScreen(
                     session = session,
-                    onOpenTask = { id ->
-                        taskId = id
-                        tab = MainTab.Tasks
-                    },
+                    onOpenTask = { id -> openMapArt(id) },
+                    onOpenProjection = { openOverlay("projection", false, null) },
+                    onOpenWarehouse = { whId -> openOverlay("warehouse", false, whId) },
+                    onOpenAutoTrade = { openOverlay("auto_trade", false, null) },
                     onOpenMf = {
                         botDetailId = null
                         statusEngine = null
@@ -175,22 +216,43 @@ fun MainScreen(
                         tab = MainTab.Manage
                     },
                     onOpenTasks = {
-                        taskId = null
+                        mapArtRoute = null
                         tab = MainTab.Tasks
                     },
                     onOpenBot = { botNameOrId ->
                         openBotById(botNameOrId, 0)
                     },
-                    onOpenHub = { overlay = "hub" },
+                    onOpenHub = { openOverlay("hub", false, null) },
+                    onRunningCountChange = { runningTaskCount = it },
                     onUnauthorized = onUnauthorized,
                 )
-                MainTab.Tasks -> MapArtScreen(
-                    session = session,
-                    taskId = taskId,
-                    onSelectTask = { taskId = it },
-                    onOpenBot = { botId, initialTab -> openBotById(botId, initialTab) },
-                    onUnauthorized = onUnauthorized,
-                )
+                MainTab.Tasks -> {
+                    val maRoute = mapArtRoute
+                    if (maRoute != null) {
+                        MapArtScreen(
+                            session = session,
+                            taskId = maRoute.ifBlank { null },
+                            onSelectTask = { nextId ->
+                                mapArtRoute = nextId
+                            },
+                            onBackToCenter = { mapArtRoute = null },
+                            onOpenBot = { botId, initialTab -> openBotById(botId, initialTab) },
+                            onUnauthorized = onUnauthorized,
+                        )
+                    } else {
+                        TaskCenterScreen(
+                            session = session,
+                            onOpenMapArtTask = { id -> mapArtRoute = id },
+                            onOpenMapArtList = { mapArtRoute = "" },
+                            onOpenProjection = { openOverlay("projection", false, null) },
+                            onOpenWarehouse = { whId -> openOverlay("warehouse", false, whId) },
+                            onOpenAutoTrade = { openOverlay("auto_trade", false, null) },
+                            onOpenBot = { botKey -> openBotById(botKey, 0) },
+                            onRunningCountChange = { runningTaskCount = it },
+                            onUnauthorized = onUnauthorized,
+                        )
+                    }
+                }
                 MainTab.Manage -> {
                     val engine = statusEngine
                     if (engine != null) {
@@ -218,12 +280,9 @@ fun MainScreen(
                             onCloseDetail = { botDetailId = null },
                             pendingBotLookup = pendingBotLookup,
                             onConsumeBotLookup = { pendingBotLookup = null },
-                            onOpenTask = { id ->
-                                taskId = id
-                                tab = MainTab.Tasks
-                            },
+                            onOpenTask = { id -> openMapArt(id) },
                             onOpenBotStatus = { statusEngine = it },
-                            onOpenHub = { overlay = "hub" },
+                            onOpenHub = { openOverlay("hub", false, null) },
                             onUnauthorized = onUnauthorized,
                         )
                     }
@@ -240,11 +299,16 @@ fun MainScreen(
 
 /**
  * 底部浮动导航栏：
- * - 图标一律使用 24dp vector drawable，居中放在 44×28dp 胶囊容器里；
+ * - 图标一律使用 24dp vector drawable，居中放在 46×28dp 胶囊容器里；
+ * - 「任务」Tab 在存在运行中任务时显示克制的右上角小圆点；
  * - 二级详情页自动隐藏，给终端输入框、表单和移动摇杆腾出完整高度。
  */
 @Composable
-private fun VmBottomBar(current: MainTab, onSelect: (MainTab) -> Unit) {
+private fun VmBottomBar(
+    current: MainTab,
+    runningTaskCount: Int = 0,
+    onSelect: (MainTab) -> Unit,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -258,6 +322,7 @@ private fun VmBottomBar(current: MainTab, onSelect: (MainTab) -> Unit) {
         ) {
             MainTab.values().forEach { item ->
                 val on = item == current
+                val showBadge = item == MainTab.Tasks && runningTaskCount > 0 && !on
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -281,6 +346,16 @@ private fun VmBottomBar(current: MainTab, onSelect: (MainTab) -> Unit) {
                             tint = if (on) VmColors.AccentDeep else VmColors.Muted,
                             modifier = Modifier.size(22.dp),
                         )
+                        if (showBadge) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 3.dp, end = 6.dp)
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(VmColors.Accent),
+                            )
+                        }
                     }
                     Spacer(Modifier.height(1.dp))
                     Text(

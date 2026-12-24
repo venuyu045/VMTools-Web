@@ -181,6 +181,10 @@ object ApiClient {
     fun homeSummaryRaw(baseUrl: String, token: String): ApiResult<String> =
         rawText(request("GET", baseUrl, "/api/app/home/summary", token = token))
 
+    /** 统一任务中心（跨地图画/投影/扫描/物流/自动交易/手动工作）原始 JSON。 */
+    fun tasksOverviewRaw(baseUrl: String, token: String, limit: Int = 80): ApiResult<String> =
+        rawText(request("GET", baseUrl, "/api/app/tasks/overview?limit=$limit", token = token))
+
     fun mapArtTasksRaw(baseUrl: String, token: String): ApiResult<String> =
         rawText(request("GET", baseUrl, "/api/app/map-art/tasks", token = token))
 
@@ -320,6 +324,12 @@ object ApiClient {
     fun appRevision(baseUrl: String, token: String): ApiResult<String> = mapResult(
         request("GET", baseUrl, "/api/app/revision", token = token)
     ) { o -> o.str("revision") }
+
+    /** 轻量数据版本号（含分片 parts）：供各页面按自身关心的 part 精确触发刷新，避免无意义全站重拉。 */
+    fun appRevisionSnapshot(baseUrl: String, token: String): ApiResult<AppRevisionSnapshot> = mapResult(
+        request("GET", baseUrl, "/api/app/revision", token = token),
+        ::parseAppRevision,
+    )
 
     /**
      * 取二进制资源（皮肤站头像）：GET path，带 Authorization: Bearer token。

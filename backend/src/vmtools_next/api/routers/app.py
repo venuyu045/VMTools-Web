@@ -55,7 +55,11 @@ from vmtools_next.data.models.build_map_art import (
     MapArtTask,
 )
 from vmtools_next.data.models.dispatch import DispatchTaskQueue
-from vmtools_next.data.models.logistics import MccBotModel
+from vmtools_next.data.models.logistics import (
+    LogisticsTaskRunModel,
+    LogisticsTaskTemplateModel,
+    MccBotModel,
+)
 from vmtools_next.data.models.mcc_remote import MccAccountProfileModel, MccInstanceModel
 from vmtools_next.data.models.projection_build import ProjectionBuildTask
 from vmtools_next.data.models.warehouse import (
@@ -454,7 +458,652 @@ def _instance_counts(db: Session, engine: str) -> dict:
         return {"online": 0, "total": 0}
 
 
-def _home_quick(db: Session) -> dict:
+# ──────────────────────────────────────────────
+# 1.1 统一任务聚合工具（供 /home/summary 与 /tasks/overview 共用）
+# ──────────────────────────────────────────────
+
+_TASK_TYPE_LABELS = {
+    "map_art": "地图画",
+    "projection": "投影建造",
+    "scan": "仓库扫描",
+    "logistics": "物流任务",
+    "auto_trade": "自动交易",
+    "manual": "手动工作",
+}
+
+_UNIFIED_STATUS_LABELS = {
+    "draft": "草稿",
+    "pending": "排队中",
+    "queued": "排队中",
+    "running": "运行中",
+    "scanning": "扫描中",
+    "paused": "已暂停",
+    "completed": "已完成",
+    "finished": "已完成",
+    "failed": "失败",
+    "error": "异常",
+    "stopped": "已停止",
+    "cancelled": "已取消",
+    "canceled": "已取消",
+}
+
+
+def _task_status_bucket(status: str) -> str:
+    """将各模块略有不同的状态字符串归一化为统一桶。"""
+    s = str(status or "").strip().lower()
+    if s in ("running", "scanning"):
+        return "running"
+    if s in ("paused",):
+        return "paused"
+    if s in ("pending", "queued"):
+        return "queued"
+    if s in ("completed", "finished"):
+        return "completed"
+    if s in ("failed", "error", "stopped", "cancelled", "canceled"):
+        return "failed"
+    return "draft"
+
+
+def _task_status_priority(status: str) -> int:
+    """统一排序优先级：运行中(0) > 暂停/排队(1) > 已完成/失败/停止(2) > 草稿(3)。"""
+    bucket = _task_status_bucket(status)
+    if bucket == "running":
+        return 0
+    if bucket in ("paused", "queued"):
+        return 1
+    if bucket in ("completed", "failed"):
+        return 2
+    return 3
+
+
+def _dt_utc_ts(value: Any) -> float:
+    """datetime / ISO 字符串 → UTC 时间戳秒；非法 / None → 0.0。"""
+    if value is None:
+        return 0.0
+    try:
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            return float(dt.timestamp())
+        text = str(value).strip()
+        if not text:
+            return 0.0
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return 0.0
+
+
+def _pick_sort_time(
+    status: str,
+    *,
+    started_at: Any = None,
+    updated_at: Any = None,
+    finished_at: Any = None,
+    created_at: Any = None,
+) -> tuple[str, float]:
+    """根据任务状态选择最能反映业务进展的时间戳（避免老任务被非业务更新顶到最前）。"""
+    bucket = _task_status_bucket(status)
+    if bucket in ("completed", "failed"):
+        chosen = finished_at or updated_at or started_at or created_at
+    else:
+        chosen = updated_at or started_at or created_at or finished_at
+    return _iso(chosen), _dt_utc_ts(chosen)
+
+
+def _format_task_summary(task_type: str, row: dict) -> str:
+    """为统一任务卡片生成一句简洁、可读的进度摘要。"""
+    placed = _as_int(row.get("placed"), 0)
+    total = _as_int(row.get("total"), 0)
+    pct = _as_float(row.get("percent"), 0.0)
+    if task_type in ("map_art", "projection"):
+        if total > 0:
+            return f"{placed:,} / {total:,} 块（{pct:.1f}%）"
+        return "待解析或无方块"
+    if task_type == "scan":
+        items = _as_int(row.get("items_scanned"), 0)
+        parts = []
+        if total > 0:
+            parts.append(f"容器 {placed}/{total}")
+        if items > 0:
+            parts.append(f"物品 {items:,}")
+        return " · ".join(parts) if parts else f"{pct:.1f}%"
+    if task_type == "logistics":
+        parts = [f"{pct:.1f}%"]
+        loops = _as_int(row.get("loop_count"), 0)
+        if loops > 0:
+            parts.append(f"循环 {loops} 次")
+        st = str(row.get("current_state") or "").strip()
+        if st and st.upper() != "IDLE":
+            parts.append(st)
+        return " · ".join(parts)
+    if task_type == "auto_trade":
+        bought = _as_int(row.get("total_bought"), 0)
+        dropped = _as_int(row.get("total_dropped"), 0)
+        parts = [f"累计买入 {bought:,}"]
+        if dropped > 0:
+            parts.append(f"丢出 {dropped:,}")
+        return " · ".join(parts)
+    if task_type == "manual":
+        return "手动标记工作中"
+    return f"{pct:.1f}%"
+
+
+def _get_villager_trade_plugin():
+    """获取内存中的 villager_trade 插件实例（未加载 / 异常 → None）。"""
+    try:
+        import sys
+
+        main = sys.modules.get("vmtools_next.main")
+        getter = getattr(main, "get_plugin_manager", None) if main is not None else None
+        if not callable(getter):
+            return None
+        pm = getter()
+        plugins = getattr(pm, "plugins", None) if pm is not None else None
+        return plugins.get("villager_trade") if hasattr(plugins, "get") else None
+    except Exception:
+        return None
+
+
+def _collect_auto_trade_tasks(bot_name_map: dict[str, str]) -> list[dict]:
+    """收集内存中正在运行轮询的 villager_trade 自动交易任务。"""
+    plugin = _get_villager_trade_plugin()
+    if plugin is None:
+        return []
+    tasks_dict = getattr(plugin, "_tasks", None)
+    if not isinstance(tasks_dict, dict):
+        return []
+    total_bought = getattr(plugin, "_total_bought", None) or {}
+    total_dropped = getattr(plugin, "_total_dropped", None) or {}
+    last_result = getattr(plugin, "_last_result", None) or {}
+    out: list[dict] = []
+    for bot_id, asyncio_task in list(tasks_dict.items()):
+        try:
+            if asyncio_task is None or asyncio_task.done():
+                continue
+            bid = str(bot_id or "").strip()
+            if not bid:
+                continue
+            bought = _as_int(total_bought.get(bid) if isinstance(total_bought, dict) else 0, 0)
+            dropped = _as_int(total_dropped.get(bid) if isinstance(total_dropped, dict) else 0, 0)
+            rec = last_result.get(bid) if isinstance(last_result, dict) else None
+            ts_raw = rec.get("ts") if isinstance(rec, dict) else None
+            sort_iso, sort_ts = _pick_sort_time("running", updated_at=ts_raw)
+            bname = bot_name_map.get(bid) or bid
+            row = {
+                "type": "auto_trade",
+                "type_label": _TASK_TYPE_LABELS["auto_trade"],
+                "id": bid,
+                "name": f"自动交易 · {bname}",
+                "status": "running",
+                "status_label": "交易中",
+                "percent": 0.0,
+                "placed": bought,
+                "total": 0,
+                "rate": 0.0,
+                "eta_seconds": 0,
+                "size_x": 0,
+                "size_y": 0,
+                "size_z": 0,
+                "bots": [{"bot_id": bid, "bot_name": bname, "state": "running"}],
+                "bot_name": bname,
+                "total_bought": bought,
+                "total_dropped": dropped,
+                "error_message": "",
+                "pause_reason": None,
+                "warehouse_id": "",
+                "current_state": "",
+                "loop_count": 0,
+                "items_scanned": 0,
+                "updated_at": sort_iso,
+                "finished_at": "",
+                "sort_ts": sort_ts,
+            }
+            row["progress_text"] = _format_task_summary("auto_trade", row)
+            out.append(row)
+        except Exception:
+            continue
+    return out
+
+
+def _collect_unified_tasks(db: Session, per_type_limit: int = 30) -> list[dict]:
+    """统一聚合 6 类任务（地图画 / 投影建造 / 仓库扫描 / 物流 / 自动交易 / 手动工作）。
+
+    严格只读 + 批量预取（无 N+1）+ 全防御式（单表异常不影响其他类型）。
+    """
+    all_tasks: list[dict] = []
+
+    # 预取 Bot 名称映射（单表轻量）
+    bot_name_map: dict[str, str] = {}
+    manual_bots: list[MccBotModel] = []
+    try:
+        bots = db.query(MccBotModel).all()
+        for b in bots:
+            if b.bot_id:
+                bot_name_map[str(b.bot_id)] = str(b.name or b.bot_id)
+                if getattr(b, "manual_working", False):
+                    manual_bots.append(b)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # 1) 地图画建造（MapArtTask）
+    try:
+        ma_rows = (
+            db.query(MapArtTask)
+            .order_by(func.coalesce(MapArtTask.updated_at, MapArtTask.created_at).desc())
+            .limit(per_type_limit)
+            .all()
+        )
+        ma_assign_map: dict[str, list[dict]] = {}
+        if ma_rows:
+            ma_ids = [t.task_id for t in ma_rows]
+            for a in (
+                db.query(MapArtBotAssignment)
+                .filter(MapArtBotAssignment.task_id.in_(ma_ids))
+                .order_by(MapArtBotAssignment.id)
+                .all()
+            ):
+                ma_assign_map.setdefault(a.task_id, []).append(
+                    {
+                        "bot_id": str(a.bot_id or ""),
+                        "bot_name": str(a.bot_name or bot_name_map.get(a.bot_id, "") or a.bot_id or ""),
+                        "state": str(a.state or ""),
+                    }
+                )
+        for t in ma_rows:
+            lp = _live_progress(t.task_id) if str(t.status or "").lower() == "running" else {}
+            placed, total = _live_placed_total(lp, t)
+            rate = _live_rate(lp)
+            eta = _eta_seconds_with_live(lp, placed, total, rate)
+            bots_list = ma_assign_map.get(t.task_id, [])
+            bname = _first_bot_name_for_task(db, t.task_id, lp) if lp else (
+                bots_list[0]["bot_name"] if bots_list else ""
+            )
+            status_val = str(t.status or "draft").lower()
+            sort_iso, sort_ts = _pick_sort_time(
+                status_val,
+                started_at=t.started_at,
+                updated_at=t.updated_at,
+                finished_at=t.completed_at,
+                created_at=t.created_at,
+            )
+            row = {
+                "type": "map_art",
+                "type_label": _TASK_TYPE_LABELS["map_art"],
+                "id": str(t.task_id or ""),
+                "name": str(t.name or t.task_id or "未命名地图画"),
+                "status": status_val,
+                "status_label": _UNIFIED_STATUS_LABELS.get(status_val, status_val),
+                "percent": _percent(placed, total),
+                "placed": placed,
+                "total": total,
+                "rate": rate,
+                "eta_seconds": eta,
+                "size_x": _as_int(t.projection_size_x),
+                "size_y": 0,
+                "size_z": _as_int(t.projection_size_z),
+                "bots": bots_list,
+                "bot_name": bname,
+                "error_message": str(getattr(t, "error_message", "") or ""),
+                "pause_reason": getattr(t, "pause_reason", None),
+                "warehouse_id": "",
+                "current_state": "",
+                "loop_count": 0,
+                "items_scanned": 0,
+                "total_bought": 0,
+                "total_dropped": 0,
+                "updated_at": sort_iso,
+                "finished_at": _iso(t.completed_at),
+                "sort_ts": sort_ts,
+            }
+            row["progress_text"] = _format_task_summary("map_art", row)
+            all_tasks.append(row)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # 2) 投影建造 2.0（ProjectionBuildTask）
+    try:
+        pb_rows = (
+            db.query(ProjectionBuildTask)
+            .order_by(func.coalesce(ProjectionBuildTask.updated_at, ProjectionBuildTask.created_at).desc())
+            .limit(per_type_limit)
+            .all()
+        )
+        for t in pb_rows:
+            status_val = str(t.status or "draft").lower()
+            placed = _as_int(t.placed_blocks, 0)
+            total = _as_int(t.total_blocks, 0)
+            bid = str(t.bot_id or "")
+            bname = bot_name_map.get(bid, bid) if bid else ""
+            sort_iso, sort_ts = _pick_sort_time(
+                status_val,
+                started_at=t.started_at,
+                updated_at=t.updated_at,
+                finished_at=t.completed_at,
+                created_at=t.created_at,
+            )
+            row = {
+                "type": "projection",
+                "type_label": _TASK_TYPE_LABELS["projection"],
+                "id": str(t.task_id or ""),
+                "name": str(t.name or t.task_id or "未命名投影建造"),
+                "status": status_val,
+                "status_label": _UNIFIED_STATUS_LABELS.get(status_val, status_val),
+                "percent": _percent(placed, total),
+                "placed": placed,
+                "total": total,
+                "rate": 0.0,
+                "eta_seconds": 0,
+                "size_x": _as_int(t.size_x),
+                "size_y": _as_int(t.size_y),
+                "size_z": _as_int(t.size_z),
+                "bots": [{"bot_id": bid, "bot_name": bname, "state": status_val}] if bid else [],
+                "bot_name": bname,
+                "error_message": str(t.error_message or ""),
+                "pause_reason": None,
+                "warehouse_id": "",
+                "current_state": "",
+                "loop_count": 0,
+                "items_scanned": 0,
+                "total_bought": 0,
+                "total_dropped": 0,
+                "updated_at": sort_iso,
+                "finished_at": _iso(t.completed_at),
+                "sort_ts": sort_ts,
+            }
+            row["progress_text"] = _format_task_summary("projection", row)
+            all_tasks.append(row)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # 3) 仓库扫描队列（ScanQueueModel）
+    try:
+        sc_rows = (
+            db.query(ScanQueueModel)
+            .order_by(
+                func.coalesce(ScanQueueModel.finished_at, ScanQueueModel.started_at, ScanQueueModel.created_at).desc()
+            )
+            .limit(per_type_limit)
+            .all()
+        )
+        wh_names: dict[str, str] = {}
+        if sc_rows:
+            wh_ids = {s.warehouse_id for s in sc_rows if s.warehouse_id}
+            if wh_ids:
+                for w in (
+                    db.query(WarehouseModel)
+                    .filter(WarehouseModel.warehouse_id.in_(wh_ids))
+                    .all()
+                ):
+                    wh_names[str(w.warehouse_id)] = str(w.name or w.warehouse_id)
+        for s in sc_rows:
+            status_val = str(s.status or "pending").lower()
+            bid = str(s.bot_id or "")
+            bname = bot_name_map.get(bid, bid) if bid else ""
+            wid = str(s.warehouse_id or "")
+            wname = wh_names.get(wid, wid) if wid else "未知仓库"
+            placed = _as_int(s.scanned_containers, 0)
+            total = _as_int(s.total_containers, 0)
+            # ScanQueueModel.progress 约定为 0.0~1.0，兼容异常值 >1 的情况
+            raw_prog = _as_float(s.progress, 0.0)
+            pct = round(raw_prog * 100.0 if raw_prog <= 1.0 else raw_prog, 1)
+            if total > 0 and pct <= 0.0 and placed > 0:
+                pct = _percent(placed, total)
+            sort_iso, sort_ts = _pick_sort_time(
+                status_val,
+                started_at=s.started_at,
+                finished_at=s.finished_at,
+                created_at=s.created_at,
+            )
+            row = {
+                "type": "scan",
+                "type_label": _TASK_TYPE_LABELS["scan"],
+                "id": str(s.queue_id or ""),
+                "name": f"扫描 · {wname}",
+                "status": status_val,
+                "status_label": _UNIFIED_STATUS_LABELS.get(status_val, status_val),
+                "percent": max(0.0, min(100.0, pct)),
+                "placed": placed,
+                "total": total,
+                "rate": 0.0,
+                "eta_seconds": 0,
+                "size_x": 0,
+                "size_y": 0,
+                "size_z": 0,
+                "bots": [{"bot_id": bid, "bot_name": bname, "state": status_val}] if bid else [],
+                "bot_name": bname,
+                "error_message": str(s.error or ""),
+                "pause_reason": None,
+                "warehouse_id": wid,
+                "current_state": "",
+                "loop_count": 0,
+                "items_scanned": _as_int(s.items_scanned, 0),
+                "total_bought": 0,
+                "total_dropped": 0,
+                "updated_at": sort_iso,
+                "finished_at": _iso(s.finished_at),
+                "sort_ts": sort_ts,
+            }
+            row["progress_text"] = _format_task_summary("scan", row)
+            all_tasks.append(row)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # 4) 物流任务运行记录（LogisticsTaskRunModel）
+    try:
+        lg_rows = (
+            db.query(LogisticsTaskRunModel)
+            .order_by(
+                func.coalesce(LogisticsTaskRunModel.finished_at, LogisticsTaskRunModel.started_at).desc()
+            )
+            .limit(per_type_limit)
+            .all()
+        )
+        tpl_names: dict[str, str] = {}
+        if lg_rows:
+            tpl_ids = {r.template_id for r in lg_rows if r.template_id}
+            if tpl_ids:
+                for tpl in (
+                    db.query(LogisticsTaskTemplateModel)
+                    .filter(LogisticsTaskTemplateModel.template_id.in_(tpl_ids))
+                    .all()
+                ):
+                    tpl_names[str(tpl.template_id)] = str(tpl.name or tpl.template_id)
+        for r in lg_rows:
+            status_val = str(r.status or "pending").lower()
+            bid = str(r.bot_id or "")
+            bname = bot_name_map.get(bid, bid) if bid else ""
+            raw_prog = _as_float(r.progress, 0.0)
+            pct = round(raw_prog * 100.0 if raw_prog <= 1.0 else raw_prog, 1)
+            sort_iso, sort_ts = _pick_sort_time(
+                status_val,
+                started_at=r.started_at,
+                finished_at=r.finished_at,
+            )
+            row = {
+                "type": "logistics",
+                "type_label": _TASK_TYPE_LABELS["logistics"],
+                "id": str(r.run_id or ""),
+                "name": tpl_names.get(str(r.template_id or ""), "") or "未命名物流任务",
+                "status": status_val,
+                "status_label": _UNIFIED_STATUS_LABELS.get(status_val, status_val),
+                "percent": max(0.0, min(100.0, pct)),
+                "placed": 0,
+                "total": 0,
+                "rate": 0.0,
+                "eta_seconds": 0,
+                "size_x": 0,
+                "size_y": 0,
+                "size_z": 0,
+                "bots": [{"bot_id": bid, "bot_name": bname, "state": str(r.current_state or "")}] if bid else [],
+                "bot_name": bname,
+                "error_message": str(r.error_message or ""),
+                "pause_reason": None,
+                "warehouse_id": "",
+                "current_state": str(r.current_state or ""),
+                "loop_count": _as_int(r.loop_count, 0),
+                "items_scanned": 0,
+                "total_bought": 0,
+                "total_dropped": 0,
+                "updated_at": sort_iso,
+                "finished_at": _iso(r.finished_at),
+                "sort_ts": sort_ts,
+            }
+            row["progress_text"] = _format_task_summary("logistics", row)
+            all_tasks.append(row)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # 5) 村民自动交易运行中 Bot（纯内存）
+    all_tasks.extend(_collect_auto_trade_tasks(bot_name_map))
+
+    # 6) 手动标记「工作中」的 Bot
+    for b in manual_bots:
+        bid = str(b.bot_id or "")
+        bname = bot_name_map.get(bid, bid)
+        work_name = str(getattr(b, "manual_task_name", "") or "").strip() or "手动工作"
+        sort_iso, sort_ts = _pick_sort_time("running", updated_at=b.last_seen, created_at=b.created_at)
+        row = {
+            "type": "manual",
+            "type_label": _TASK_TYPE_LABELS["manual"],
+            "id": f"manual:{bid}",
+            "name": work_name,
+            "status": "running",
+            "status_label": "工作中",
+            "percent": 0.0,
+            "placed": 0,
+            "total": 0,
+            "rate": 0.0,
+            "eta_seconds": 0,
+            "size_x": 0,
+            "size_y": 0,
+            "size_z": 0,
+            "bots": [{"bot_id": bid, "bot_name": bname, "state": "manual"}],
+            "bot_name": bname,
+            "error_message": "",
+            "pause_reason": None,
+            "warehouse_id": "",
+            "current_state": "",
+            "loop_count": 0,
+            "items_scanned": 0,
+            "total_bought": 0,
+            "total_dropped": 0,
+            "updated_at": sort_iso,
+            "finished_at": "",
+            "sort_ts": sort_ts,
+        }
+        row["progress_text"] = _format_task_summary("manual", row)
+        all_tasks.append(row)
+
+    # 统一排序：运行中 > 暂停/排队 > 已完成/失败/停止 > 草稿；同级按活跃/完成时间倒序
+    all_tasks.sort(key=lambda r: (_task_status_priority(r["status"]), -_as_float(r.get("sort_ts"), 0.0)))
+    return all_tasks
+
+
+def _unified_task_to_hero(task: dict) -> dict:
+    """将统一任务字典转换为 /home/summary 的 current_task 结构（完全向后兼容）。"""
+    return {
+        "task_id": task.get("id", ""),
+        "name": task.get("name", ""),
+        "status": task.get("status", ""),
+        "percent": _as_float(task.get("percent"), 0.0),
+        "placed": _as_int(task.get("placed"), 0),
+        "total": _as_int(task.get("total"), 0),
+        "rate": _as_float(task.get("rate"), 0.0),
+        "eta_seconds": _as_int(task.get("eta_seconds"), 0),
+        "size_x": _as_int(task.get("size_x"), 0),
+        "size_z": _as_int(task.get("size_z"), 0),
+        "bot_name": task.get("bot_name", ""),
+        # 尾部追加字段（旧版 APK 忽略未知键，新版用于全类型 Hero 卡渲染与直达跳转）
+        "task_type": task.get("type", "map_art"),
+        "type_label": task.get("type_label", _TASK_TYPE_LABELS.get(task.get("type", ""), "任务")),
+        "status_label": task.get("status_label", ""),
+        "size_y": _as_int(task.get("size_y"), 0),
+        "progress_text": task.get("progress_text", ""),
+        "updated_at": task.get("updated_at", ""),
+        "finished_at": task.get("finished_at", ""),
+        "warehouse_id": task.get("warehouse_id", ""),
+        "error_message": task.get("error_message", ""),
+    }
+
+
+def _pick_current_unified_task(tasks: list[dict]) -> Optional[dict]:
+    """选取主页 Hero 主卡任务：
+    1. 有 running 任务 → 取最新运行中的一条；
+    2. 无 running → 在已完成/已暂停/排队/失败/已停止任务中，按业务时间倒序取最新一条
+       （修复旧实现排除 completed 导致始终卡在历史失败任务的 bug）；
+    3. 只有草稿 → 返回最新一条草稿。
+    """
+    if not tasks:
+        return None
+    running = [t for t in tasks if _task_status_bucket(t.get("status", "")) == "running"]
+    if running:
+        running.sort(key=lambda r: -_as_float(r.get("sort_ts"), 0.0))
+        return running[0]
+    non_draft = [t for t in tasks if _task_status_bucket(t.get("status", "")) != "draft"]
+    if non_draft:
+        non_draft.sort(key=lambda r: -_as_float(r.get("sort_ts"), 0.0))
+        return non_draft[0]
+    return tasks[0]
+
+
+def _home_quick(db: Session, tasks: Optional[list[dict]] = None) -> dict:
+    task_list = tasks if tasks is not None else []
+    map_art_running = sum(
+        1 for t in task_list
+        if t.get("type") == "map_art" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    if tasks is None:
+        map_art_running = _scalar_int(
+            db,
+            db.query(func.count(MapArtTask.task_id)).filter(MapArtTask.status == "running"),
+        )
+    projection_running = sum(
+        1 for t in task_list
+        if t.get("type") == "projection" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    scan_running = sum(
+        1 for t in task_list
+        if t.get("type") == "scan" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    logistics_running = sum(
+        1 for t in task_list
+        if t.get("type") == "logistics" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    auto_trade_running = sum(
+        1 for t in task_list
+        if t.get("type") == "auto_trade" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    manual_running = sum(
+        1 for t in task_list
+        if t.get("type") == "manual" and _task_status_bucket(t.get("status", "")) == "running"
+    )
+    total_running = (
+        map_art_running
+        + projection_running
+        + scan_running
+        + logistics_running
+        + auto_trade_running
+        + manual_running
+    )
     return {
         "mf_bots": _instance_counts(db, "mineflayer"),
         "mcc_instances": _instance_counts(db, "mcc"),
@@ -464,10 +1113,14 @@ def _home_quick(db: Session) -> dict:
                 DispatchTaskQueue.status == "queued"
             ),
         ),
-        "map_art_running": _scalar_int(
-            db,
-            db.query(func.count(MapArtTask.task_id)).filter(MapArtTask.status == "running"),
-        ),
+        "map_art_running": map_art_running,
+        # 尾部追加跨类型运行计数
+        "projection_running": projection_running,
+        "scan_running": scan_running,
+        "logistics_running": logistics_running,
+        "auto_trade_running": auto_trade_running,
+        "manual_running": manual_running,
+        "total_running": total_running,
     }
 
 
@@ -496,127 +1149,90 @@ def _first_bot_name_for_task(db: Session, task_id: str, lp: dict) -> str:
 
 
 def _pick_current_map_art_task(db: Session) -> Optional[MapArtTask]:
-    """current_task 选取：优先 status==running 的最近 updated 一条；否则最近一条非 completed 的。"""
+    """保留供单测与兼容引用：优先 running；否则按活跃/完成时间取最新一条（包含 completed）。"""
     try:
-        order = (func.coalesce(MapArtTask.updated_at, MapArtTask.created_at).desc(),)
+        order = (
+            func.coalesce(MapArtTask.completed_at, MapArtTask.updated_at, MapArtTask.created_at).desc(),
+        )
         task = (
             db.query(MapArtTask)
             .filter(MapArtTask.status == "running")
-            .order_by(*order)
+            .order_by(func.coalesce(MapArtTask.updated_at, MapArtTask.created_at).desc())
             .first()
         )
         if task is not None:
             return task
-        return (
-            db.query(MapArtTask)
-            .filter(MapArtTask.status != "completed")
-            .order_by(*order)
-            .first()
-        )
+        return db.query(MapArtTask).order_by(*order).first()
     except Exception:
         return None
 
 
-def _current_task_payload(db: Session) -> Optional[dict]:
-    task = _pick_current_map_art_task(db)
-    if task is None:
-        return None
-    try:
-        lp = _live_progress(task.task_id)
-        placed, total = _live_placed_total(lp, task)
-        rate = _live_rate(lp)
-        return {
-            "task_id": task.task_id,
-            "name": task.name or "",
-            "status": task.status or "",
-            "percent": _percent(placed, total),
-            "placed": placed,
-            "total": total,
-            "rate": rate,
-            "eta_seconds": _eta_seconds_with_live(lp, placed, total, rate),
-            "size_x": _as_int(task.projection_size_x),
-            "size_z": _as_int(task.projection_size_z),
-            "bot_name": _first_bot_name_for_task(db, task.task_id, lp),
-        }
-    except Exception:
-        # 任何字段异常都不让主页 500：退回只有标识的骨架
-        return {
-            "task_id": getattr(task, "task_id", ""),
-            "name": getattr(task, "name", "") or "",
-            "status": getattr(task, "status", "") or "",
-            "percent": 0.0,
-            "placed": 0,
-            "total": 0,
-            "rate": 0.0,
-            "eta_seconds": 0,
-            "size_x": 0,
-            "size_z": 0,
-            "bot_name": "",
-        }
+def _current_task_payload(db: Session, tasks: Optional[list[dict]] = None) -> Optional[dict]:
+    if tasks is not None:
+        picked = _pick_current_unified_task(tasks)
+        return _unified_task_to_hero(picked) if picked is not None else None
+    unified = _collect_unified_tasks(db, per_type_limit=15)
+    picked = _pick_current_unified_task(unified)
+    return _unified_task_to_hero(picked) if picked is not None else None
 
 
-def _activity_text(name: str, status: str, bot_name: str) -> str:
-    """用任务 name/status 拼一条最近动态文案（无专用日志表时的回退）。"""
+def _activity_text(name: str, status: str, bot_name: str, task_type: str = "map_art") -> str:
+    """用任务类型 / name / status 拼一条最近动态文案。"""
     status = (status or "").lower()
     prefix = f"{bot_name} " if bot_name else ""
-    if status == "running":
-        return f"{prefix}开始「{name}」地图画建造"
-    if status == "completed":
-        return f"「{name}」地图画建造完成"
+    label = _TASK_TYPE_LABELS.get(task_type, "任务")
+    if task_type == "scan":
+        # scan 的 name 已经带「扫描 · 仓库名」前缀，避免重复
+        title = name if name.startswith("扫描") else f"「{name}」仓库扫描"
+    elif task_type == "auto_trade":
+        return f"{prefix}{name}运行中"
+    elif task_type == "manual":
+        return f"{prefix}手动工作：{name}"
+    else:
+        title = f"「{name}」{label}"
+
+    if status in ("running", "scanning"):
+        return f"{prefix}正在执行{title}"
+    if status in ("completed", "finished"):
+        return f"{title}已完成"
     if status == "failed":
-        return f"「{name}」地图画建造失败"
-    if status == "cancelled":
-        return f"「{name}」地图画建造已取消"
+        return f"{title}失败"
+    if status in ("cancelled", "canceled"):
+        return f"{title}已取消"
+    if status == "stopped":
+        return f"{title}已停止"
     if status == "paused":
-        return f"「{name}」地图画建造已暂停"
-    if status == "pending":
-        return f"「{name}」地图画建造排队中"
+        return f"{title}已暂停"
+    if status in ("pending", "queued"):
+        return f"{title}排队中"
     if status == "draft":
-        return f"「{name}」地图画已创建"
-    return f"「{name}」地图画状态：{status or '未知'}"
+        return f"{title}已创建"
+    return f"{title}状态：{status or '未知'}"
 
 
-def _recent_activity(db: Session) -> list[dict]:
-    """最近 10 条动态：用最近的 MapArtTask updated_at + name/status 拼。"""
-    try:
-        tasks = (
-            db.query(MapArtTask)
-            .order_by(func.coalesce(MapArtTask.updated_at, MapArtTask.created_at).desc())
-            .limit(10)
-            .all()
-        )
-    except Exception:
+def _recent_activity(db: Session, tasks: Optional[list[dict]] = None) -> list[dict]:
+    """最近 10 条跨类型动态（按活跃/完成时间倒序）。"""
+    source = tasks if tasks is not None else _collect_unified_tasks(db, per_type_limit=15)
+    if not source:
         return []
-    if not tasks:
-        return []
-
-    # 批量取每个任务第一个 bot_name（一次性查询，避免 N+1）
-    bot_names: dict[str, str] = {}
-    try:
-        ids = [t.task_id for t in tasks]
-        rows = (
-            db.query(MapArtBotAssignment)
-            .filter(MapArtBotAssignment.task_id.in_(ids))
-            .order_by(MapArtBotAssignment.id)
-            .all()
-        )
-        for row in rows:
-            bot_names.setdefault(row.task_id, row.bot_name or row.bot_id or "")
-    except Exception:
-        bot_names = {}
-
+    ordered = sorted(source, key=lambda r: -_as_float(r.get("sort_ts"), 0.0))[:10]
     out: list[dict] = []
-    for t in tasks:
+    for t in ordered:
         try:
+            task_type = str(t.get("type") or "map_art")
             out.append(
                 {
-                    "kind": "map_art",
+                    "kind": task_type,
                     "text": _activity_text(
-                        t.name or t.task_id or "",
-                        t.status or "",
-                        bot_names.get(t.task_id, ""),
+                        str(t.get("name") or t.get("id") or ""),
+                        str(t.get("status") or ""),
+                        str(t.get("bot_name") or ""),
+                        task_type,
                     ),
-                    "time": _iso(t.updated_at or t.created_at),
+                    "time": str(t.get("updated_at") or ""),
+                    # 尾部追加：供 App 点击活动直接跳详情
+                    "target_id": str(t.get("warehouse_id") if task_type == "scan" and t.get("warehouse_id") else (t.get("id") or "")),
+                    "status": str(t.get("status") or ""),
                 }
             )
         except Exception:
@@ -626,14 +1242,27 @@ def _recent_activity(db: Session) -> list[dict]:
 
 @router.get("/home/summary")
 def get_home_summary(db: Session = Depends(get_db), _user=Depends(require_admin)):
-    """主页一屏：stats + current_task + quick + recent_activity（全部防御式）。"""
+    """主页一屏：stats + current_task（全类型统一选取）+ active_tasks + quick + recent_activity。"""
     try:
+        unified_tasks = _collect_unified_tasks(db, per_type_limit=20)
+        current_task = _current_task_payload(db, unified_tasks)
+        active_tasks = [
+            _unified_task_to_hero(t)
+            for t in unified_tasks
+            if _task_status_bucket(t.get("status", "")) == "running"
+        ][:6]
+        paused_or_queued = sum(
+            1 for t in unified_tasks
+            if _task_status_bucket(t.get("status", "")) in ("paused", "queued")
+        )
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "stats": _home_stats(db),
-            "current_task": _current_task_payload(db),
-            "quick": _home_quick(db),
-            "recent_activity": _recent_activity(db),
+            "current_task": current_task,
+            "active_tasks": active_tasks,
+            "paused_or_queued_count": paused_or_queued,
+            "quick": _home_quick(db, unified_tasks),
+            "recent_activity": _recent_activity(db, unified_tasks),
         }
     except Exception as exc:  # 兜底：空库 / 缺表也绝不 500
         logger.debug("home summary fallback: %s", exc)
@@ -647,14 +1276,72 @@ def get_home_summary(db: Session = Depends(get_db), _user=Depends(require_admin)
                 "total_items": 0,
             },
             "current_task": None,
+            "active_tasks": [],
+            "paused_or_queued_count": 0,
             "quick": {
                 "mf_bots": {"online": 0, "total": 0},
                 "mcc_instances": {"online": 0, "total": 0},
                 "dispatch_queue": 0,
                 "map_art_running": 0,
+                "projection_running": 0,
+                "scan_running": 0,
+                "logistics_running": 0,
+                "auto_trade_running": 0,
+                "manual_running": 0,
+                "total_running": 0,
             },
             "recent_activity": [],
         }
+
+
+@router.get("/tasks/overview")
+def get_app_tasks_overview(
+    task_type: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 80,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """App 统一任务中心只读聚合接口：地图画 + 投影建造 + 仓库扫描 + 物流 + 自动交易 + 手动工作。"""
+    try:
+        limit_n = max(1, min(200, int(limit)))
+    except Exception:
+        limit_n = 80
+    try:
+        tasks = _collect_unified_tasks(db, per_type_limit=40)
+    except Exception as exc:
+        logger.debug("app tasks overview fallback: %s", exc)
+        tasks = []
+
+    by_type: dict[str, int] = {}
+    stats = {"total": len(tasks), "running": 0, "paused": 0, "queued": 0, "completed": 0, "failed": 0, "by_type": by_type}
+    for t in tasks:
+        tp = str(t.get("type") or "")
+        by_type[tp] = by_type.get(tp, 0) + 1
+        bucket = _task_status_bucket(t.get("status", ""))
+        if bucket in stats:
+            stats[bucket] += 1
+
+    filtered = tasks
+    if task_type and task_type.strip().lower() not in ("", "all"):
+        want_type = task_type.strip().lower()
+        filtered = [t for t in filtered if str(t.get("type") or "").lower() == want_type]
+    if status and status.strip().lower() not in ("", "all"):
+        want_status = status.strip().lower()
+        filtered = [t for t in filtered if _task_status_bucket(t.get("status", "")) == want_status]
+
+    # 对外输出剔除内部排序辅助字段 sort_ts，保持契约简洁
+    public_tasks = []
+    for t in filtered[:limit_n]:
+        item = {k: v for k, v in t.items() if k != "sort_ts"}
+        public_tasks.append(item)
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "stats": stats,
+        "tasks": public_tasks,
+        "total": len(filtered),
+    }
 
 
 # ──────────────────────────────────────────────
@@ -2333,6 +3020,44 @@ def _revision_auto_trade_part() -> str:
         return ""
 
 
+def _revision_logistics_part(db: Session) -> str:
+    """物流任务运行表轻量签名（数量 + 最近 started_at/finished_at + 状态分布）。"""
+    try:
+        cnt, max_start, max_fin = db.query(
+            func.count(LogisticsTaskRunModel.run_id),
+            func.max(LogisticsTaskRunModel.started_at),
+            func.max(LogisticsTaskRunModel.finished_at),
+        ).one()
+        active_cnt = db.query(func.count(LogisticsTaskRunModel.run_id)).filter(
+            LogisticsTaskRunModel.status.in_(["running", "paused", "pending"])
+        ).scalar()
+        return f"{int(cnt or 0)}|{int(active_cnt or 0)}|{_revision_ts_text(max_start)}|{_revision_ts_text(max_fin)}"
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
+def _revision_manual_part(db: Session) -> str:
+    """手动标记「工作中」的 Bot 轻量签名。"""
+    try:
+        rows = (
+            db.query(MccBotModel.bot_id, MccBotModel.manual_task_name)
+            .filter(MccBotModel.manual_working.is_(True))
+            .order_by(MccBotModel.bot_id.asc())
+            .all()
+        )
+        return ";".join(f"{r[0]}:{r[1] or ''}" for r in rows)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
 def _app_revision_parts(db: Session) -> dict:
     """组装 /api/app/revision 的 parts（每个 part 都是便宜聚合的标量串）。"""
     snapshot = _revision_max_count(db, BotStatusSnapshot)
@@ -2363,12 +3088,19 @@ def _app_revision_parts(db: Session) -> dict:
     projection_build = _revision_max_count(db, ProjectionBuildTask)
     warehouse_part = _revision_warehouse_part(db)
     auto_trade = _revision_auto_trade_part()
+    logistics_part = _revision_logistics_part(db)
+    manual_part = _revision_manual_part(db)
+    all_tasks = (
+        f"ma={map_art_task};ts={tracker_sum};pb={projection_build};"
+        f"wh={warehouse_part};lg={logistics_part};at={auto_trade};mn={manual_part}"
+    )
 
     return {
         "home": (
             f"snapshot={snapshot};instances={inst_mf}+{inst_mcc};"
             f"map_art={map_art_task};queue={queued};mcc_bots={mcc_bots};"
-            f"warehouse={warehouse}"
+            f"warehouse={warehouse};pb={projection_build};sc={warehouse_part};"
+            f"lg={logistics_part};at={auto_trade};mn={manual_part}"
         ),
         "mf_bots": f"snapshot={snapshot};instances={inst_mf}",
         "mcc_instances": f"snapshot={snapshot};instances={inst_mcc}",
@@ -2377,6 +3109,7 @@ def _app_revision_parts(db: Session) -> dict:
         "projection_build": projection_build,
         "warehouse": warehouse_part,
         "auto_trade": auto_trade,
+        "all_tasks": all_tasks,
     }
 
 
@@ -2404,6 +3137,7 @@ def get_app_revision(db: Session = Depends(get_db), _user=Depends(require_admin)
             "projection_build": "",
             "warehouse": "",
             "auto_trade": "",
+            "all_tasks": "",
         }
         revision = hashlib.sha1(
             json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")

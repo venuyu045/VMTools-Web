@@ -184,7 +184,10 @@ def test_home_summary_empty_db_200(env):
     r = env.client.get(f"{API}/home/summary")
     assert r.status_code == 200
     d = r.json()
-    assert set(d) == {"generated_at", "stats", "current_task", "quick", "recent_activity"}
+    assert {
+        "generated_at", "stats", "current_task", "active_tasks",
+        "paused_or_queued_count", "quick", "recent_activity",
+    }.issubset(set(d))
     assert d["stats"] == {
         "online_bots": 0,
         "total_bots": 0,
@@ -193,12 +196,13 @@ def test_home_summary_empty_db_200(env):
         "total_items": 0,
     }
     assert d["current_task"] is None
-    assert d["quick"] == {
-        "mf_bots": {"online": 0, "total": 0},
-        "mcc_instances": {"online": 0, "total": 0},
-        "dispatch_queue": 0,
-        "map_art_running": 0,
-    }
+    assert d["active_tasks"] == []
+    assert d["paused_or_queued_count"] == 0
+    assert d["quick"]["mf_bots"] == {"online": 0, "total": 0}
+    assert d["quick"]["mcc_instances"] == {"online": 0, "total": 0}
+    assert d["quick"]["dispatch_queue"] == 0
+    assert d["quick"]["map_art_running"] == 0
+    assert d["quick"]["total_running"] == 0
     assert d["recent_activity"] == []
     assert isinstance(d["generated_at"], str) and d["generated_at"]
 
@@ -254,20 +258,24 @@ def test_home_summary_with_data_200_shape(env):
     assert ct["placed"] == 466691 and ct["total"] == 737452
     assert ct["size_x"] == 1052 and ct["size_z"] == 701
     assert ct["bot_name"] == "mf-001"
-    assert set(ct) == {
+    assert {
         "task_id", "name", "status", "percent", "placed", "total",
         "rate", "eta_seconds", "size_x", "size_z", "bot_name",
-    }
+        "task_type", "type_label", "status_label", "progress_text",
+    }.issubset(set(ct))
+    assert ct["task_type"] == "map_art"
 
     assert d["quick"]["mf_bots"] == {"online": 2, "total": 4}
     assert d["quick"]["mcc_instances"] == {"online": 1, "total": 1}
     assert d["quick"]["dispatch_queue"] == 3
     assert d["quick"]["map_art_running"] == 1
+    assert d["quick"]["total_running"] == 1
 
     assert len(d["recent_activity"]) == 1
     act = d["recent_activity"][0]
-    assert set(act) == {"kind", "text", "time"}
+    assert {"kind", "text", "time", "target_id", "status"}.issubset(set(act))
     assert act["kind"] == "map_art"
+    assert act["target_id"] == "task-run"
     assert "老王白丝" in act["text"]
     assert act["time"]
 
@@ -304,15 +312,26 @@ def test_home_summary_current_task_priority(env):
     d = env.client.get(f"{API}/home/summary").json()
     assert d["current_task"]["task_id"] == "newer-pending"
 
-    # 全部 completed：current_task → null
+    # 全部 completed：取上一个最近完成的任务（2026-12-24 修复：不再排除 completed 导致卡在历史失败任务）
     db = env.db()
     try:
-        db.query(MapArtTask).update({"status": "completed"})
+        db.query(MapArtTask).filter(MapArtTask.task_id == "older-run").update({
+            "status": "completed",
+            "completed_at": datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc),
+            "updated_at": datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc),
+        })
+        db.query(MapArtTask).filter(MapArtTask.task_id == "newer-pending").update({
+            "status": "completed",
+            "completed_at": datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc),
+            "updated_at": datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc),
+        })
         db.commit()
     finally:
         db.close()
     d = env.client.get(f"{API}/home/summary").json()
-    assert d["current_task"] is None
+    assert d["current_task"] is not None
+    assert d["current_task"]["task_id"] == "newer-pending"
+    assert d["current_task"]["status"] == "completed"
 
 
 def test_home_summary_uses_live_progress(env, monkeypatch):

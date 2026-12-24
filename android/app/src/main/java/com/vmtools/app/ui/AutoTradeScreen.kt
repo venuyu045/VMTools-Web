@@ -196,7 +196,7 @@ fun AutoTradeScreen(
     }
 
     // v0.5.0：接 /api/app/revision 的 auto_trade part，版本变才 reload（退后台自动停）。
-    ContentRevisionEffect(session) { reload += 1 }
+    ContentRevisionEffect(session, part = "auto_trade") { if (!formDirty) reload += 1 }
 
     Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding()) {
         Column(

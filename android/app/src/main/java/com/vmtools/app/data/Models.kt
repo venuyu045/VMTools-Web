@@ -79,6 +79,29 @@ fun parseUserInfo(o: JSONObject): UserInfo = UserInfo(
     lastSeenAt = o.strOrNull("last_seen_at"),
 )
 
+/* ───────────────────────── 数据版本号 /api/app/revision ───────────────────────── */
+
+data class AppRevisionSnapshot(
+    val revision: String = "",
+    val parts: Map<String, String> = emptyMap(),
+)
+
+fun parseAppRevision(o: JSONObject): AppRevisionSnapshot {
+    val partsObj = o.optJSONObject("parts")
+    val map = HashMap<String, String>()
+    if (partsObj != null) {
+        val keys = partsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = partsObj.opt(k)
+            if (v != null && v != JSONObject.NULL) {
+                map[k] = v.toString()
+            }
+        }
+    }
+    return AppRevisionSnapshot(revision = o.str("revision"), parts = map)
+}
+
 /* ───────────────────────── 主页 /api/app/home/summary ───────────────────────── */
 
 data class HomeStats(
@@ -101,6 +124,16 @@ data class HomeCurrentTask(
     val sizeX: Int = 0,
     val sizeZ: Int = 0,
     val botName: String = "",
+    // v0.6.0 跨任务类型支持（全部带默认值，兼容旧缓存）
+    val taskType: String = "map_art",
+    val typeLabel: String = "地图画",
+    val statusLabel: String = "",
+    val sizeY: Int = 0,
+    val progressText: String = "",
+    val updatedAt: String = "",
+    val finishedAt: String = "",
+    val warehouseId: String = "",
+    val errorMessage: String = "",
 )
 
 data class HomeQuick(
@@ -110,20 +143,53 @@ data class HomeQuick(
     val mccTotal: Int = 0,
     val dispatchQueue: Int = 0,
     val mapArtRunning: Int = 0,
+    val projectionRunning: Int = 0,
+    val scanRunning: Int = 0,
+    val logisticsRunning: Int = 0,
+    val autoTradeRunning: Int = 0,
+    val manualRunning: Int = 0,
+    val totalRunning: Int = 0,
 )
 
 data class ActivityItem(
     val kind: String = "",
     val text: String = "",
     val time: String = "",
+    val targetId: String = "",
+    val status: String = "",
 )
 
 data class HomeSummary(
     val generatedAt: String = "",
     val stats: HomeStats = HomeStats(),
     val currentTask: HomeCurrentTask? = null,
+    val activeTasks: List<HomeCurrentTask> = emptyList(),
+    val pausedOrQueuedCount: Int = 0,
     val quick: HomeQuick = HomeQuick(),
     val recentActivity: List<ActivityItem> = emptyList(),
+)
+
+private fun parseHomeCurrentTask(it: JSONObject): HomeCurrentTask = HomeCurrentTask(
+    taskId = it.str("task_id"),
+    name = it.str("name"),
+    status = it.str("status"),
+    percent = it.num("percent"),
+    placed = it.lng("placed"),
+    total = it.lng("total"),
+    rate = it.num("rate"),
+    etaSeconds = it.lngOrNull("eta_seconds"),
+    sizeX = it.int("size_x"),
+    sizeZ = it.int("size_z"),
+    botName = it.str("bot_name"),
+    taskType = it.str("task_type", "map_art").ifBlank { "map_art" },
+    typeLabel = it.str("type_label"),
+    statusLabel = it.str("status_label"),
+    sizeY = it.int("size_y"),
+    progressText = it.str("progress_text"),
+    updatedAt = it.str("updated_at"),
+    finishedAt = it.str("finished_at"),
+    warehouseId = it.str("warehouse_id"),
+    errorMessage = it.str("error_message"),
 )
 
 fun parseHomeSummary(o: JSONObject): HomeSummary {
@@ -132,6 +198,13 @@ fun parseHomeSummary(o: JSONObject): HomeSummary {
     val qmf = q.obj("mf_bots")
     val qmcc = q.obj("mcc_instances")
     val ct = o.optJSONObject("current_task")?.takeIf { it.length() > 0 }
+    val mapArtRun = q.int("map_art_running")
+    val projRun = q.int("projection_running")
+    val scanRun = q.int("scan_running")
+    val logiRun = q.int("logistics_running")
+    val tradeRun = q.int("auto_trade_running")
+    val manualRun = q.int("manual_running")
+    val totalRun = q.int("total_running", mapArtRun + projRun + scanRun + logiRun + tradeRun + manualRun)
     return HomeSummary(
         generatedAt = o.str("generated_at"),
         stats = HomeStats(
@@ -141,32 +214,150 @@ fun parseHomeSummary(o: JSONObject): HomeSummary {
             warehouses = st.int("warehouses"),
             totalItems = st.lng("total_items"),
         ),
-        currentTask = ct?.let {
-            HomeCurrentTask(
-                taskId = it.str("task_id"),
-                name = it.str("name"),
-                status = it.str("status"),
-                percent = it.num("percent"),
-                placed = it.lng("placed"),
-                total = it.lng("total"),
-                rate = it.num("rate"),
-                etaSeconds = it.lngOrNull("eta_seconds"),
-                sizeX = it.int("size_x"),
-                sizeZ = it.int("size_z"),
-                botName = it.str("bot_name"),
-            )
-        },
+        currentTask = ct?.let(::parseHomeCurrentTask),
+        activeTasks = o.objList("active_tasks").map(::parseHomeCurrentTask),
+        pausedOrQueuedCount = o.int("paused_or_queued_count"),
         quick = HomeQuick(
             mfOnline = qmf.int("online"),
             mfTotal = qmf.int("total"),
             mccOnline = qmcc.int("online"),
             mccTotal = qmcc.int("total"),
             dispatchQueue = q.int("dispatch_queue"),
-            mapArtRunning = q.int("map_art_running"),
+            mapArtRunning = mapArtRun,
+            projectionRunning = projRun,
+            scanRunning = scanRun,
+            logisticsRunning = logiRun,
+            autoTradeRunning = tradeRun,
+            manualRunning = manualRun,
+            totalRunning = totalRun,
         ),
         recentActivity = o.objList("recent_activity").map {
-            ActivityItem(kind = it.str("kind"), text = it.str("text"), time = it.str("time"))
+            ActivityItem(
+                kind = it.str("kind"),
+                text = it.str("text"),
+                time = it.str("time"),
+                targetId = it.str("target_id"),
+                status = it.str("status"),
+            )
         },
+    )
+}
+
+/* ───────────────────────── 统一任务中心 /api/app/tasks/overview ───────────────────────── */
+
+data class UnifiedTaskBot(
+    val botId: String = "",
+    val botName: String = "",
+    val state: String = "",
+)
+
+data class UnifiedTaskItem(
+    val type: String = "",
+    val typeLabel: String = "",
+    val id: String = "",
+    val name: String = "",
+    val status: String = "",
+    val statusLabel: String = "",
+    val percent: Double = 0.0,
+    val placed: Long = 0,
+    val total: Long = 0,
+    val rate: Double = 0.0,
+    val etaSeconds: Long? = null,
+    val sizeX: Int = 0,
+    val sizeY: Int = 0,
+    val sizeZ: Int = 0,
+    val bots: List<UnifiedTaskBot> = emptyList(),
+    val botName: String = "",
+    val progressText: String = "",
+    val errorMessage: String = "",
+    val pauseReason: String? = null,
+    val warehouseId: String = "",
+    val currentState: String = "",
+    val loopCount: Int = 0,
+    val itemsScanned: Long = 0,
+    val totalBought: Long = 0,
+    val totalDropped: Long = 0,
+    val updatedAt: String = "",
+    val finishedAt: String = "",
+)
+
+data class UnifiedTaskStats(
+    val total: Int = 0,
+    val running: Int = 0,
+    val paused: Int = 0,
+    val queued: Int = 0,
+    val completed: Int = 0,
+    val failed: Int = 0,
+    val byType: Map<String, Int> = emptyMap(),
+)
+
+data class UnifiedTasksOverview(
+    val generatedAt: String = "",
+    val stats: UnifiedTaskStats = UnifiedTaskStats(),
+    val tasks: List<UnifiedTaskItem> = emptyList(),
+    val total: Int = 0,
+)
+
+fun parseUnifiedTasksOverview(o: JSONObject): UnifiedTasksOverview {
+    val st = o.obj("stats")
+    val byTypeObj = st.optJSONObject("by_type")
+    val byType = HashMap<String, Int>()
+    if (byTypeObj != null) {
+        val keys = byTypeObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            byType[k] = byTypeObj.optInt(k, 0)
+        }
+    }
+    return UnifiedTasksOverview(
+        generatedAt = o.str("generated_at"),
+        stats = UnifiedTaskStats(
+            total = st.int("total"),
+            running = st.int("running"),
+            paused = st.int("paused"),
+            queued = st.int("queued"),
+            completed = st.int("completed"),
+            failed = st.int("failed"),
+            byType = byType,
+        ),
+        tasks = o.objList("tasks").map { t ->
+            UnifiedTaskItem(
+                type = t.str("type"),
+                typeLabel = t.str("type_label"),
+                id = t.str("id"),
+                name = t.str("name"),
+                status = t.str("status"),
+                statusLabel = t.str("status_label"),
+                percent = t.num("percent"),
+                placed = t.lng("placed"),
+                total = t.lng("total"),
+                rate = t.num("rate"),
+                etaSeconds = t.lngOrNull("eta_seconds"),
+                sizeX = t.int("size_x"),
+                sizeY = t.int("size_y"),
+                sizeZ = t.int("size_z"),
+                bots = t.objList("bots").map { b ->
+                    UnifiedTaskBot(
+                        botId = b.str("bot_id"),
+                        botName = b.str("bot_name"),
+                        state = b.str("state"),
+                    )
+                },
+                botName = t.str("bot_name"),
+                progressText = t.str("progress_text"),
+                errorMessage = t.str("error_message"),
+                pauseReason = t.strOrNull("pause_reason"),
+                warehouseId = t.str("warehouse_id"),
+                currentState = t.str("current_state"),
+                loopCount = t.int("loop_count"),
+                itemsScanned = t.lng("items_scanned"),
+                totalBought = t.lng("total_bought"),
+                totalDropped = t.lng("total_dropped"),
+                updatedAt = t.str("updated_at"),
+                finishedAt = t.str("finished_at"),
+            )
+        },
+        total = o.int("total"),
     )
 }
 

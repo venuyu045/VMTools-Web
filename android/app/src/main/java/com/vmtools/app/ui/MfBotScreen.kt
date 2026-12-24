@@ -175,8 +175,8 @@ fun MfBotScreen(
         }
     }
 
-    // v0.4.0 A4（QA P1-1）：列表页接 /api/app/revision 版本号驱动自动刷新（1.5s 轻量检查，变才 reload）
-    ContentRevisionEffect(session) { reload += 1 }
+    // 按当前子 tab 的引擎分片监听，避免 MCC/无关模块变动导致无意义全量刷新
+    ContentRevisionEffect(session, part = if (subTab == 0) "mf_bots" else "mcc_instances") { reload += 1 }
 
     // 列表加载成功后自动匹配来自主页/地图画的 Bot 跳转请求（按 instanceId / botId / slug / displayName 精准匹配）
     LaunchedEffect(state, pendingBotLookup) {
