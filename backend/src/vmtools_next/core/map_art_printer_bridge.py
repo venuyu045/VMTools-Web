@@ -4623,8 +4623,17 @@ class MapArtSweeperCoordinator:
             if placed_set is not None:
                 done_engine = max(_base_done, placed_count)
             else:
-                placed_count = min(total, _base_done)
-                done_engine = _base_done
+                # 2026-12-21：streaming 大任务 _scan_world_placed 返回 None → 用 DB placed 权威计数
+                # 补齐 _base_done（重启/补坑后累计基线可能少算：真实 736057/737452 → S1 误判 failed）。
+                _db_placed = 0
+                try:
+                    if self._persist and self._store is not None:
+                        _db_placed = int(await asyncio.to_thread(
+                            self._store.sync_task_placed_from_db))
+                except Exception:
+                    _db_placed = 0
+                placed_count = min(total, max(_base_done, _db_placed))
+                done_engine = placed_count
                 placed_keys = set() if placed_count < total else None
             failed_n = 0
             skipped_n = 0
