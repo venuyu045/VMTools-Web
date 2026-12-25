@@ -56,8 +56,11 @@ fun ProfileScreen(
         when (val r = withContext(Dispatchers.IO) { ApiClient.me(session.baseUrl, session.token) }) {
             is ApiResult.Ok -> state = UiState.Success(r.data)
             is ApiResult.Err -> {
-                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else state = UiState.Error(r.message)
+                if (r.code == 401) {
+                    onUnauthorized("登录已过期，请重新登录")
+                } else if (state !is UiState.Success) {
+                    state = UiState.Error(r.message)
+                }
             }
         }
     }
@@ -128,7 +131,7 @@ fun ProfileScreen(
             ThinDivider()
             InfoRow("应用版本", "v${BuildConfig.VERSION_NAME}（build ${BuildConfig.VERSION_CODE}）")
             ThinDivider()
-            InfoRow("实时机制", "终端 1.5s 增量轮询（后台自动暂停）/ 地图画 5s 刷新")
+            InfoRow("实时机制", "终端 1.5s 增量轮询（后台自动暂停）/ 页面 1.8s 版本号驱动刷新")
         }
 
         Spacer(Modifier.height(20.dp))

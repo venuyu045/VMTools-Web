@@ -59,9 +59,11 @@ fun ContentRevisionEffect(
     part: String? = null,
     enabled: Boolean = true,
     intervalMs: Long = 1800L,
+    onUnauthorized: ((String) -> Unit)? = null,
     onChanged: () -> Unit,
 ) {
     val currentOnChanged by rememberUpdatedState(onChanged)
+    val currentOnUnauthorized by rememberUpdatedState(onUnauthorized)
     val baseUrl = session.baseUrl
     val token = session.token
     val foreground = rememberAppForeground()
@@ -70,27 +72,40 @@ fun ContentRevisionEffect(
 
     LaunchedEffect(baseUrl, token, part, enabled, foreground, intervalMs) {
         if (!enabled || !foreground) return@LaunchedEffect
+        var failStreak = 0
         while (true) {
             val result = withContext(Dispatchers.IO) {
                 ApiClient.appRevisionSnapshot(baseUrl, token)
             }
-            if (result is ApiResult.Ok) {
-                val snap = result.data
-                val keyVal = if (!part.isNullOrBlank()) {
-                    snap.parts[part]?.takeIf { it.isNotBlank() } ?: snap.revision
-                } else {
-                    snap.revision
-                }
-                if (keyVal.isNotBlank()) {
-                    if (lastVersion == null) {
-                        lastVersion = keyVal
-                    } else if (keyVal != lastVersion) {
-                        lastVersion = keyVal
-                        currentOnChanged()
+            when (result) {
+                is ApiResult.Ok -> {
+                    failStreak = 0
+                    val snap = result.data
+                    val keyVal = if (!part.isNullOrBlank()) {
+                        snap.parts[part]?.takeIf { it.isNotBlank() } ?: snap.revision
+                    } else {
+                        snap.revision
                     }
+                    if (keyVal.isNotBlank()) {
+                        if (lastVersion == null) {
+                            lastVersion = keyVal
+                        } else if (keyVal != lastVersion) {
+                            lastVersion = keyVal
+                            currentOnChanged()
+                        }
+                    }
+                    delay(intervalMs)
+                }
+                is ApiResult.Err -> {
+                    if (result.code == 401) {
+                        currentOnUnauthorized?.invoke(result.message)
+                        break
+                    }
+                    failStreak = (failStreak + 1).coerceAtMost(4)
+                    val backoff = (intervalMs * (1L shl failStreak)).coerceAtMost(15_000L)
+                    delay(backoff)
                 }
             }
-            delay(intervalMs)
         }
     }
 }

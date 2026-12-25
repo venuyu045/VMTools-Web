@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from enum import Enum, auto
 from typing import Callable, Optional, Awaitable
@@ -19,6 +20,19 @@ from vmtools_next.adapters.abstract.minihud import AbstractMiniHudAdapter, ReadR
 from vmtools_next.core.dataclasses import MaterialStack, ContainerSnapshot
 
 logger = logging.getLogger("vmtools.warehouse_scanner")
+
+
+def _get_default_scan_concurrency() -> int:
+    """从环境变量读取默认 Servux 并发度（限制在 1..64，默认 16）。"""
+    raw = os.getenv("VMT_SCAN_CONCURRENCY", "16") or "16"
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 16
+    return max(1, min(64, val))
+
+
+DEFAULT_SCAN_CONCURRENCY = _get_default_scan_concurrency()
 
 
 class ScanState(Enum):
@@ -62,14 +76,17 @@ class WarehouseScanner:
     """Scans containers in a warehouse using MCC MCP."""
 
     def __init__(self, mcc: MccMcpClient, minihud: AbstractMiniHudAdapter,
-                 max_concurrent: int = 16, force_open_read: bool = False):
+                 max_concurrent: int = DEFAULT_SCAN_CONCURRENCY,
+                 force_open_read: bool = False):
         self._mcc = mcc
         self._minihud = minihud
         # 2026-12-10(B1)：Servux 不可用时的 open-container 串行锁。容器打开是状态化操作，
         # 同一 bot 同时只能开一个窗口，故兜底读取必须串行化（即使上层并发 16 也不会踩踏）。
         self._open_lock = asyncio.Lock()
         self._force_open_read = force_open_read
-        self._semaphore = asyncio.Semaphore(max_concurrent)
+        # 限制并发度在 [1, 64]，防止配置过大打挂服务端或触发反作弊限流
+        self._max_concurrent = max(1, min(64, int(max_concurrent or DEFAULT_SCAN_CONCURRENCY)))
+        self._semaphore = asyncio.Semaphore(self._max_concurrent)
         self._state = ScanState.IDLE
         self._progress_callback: Optional[ScanProgressCallback] = None
         self._pause_event = asyncio.Event()
@@ -80,6 +97,8 @@ class WarehouseScanner:
         self._current_index: int = 0
         self._scan_task: Optional[asyncio.Task] = None
         self._scanned_items: int = 0  # 已扫描到的物品总数量（进度展示用）
+        # 分阶段耗时与统计（供日志和告警展示真实速度）
+        self.stats: dict = {}
 
     @property
     def state(self) -> ScanState:
@@ -165,16 +184,23 @@ class WarehouseScanner:
         self._scan_results.clear()
         self._current_index = start_index
 
+        # 坐标保序去重：避免重复坐标在 Servux pending Map 触发 Duplicate request 误判失败
+        dedup_positions = list(dict.fromkeys(container_positions))
         # Build queue
         # 性能（2026-12-06 审查修复）：build_scan_queue 是 O(容器数 × 巷道数) 的纯 CPU
         # 计算，原在 async start_scan 里同步执行——大仓（数万容器 × 数十巷道）会阻塞
         # 事件循环数百 ms~数秒，拖慢所有 WebSocket 进度推送与心跳。改到线程池执行。
         if aisle_lines:
             self._scan_queue = await asyncio.to_thread(
-                self.build_scan_queue, container_positions, aisle_lines,
+                self.build_scan_queue, dedup_positions, aisle_lines,
             )
         else:
-            self._scan_queue = sorted(container_positions, key=lambda p: (p[1], p[0], p[2]))
+            self._scan_queue = sorted(dedup_positions, key=lambda p: (p[1], p[0], p[2]))
+
+        if start_index < 0:
+            self._current_index = 0
+        elif start_index > len(self._scan_queue):
+            self._current_index = len(self._scan_queue)
 
         if not self._scan_queue:
             logger.info("No containers to scan")
@@ -201,44 +227,221 @@ class WarehouseScanner:
             pass
 
     async def _scan_loop(self) -> None:
-        """Main scan loop with backpressure control."""
+        """并发滑动窗口扫描循环（Servux 无状态多路复用提速 + 失败尾声重试 + 背压保护）。
+
+        - Servux 模式：按 ``self._max_concurrent`` 启动 worker 池并发流水线读取，
+          移除原串行循环与每箱 ``sleep(0.01)``（生产实测原 94%~98% 耗时都在此）。
+        - open-container 兜底模式（``force_open_read=True`` 且支持 open 读取）：
+          自动降为单 worker 串行读取，避免多协程白挤在 ``_open_lock`` 上。
+        - 失败容器：主轮不抢开箱锁，统一在尾声低并发 Servux 重试 1 次；
+          仅当失败量可控时才允许 open-container 兜底，防止 Servux 掉线时挂死。
+        """
         total = len(self._scan_queue)
+        start_idx = self._current_index
+        remaining = max(0, total - start_idx)
         scanned = 0
         self._scanned_items = 0
-        for i in range(self._current_index, total):
-            if self._cancel_requested:
-                self._state = ScanState.CANCELED
+        open_ok = self._supports_open_read(self._mcc)
+        use_open_only = self._force_open_read and open_ok
+        use_servux_pipeline = (not use_open_only)
+        worker_count = 1 if use_open_only else min(self._max_concurrent, max(1, remaining))
+
+        failed_positions: list[tuple[int, int, int]] = []
+        next_idx = start_idx
+        processed = 0
+        consecutive_failures = 0
+        retried_count = 0
+        retry_recovered = 0
+        open_fallback_recovered = 0
+        backoff_threshold = max(8, worker_count)
+        t_read_start = time.monotonic()
+
+        async def _notify_progress(pos: tuple[int, int, int]) -> None:
+            if not self._progress_callback:
                 return
-            # Wait if paused
-            await self._pause_event.wait()
-            self._current_index = i
-            x, y, z = self._scan_queue[i]
-            # Backpressure: wait if too many pending
-            async with self._semaphore:
-                result = await self._read_container(x, y, z)
-            if result.success:
-                key = f"{x},{y},{z}"
-                snapshot = ContainerSnapshot(
-                    x=x, y=y, z=z,
-                    items=result.items,
-                    total_items=sum(item.count for item in result.items),
-                    scanned_at=time.time(),
+            try:
+                await self._progress_callback(scanned, total, pos, self._scanned_items)
+            except Exception as e:
+                logger.warning("Progress callback error: %s", e)
+
+        def _record_success(x: int, y: int, z: int, result: ReadResult) -> None:
+            nonlocal scanned
+            key = f"{x},{y},{z}"
+            snapshot = ContainerSnapshot(
+                x=x, y=y, z=z,
+                items=result.items,
+                total_items=sum(item.count for item in result.items),
+                scanned_at=time.time(),
+            )
+            self._scan_results[key] = snapshot
+            scanned += 1
+            self._scanned_items += snapshot.total_items
+
+        async def _worker() -> None:
+            nonlocal next_idx, processed, consecutive_failures
+            while not self._cancel_requested:
+                await self._pause_event.wait()
+                if self._cancel_requested:
+                    return
+                if next_idx >= total:
+                    return
+                i = next_idx
+                next_idx += 1
+                self._current_index = i
+                x, y, z = self._scan_queue[i]
+
+                async with self._semaphore:
+                    if use_servux_pipeline:
+                        result = await self._read_servux_only(x, y, z)
+                    else:
+                        result = await self._read_container(x, y, z)
+
+                if self._cancel_requested:
+                    return
+
+                processed += 1
+                if result.success:
+                    _record_success(x, y, z, result)
+                    consecutive_failures = 0
+                else:
+                    failed_positions.append((x, y, z))
+                    consecutive_failures += 1
+                    # 自适应退避：服务端卡顿/掉 TPS 时避免雪崩轰炸
+                    if consecutive_failures >= backoff_threshold:
+                        delay = min(1.0, 0.2 * (consecutive_failures // backoff_threshold))
+                        if consecutive_failures == backoff_threshold:
+                            logger.warning(
+                                "仓库扫描连续 %d 次读取失败，触发自适应退避 %.1fs（最新坐标 %d,%d,%d: %s）",
+                                consecutive_failures, delay, x, y, z, result.error,
+                            )
+                        await asyncio.sleep(delay)
+
+                await _notify_progress((x, y, z))
+
+                # 极速场景（如本地 mock 或内存缓存命中）每 32 个让出一次事件循环
+                if processed % 32 == 0:
+                    await asyncio.sleep(0)
+
+        workers: list[asyncio.Task] = []
+        try:
+            if remaining > 0:
+                workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+                await asyncio.gather(*workers)
+        except asyncio.CancelledError:
+            self._cancel_requested = True
+            raise
+        finally:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
+
+        read_elapsed = time.monotonic() - t_read_start
+
+        if self._cancel_requested:
+            self._state = ScanState.CANCELED
+            return
+
+        # ── 阶段 2：尾声重试（仅对主轮失败的坐标低并发补扫一次） ──
+        t_retry_start = time.monotonic()
+        still_failed: list[tuple[int, int, int]] = []
+        if failed_positions and use_servux_pipeline:
+            retried_count = len(failed_positions)
+            retry_workers_n = min(4, worker_count, len(failed_positions))
+            retry_idx = 0
+            logger.info("仓库扫描进入尾声重试：%d 个失败容器（并发=%d）", retried_count, retry_workers_n)
+
+            async def _retry_worker() -> None:
+                nonlocal retry_idx, retry_recovered
+                while not self._cancel_requested:
+                    await self._pause_event.wait()
+                    if self._cancel_requested:
+                        return
+                    if retry_idx >= len(failed_positions):
+                        return
+                    pos = failed_positions[retry_idx]
+                    retry_idx += 1
+                    x, y, z = pos
+                    await asyncio.sleep(0.05)
+                    res = await self._read_servux_only(x, y, z)
+                    if self._cancel_requested:
+                        return
+                    if res.success:
+                        _record_success(x, y, z, res)
+                        retry_recovered += 1
+                        await _notify_progress(pos)
+                    else:
+                        still_failed.append(pos)
+
+            r_tasks = [asyncio.create_task(_retry_worker()) for _ in range(retry_workers_n)]
+            try:
+                await asyncio.gather(*r_tasks)
+            except asyncio.CancelledError:
+                self._cancel_requested = True
+                raise
+            finally:
+                for rt in r_tasks:
+                    if not rt.done():
+                        rt.cancel()
+                await asyncio.gather(*r_tasks, return_exceptions=True)
+        elif failed_positions:
+            still_failed = list(failed_positions)
+
+        if self._cancel_requested:
+            self._state = ScanState.CANCELED
+            return
+
+        # 熔断保护的 open-container 兜底：避免 Servux 中途掉线时 2 万箱逐箱开箱挂死
+        open_fb_cap = max(50, int(total * 0.05))
+        if still_failed and open_ok and use_servux_pipeline:
+            if len(still_failed) <= open_fb_cap and (scanned > 0 or len(still_failed) <= 50):
+                logger.info("尾声对 %d 个 Servux 仍失败容器尝试 open-container 兜底", len(still_failed))
+                for x, y, z in still_failed:
+                    if self._cancel_requested:
+                        self._state = ScanState.CANCELED
+                        return
+                    await self._pause_event.wait()
+                    fb = await self._read_via_open(x, y, z)
+                    if fb.success:
+                        _record_success(x, y, z, fb)
+                        open_fallback_recovered += 1
+                        await _notify_progress((x, y, z))
+            else:
+                logger.warning(
+                    "Servux 失败容器数 %d 超过 open-container 兜底阈值 (%d)，跳过逐箱开箱兜底",
+                    len(still_failed), open_fb_cap,
                 )
-                self._scan_results[key] = snapshot
-                scanned += 1
-                self._scanned_items += snapshot.total_items
-            # Progress callback（含已扫物品数）
-            if self._progress_callback:
-                try:
-                    await self._progress_callback(scanned, total, (x, y, z), self._scanned_items)
-                except Exception as e:
-                    logger.warning("Progress callback error: %s", e)
 
-            # Yield control
-            await asyncio.sleep(0.01)
+        retry_elapsed = time.monotonic() - t_retry_start
+        total_elapsed = max(0.001, read_elapsed + retry_elapsed)
+        failed_final = max(0, total - scanned)
+        rate = round(scanned / total_elapsed, 1)
 
+        self.stats = {
+            "total": total,
+            "scanned": scanned,
+            "failed": failed_final,
+            "retried": retried_count,
+            "retry_recovered": retry_recovered,
+            "open_fallback_recovered": open_fallback_recovered,
+            "concurrency": worker_count,
+            "mode": "open_container" if use_open_only else "servux",
+            "read_elapsed_s": round(read_elapsed, 2),
+            "retry_elapsed_s": round(retry_elapsed, 2),
+            "total_elapsed_s": round(total_elapsed, 2),
+            "rate_per_sec": rate,
+        }
+        # 确保进度回调至少收到一次终态通知
+        if self._scan_queue:
+            await _notify_progress(self._scan_queue[-1])
         self._state = ScanState.COMPLETED
-        logger.info("Scan completed: %d/%d containers scanned", scanned, total)
+        logger.info(
+            "Scan completed: %d/%d containers scanned (failed=%d, retried=%d, recovered=%d, open_fb=%d, mode=%s, concurrency=%d, read=%.2fs, retry=%.2fs, rate=%.1f/s)",
+            scanned, total, failed_final, retried_count, retry_recovered,
+            open_fallback_recovered, self.stats["mode"], worker_count,
+            read_elapsed, retry_elapsed, rate,
+        )
 
     @staticmethod
     def _supports_open_read(client) -> bool:
@@ -309,6 +512,22 @@ class WarehouseScanner:
                 slot=int(slot) if slot is not None else -1,
             ))
         return ReadResult.ok(items, source="open_container")
+
+    async def _read_servux_only(self, x: int, y: int, z: int) -> ReadResult:
+        """仅走 Servux（minihud）读取容器，不触发 open-container 兜底。
+
+        用于主轮高并发流水线：避免偶发单个容器失败时抢占 ``_open_lock`` 或寻路打断整批吞吐；
+        失败坐标统一留到尾声低并发重试 / 受限兜底。
+        """
+        try:
+            return await asyncio.wait_for(
+                self._minihud.read_container_items(x, y, z, timeout_ms=5000),
+                timeout=8.0,
+            )
+        except asyncio.TimeoutError:
+            return ReadResult.failed(f"Timeout reading container at ({x},{y},{z})")
+        except Exception as e:
+            return ReadResult.failed(f"Error: {e}")
 
     async def _read_container(self, x: int, y: int, z: int) -> ReadResult:
         """Read a single container with timeout.

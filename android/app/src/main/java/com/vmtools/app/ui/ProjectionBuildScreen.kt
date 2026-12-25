@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -161,7 +163,7 @@ private fun ProjectionBuildListPage(
     var expandedId by remember { mutableStateOf<String?>(null) }
     var detailState by remember { mutableStateOf<UiState<ProjectionBuildTask>?>(null) }
     var detailReload by remember { mutableStateOf(0) }
-    var busyTaskId by remember { mutableStateOf<String?>(null) }
+    var busyTaskIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
     var toastTone by remember { mutableStateOf(NoticeTone.Success) }
     var deleteTarget by remember { mutableStateOf<ProjectionBuildTask?>(null) }
@@ -215,14 +217,15 @@ private fun ProjectionBuildListPage(
             is ApiResult.Ok -> detailState = UiState.Success(r.data)
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else detailState = UiState.Error(r.message)
+                else if (detailState !is UiState.Success) detailState = UiState.Error(r.message)
+                else showToast("刷新详情失败：${r.message}", NoticeTone.Warning)
             }
         }
     }
 
     val doAction: (ProjectionBuildTask, String, String?) -> Unit = { task, action, botId ->
-        if (busyTaskId == null) {
-            busyTaskId = task.taskId
+        if (task.taskId !in busyTaskIds) {
+            busyTaskIds = busyTaskIds + task.taskId
             scope.launch {
                 val r = withContext(Dispatchers.IO) {
                     when (action) {
@@ -234,7 +237,7 @@ private fun ProjectionBuildListPage(
                         else -> ApiResult.Err("未知操作：$action")
                     }
                 }
-                busyTaskId = null
+                busyTaskIds = busyTaskIds - task.taskId
                 val label = when (action) {
                     "start" -> "开始"
                     "pause" -> "暂停"
@@ -362,11 +365,12 @@ private fun ProjectionBuildListPage(
                         tasks.isEmpty() -> VmCard { EmptyView("暂无投影建造任务", hint = "点击下方「＋ 新建」创建第一个任务") }
                         shown.isEmpty() -> VmCard { EmptyView("没有匹配的任务", hint = "尝试调整搜索关键词或状态筛选") }
                         else -> shown.forEach { task ->
+                            key(task.taskId) {
                             val isExpanded = expandedId == task.taskId
                             ProjectionTaskCard(
                                 task = task,
                                 expanded = isExpanded,
-                                busy = busyTaskId == task.taskId,
+                                busy = task.taskId in busyTaskIds,
                                 detailState = if (isExpanded) detailState else null,
                                 onToggle = {
                                     if (isExpanded) {
@@ -396,6 +400,7 @@ private fun ProjectionBuildListPage(
                                         "失败 ${formatInt(task.failedBlocks)} · 跳过 ${formatInt(task.skippedBlocks)}"
                                 },
                             )
+                            }
                         }
                     }
                 }
@@ -967,6 +972,7 @@ private fun ProjectionBuildCreatePanel(
         Modifier
             .fillMaxSize()
             .navigationBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 10.dp, bottom = 24.dp),

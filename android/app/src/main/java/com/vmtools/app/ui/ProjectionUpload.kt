@@ -238,11 +238,27 @@ object ProjectionApi {
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
-            if (contentLength >= 0) conn.setFixedLengthStreamingMode(header.size.toLong() + contentLength + trailer.size)
+            if (contentLength >= 0) {
+                conn.setFixedLengthStreamingMode(header.size.toLong() + contentLength + trailer.size)
+            } else {
+                conn.setChunkedStreamingMode(0)
+            }
             conn.outputStream.use { out ->
                 out.write(header)
                 val input = resolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
-                input.use { it.copyTo(out, 8192) }
+                input.use { stream ->
+                    val buf = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > PROJECTION_MAX_BYTES) {
+                            throw IOException("文件超过 50 MB 上限，已中止上传")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
                 out.write(trailer)
             }
 
@@ -250,10 +266,11 @@ object ProjectionApi {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             if (code !in 200..299) {
-                val detail = try { JSONObject(text).optString("detail", "") } catch (_: Exception) { "" }
+                val detail = ApiClient.parseErrorDetail(text)
                 val message = when (code) {
                     401 -> "登录已过期，请重新登录"
                     403 -> "没有管理员权限（需管理员账号）"
+                    415 -> "只支持 .litematic 投影文件"
                     else -> detail.ifBlank { "上传失败（HTTP $code）" }
                 }
                 return ApiResult.Err(message, code)
@@ -360,7 +377,7 @@ fun ProjectionUploadDialog(
                     pickedName = picked.name
                     pickedSize = picked.size
                     // 任务名称默认 = 文件名去 .litematic 后缀。
-                    taskName = picked.name.removeSuffix(".litematic")
+                    taskName = picked.name.replace(Regex("\\.litematic$", RegexOption.IGNORE_CASE), "")
                     val r = withContext(Dispatchers.IO) {
                         ProjectionApi.uploadProjection(
                             session.baseUrl, session.token, picked.name,

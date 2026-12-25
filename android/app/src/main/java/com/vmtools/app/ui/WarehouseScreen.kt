@@ -210,6 +210,8 @@ private fun WarehouseListPage(
         searchError = null
         searchResult = null
         val r = withContext(Dispatchers.IO) { WarehouseApi.searchItems(session.baseUrl, session.token, keyword, 50) }
+        // 若搜索期间用户已清空关键词或发起了新搜索，丢弃过期响应
+        if (query.trim() != keyword || keyword.isBlank()) return@LaunchedEffect
         searching = false
         when (r) {
             is ApiResult.Ok -> {
@@ -224,7 +226,7 @@ private fun WarehouseListPage(
         }
     }
 
-    ContentRevisionEffect(session, part = "warehouse") { reload += 1 }
+    ContentRevisionEffect(session, part = "warehouse", onUnauthorized = onUnauthorized) { reload += 1 }
 
     val clearSearch: () -> Unit = {
         query = ""
@@ -663,7 +665,7 @@ private fun WarehouseDetailPage(
         }
     }
 
-    ContentRevisionEffect(session, part = "warehouse") { reload += 1 }
+    ContentRevisionEffect(session, part = "warehouse", onUnauthorized = onUnauthorized) { reload += 1 }
 
     fun runScanControl(action: String, botId: String? = null) {
         if (controlBusy) return
@@ -937,7 +939,7 @@ private fun WarehouseScanStatusCard(
                     modifier = Modifier.fillMaxWidth(),
                     bg = VmColors.Accent,
                     fg = VmColors.White,
-                    enabled = !busy && selectedBotId.isNotBlank() && bots.isNotEmpty(),
+                    enabled = !busy && selectedBotId.isNotBlank() && bots.any { it.botId == selectedBotId },
                 )
             }
         }

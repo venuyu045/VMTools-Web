@@ -118,6 +118,7 @@ fun BotAccountTab(
     var profilesErr by remember(iid) { mutableStateOf<String?>(null) }
     var profilesReload by remember(iid) { mutableStateOf(0) }
     var selectedProfileId by remember(iid) { mutableStateOf(item.accountProfileId) }
+    var currentProfileId by remember(iid) { mutableStateOf(item.accountProfileId) }
     var confirmApplyProfile by remember(iid) { mutableStateOf(false) }
     var showCreateDialog by remember(iid) { mutableStateOf(false) }
     var createBusy by remember(iid) { mutableStateOf(false) }
@@ -142,7 +143,7 @@ fun BotAccountTab(
     }
 
     LaunchedEffect(iid, reload) {
-        state = UiState.Loading
+        if (state !is UiState.Success) state = UiState.Loading
         accountErrCode = null
         val r = withContext(Dispatchers.IO) {
             BotManageApi.getAccountConfig(session.baseUrl, session.token, iid)
@@ -257,6 +258,7 @@ fun BotAccountTab(
         busy = true
         message = null
         errorMsg = null
+        diffText = ""
         scope.launch {
             val r = withContext(Dispatchers.IO) {
                 BotManageApi.applyAccountProfile(session.baseUrl, session.token, iid, pid)
@@ -266,6 +268,7 @@ fun BotAccountTab(
                 is ApiResult.Ok -> {
                     fillForm(r.data.config)
                     state = UiState.Success(r.data.config)
+                    currentProfileId = pid
                     diffText = r.data.diff
                     message = "账号模板已应用，建议重启生效"
                 }
@@ -495,7 +498,7 @@ fun BotAccountTab(
             }
         }
 
-        val switchingTemplate = selectedProfileId.isNotBlank() && selectedProfileId != item.accountProfileId
+        val switchingTemplate = selectedProfileId.isNotBlank() && selectedProfileId != currentProfileId
         SectionTitle("账号模板", actionLabel = "刷新", onAction = { profilesReload += 1 })
         when {
             profilesLoading && profiles.isEmpty() -> Text("账号模板加载中…", fontSize = 12.sp, color = VmColors.Muted, modifier = Modifier.padding(vertical = 8.dp))
@@ -516,7 +519,7 @@ fun BotAccountTab(
             else -> profiles.forEach { p ->
                 AccountProfileRow(
                     profile = p,
-                    isCurrent = p.profileId.isNotBlank() && p.profileId == item.accountProfileId,
+                    isCurrent = p.profileId.isNotBlank() && p.profileId == currentProfileId,
                     selected = p.profileId == selectedProfileId,
                     onClick = { selectedProfileId = p.profileId },
                 )

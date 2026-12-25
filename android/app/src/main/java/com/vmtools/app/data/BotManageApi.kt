@@ -12,7 +12,7 @@ import java.net.URLEncoder
  * 与 `ApiClient` 的 `ApiResult` 约定一致。所有路径参数都经 URLEncoder 编码。
  */
 object BotManageApi {
-    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun enc(s: String): String = ApiClient.encPath(s)
 
     private inline fun <T> map(
         r: ApiResult<JSONObject>,

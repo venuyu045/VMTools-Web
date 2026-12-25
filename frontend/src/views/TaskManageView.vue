@@ -37,8 +37,10 @@
               <span v-if="b.system_task" class="sys-task" :class="b.system_task.type">
                 <template v-if="b.system_task.type === 'logistics'">物流</template>
                 <template v-else-if="b.system_task.type === 'mapart'">地图画</template>
+                <template v-else-if="b.system_task.type === 'projection'">投影</template>
                 <template v-else-if="b.system_task.type === 'scan'">仓库扫描</template>
-                <template v-else>{{ b.system_task.name }}</template>
+                <template v-else-if="b.system_task.type === 'manual'">手动</template>
+                <template v-else>{{ b.system_task.type || '工作' }}</template>
                 <span class="sys-task-name">· {{ b.system_task.name }}</span>
               </span>
               <span v-else class="muted-text">空闲</span>
@@ -475,6 +477,9 @@ onMounted(() => {
 .status-badge.connecting { background: var(--warning-bg); color: var(--warning); }
 .status-badge.error { background: var(--danger-bg); color: var(--danger); }
 .sys-task { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--info-bg); color: var(--info); }
+.sys-task.projection { background: var(--warning-bg); color: var(--warning); }
+.sys-task.mapart { background: rgba(217, 119, 87, 0.15); color: var(--accent); }
+.sys-task.manual { background: var(--success-bg); color: var(--success); }
 .sys-task-name { margin-left: 4px; }
 /* 深色下 --text-disabled(#6A675F) 在卡片底仅 2.9:1，辅助文字提一级到 --text-muted */
 .muted-text { color: var(--text-muted); font-size: 12px; }

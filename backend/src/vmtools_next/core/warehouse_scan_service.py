@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
@@ -232,7 +233,18 @@ def persist_scan_results(db: Session, warehouse_id: str,
         raise ValueError(f"Warehouse not found: {warehouse_id}")
 
     # 1. 聚合 material_items：{item_id → (display_name, count)}
+    t_start = time.monotonic()
     agg: dict[str, tuple[str, int]] = {}
+    # 局部中文名缓存：27 万行明细通常仅含几百~1200 种物品，避免重复 split/查表
+    zh_cache: dict[tuple[str, str], str] = {}
+
+    def _zh(item_id: str, fallback: str) -> str:
+        ck = (item_id, fallback)
+        cached = zh_cache.get(ck)
+        if cached is None:
+            cached = get_item_zh(item_id, fallback)
+            zh_cache[ck] = cached
+        return cached
     for snap in results.values():
         for item in snap.items:
             if not item.item_id:
@@ -271,9 +283,10 @@ def persist_scan_results(db: Session, warehouse_id: str,
 
     # 4. container_items（每容器一行）+ container_item_details（每容器每物品一行）
     #    边遍历边攒，攒够一批就批量插入并 commit，避免几十万行挤在内存/一个事务。
-    _DETAIL_BATCH = 5000
+    _DETAIL_BATCH = 10000
     cont_rows: list[dict] = []
     detail_rows: list[dict] = []
+    detail_count = 0
     for snap in results.values():
         primary = snap.items[0] if snap.items else None
         cont_rows.append({
@@ -282,7 +295,7 @@ def persist_scan_results(db: Session, warehouse_id: str,
             "container_y": snap.y,
             "container_z": snap.z,
             "item_id": primary.item_id if primary else "",
-            "item_name_zh": get_item_zh(primary.item_id, primary.display_name) if primary else "",
+            "item_name_zh": _zh(primary.item_id, primary.display_name) if primary else "",
             "count": snap.total_items,
         })
         # 明细聚合：同一容器同一槽位同一物品合并 count。
@@ -305,10 +318,11 @@ def persist_scan_results(db: Session, warehouse_id: str,
                 "container_y": dy,
                 "container_z": dz,
                 "item_id": ditem,
-                "item_name_zh": get_item_zh(ditem, dname),
+                "item_name_zh": _zh(ditem, dname),
                 "count": dcount,
                 "slot": dslot,
             })
+            detail_count += 1
             if len(detail_rows) >= _DETAIL_BATCH:
                 _bulk_insert(db, ContainerItemDetailModel, detail_rows, batch=_DETAIL_BATCH)
                 detail_rows.clear()
@@ -335,11 +349,14 @@ def persist_scan_results(db: Session, warehouse_id: str,
     st.finished_at = datetime.now(timezone.utc)
     db.commit()
 
+    elapsed = round(time.monotonic() - t_start, 2)
     summary = {
         "warehouse_id": warehouse_id,
         "containers": len(results),
         "materials": len(agg),
         "total_items": wh.total_items,
+        "detail_rows": detail_count,
+        "persist_elapsed_s": elapsed,
     }
-    logger.info("Persisted scan results for %s: %s", warehouse_id, summary)
+    logger.info("Persisted scan results for %s: %s (%.2fs)", warehouse_id, summary, elapsed)
     return summary

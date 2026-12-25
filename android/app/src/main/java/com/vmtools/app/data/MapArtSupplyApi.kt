@@ -83,7 +83,7 @@ data class MapArtSupplyApplyResult(
 )
 
 object MapArtSupplyApi {
-    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun enc(s: String): String = ApiClient.encPath(s)
 
     private inline fun <T> map(
         r: ApiResult<JSONObject>,

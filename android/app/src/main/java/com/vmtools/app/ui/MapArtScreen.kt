@@ -151,25 +151,33 @@ private fun MapArtTaskList(
     LaunchedEffect(reload) {
         if (state !is UiState.Success) state = UiState.Loading
         refreshing = true
-        val r = withContext(Dispatchers.IO) { ApiClient.mapArtTasksRaw(session.baseUrl, session.token) }
-        refreshing = false
-        when (r) {
-            is ApiResult.Ok -> {
-                val parsed = runCatching { parseMapArtTasks(JSONObject(r.data)) }.getOrNull()
-                if (parsed != null) {
-                    AppCache.put(cacheKey, r.data)
-                    state = UiState.Success(parsed)
-                    cacheShown = false
-                    cacheAt = AppCache.savedAt(cacheKey)
-                    refreshErr = null
-                } else if (state !is UiState.Success) {
-                    state = UiState.Error("数据解析失败")
+        val r = withContext(Dispatchers.IO) {
+            when (val resp = ApiClient.mapArtTasksRaw(session.baseUrl, session.token)) {
+                is ApiResult.Ok -> {
+                    val parsed = runCatching { parseMapArtTasks(JSONObject(resp.data)) }.getOrNull()
+                    if (parsed != null) {
+                        AppCache.put(cacheKey, resp.data)
+                        Triple(parsed, AppCache.savedAt(cacheKey), null)
+                    } else {
+                        Triple(null, 0L, ApiResult.Err("数据解析失败"))
+                    }
                 }
+                is ApiResult.Err -> Triple(null, 0L, resp)
             }
-            is ApiResult.Err -> {
-                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else if (state is UiState.Success) refreshErr = r.message
-                else state = UiState.Error(r.message)
+        }
+        refreshing = false
+        val (parsed, savedTs, err) = r
+        when {
+            parsed != null -> {
+                state = UiState.Success(parsed)
+                cacheShown = false
+                cacheAt = savedTs
+                refreshErr = null
+            }
+            err != null -> {
+                if (err.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else if (state is UiState.Success) refreshErr = err.message
+                else state = UiState.Error(err.message)
             }
         }
     }
@@ -401,25 +409,33 @@ private fun MapArtDetail(
     LaunchedEffect(taskId, reload, autoTick) {
         if (summaryState !is UiState.Success) summaryState = UiState.Loading
         summaryBusy = true
-        val r = withContext(Dispatchers.IO) { ApiClient.mapArtSummaryRaw(session.baseUrl, session.token, taskId) }
-        summaryBusy = false
-        when (r) {
-            is ApiResult.Ok -> {
-                val parsed = runCatching { parseMapArtSummary(JSONObject(r.data)) }.getOrNull()
-                if (parsed != null) {
-                    AppCache.put(summaryKey, r.data)
-                    summaryState = UiState.Success(parsed)
-                    summaryCacheShown = false
-                    summaryCacheAt = AppCache.savedAt(summaryKey)
-                    summaryErr = null
-                } else if (summaryState !is UiState.Success) {
-                    summaryState = UiState.Error("数据解析失败")
+        val r = withContext(Dispatchers.IO) {
+            when (val resp = ApiClient.mapArtSummaryRaw(session.baseUrl, session.token, taskId)) {
+                is ApiResult.Ok -> {
+                    val parsed = runCatching { parseMapArtSummary(JSONObject(resp.data)) }.getOrNull()
+                    if (parsed != null) {
+                        AppCache.put(summaryKey, resp.data)
+                        Triple(parsed, AppCache.savedAt(summaryKey), null)
+                    } else {
+                        Triple(null, 0L, ApiResult.Err("数据解析失败"))
+                    }
                 }
+                is ApiResult.Err -> Triple(null, 0L, resp)
             }
-            is ApiResult.Err -> {
-                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else if (summaryState is UiState.Success) summaryErr = r.message
-                else summaryState = UiState.Error(r.message)
+        }
+        summaryBusy = false
+        val (parsed, savedTs, err) = r
+        when {
+            parsed != null -> {
+                summaryState = UiState.Success(parsed)
+                summaryCacheShown = false
+                summaryCacheAt = savedTs
+                summaryErr = null
+            }
+            err != null -> {
+                if (err.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else if (summaryState is UiState.Success) summaryErr = err.message
+                else summaryState = UiState.Error(err.message)
             }
         }
     }
@@ -427,25 +443,33 @@ private fun MapArtDetail(
     LaunchedEffect(taskId, previewReload) {
         if (previewState !is UiState.Success) previewState = UiState.Loading
         previewBusy = true
-        val r = withContext(Dispatchers.IO) { ApiClient.mapArtPreviewRaw(session.baseUrl, session.token, taskId) }
-        previewBusy = false
-        when (r) {
-            is ApiResult.Ok -> {
-                val parsed = runCatching { parseMapArtPreview(JSONObject(r.data)) }.getOrNull()
-                if (parsed != null) {
-                    AppCache.put(previewKey, r.data)
-                    previewState = UiState.Success(parsed)
-                    previewCacheShown = false
-                    previewCacheAt = AppCache.savedAt(previewKey)
-                    previewErr = null
-                } else if (previewState !is UiState.Success) {
-                    previewState = UiState.Error("数据解析失败")
+        val r = withContext(Dispatchers.IO) {
+            when (val resp = ApiClient.mapArtPreviewRaw(session.baseUrl, session.token, taskId)) {
+                is ApiResult.Ok -> {
+                    val parsed = runCatching { parseMapArtPreview(JSONObject(resp.data)) }.getOrNull()
+                    if (parsed != null) {
+                        AppCache.put(previewKey, resp.data)
+                        Triple(parsed, AppCache.savedAt(previewKey), null)
+                    } else {
+                        Triple(null, 0L, ApiResult.Err("数据解析失败"))
+                    }
                 }
+                is ApiResult.Err -> Triple(null, 0L, resp)
             }
-            is ApiResult.Err -> {
-                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else if (previewState is UiState.Success) previewErr = r.message
-                else previewState = UiState.Error(r.message)
+        }
+        previewBusy = false
+        val (parsed, savedTs, err) = r
+        when {
+            parsed != null -> {
+                previewState = UiState.Success(parsed)
+                previewCacheShown = false
+                previewCacheAt = savedTs
+                previewErr = null
+            }
+            err != null -> {
+                if (err.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else if (previewState is UiState.Success) previewErr = err.message
+                else previewState = UiState.Error(err.message)
             }
         }
     }
@@ -454,7 +478,7 @@ private fun MapArtDetail(
     val currentStatus = (summaryState as? UiState.Success)?.data?.status?.lowercase().orEmpty()
     val isTaskRunning = currentStatus == "running"
     if (isTaskRunning) {
-        ContentRevisionEffect(session, part = "map_art") { autoTick += 1 }
+        ContentRevisionEffect(session, part = "map_art", onUnauthorized = onUnauthorized) { autoTick += 1 }
     }
     LaunchedEffect(taskId, isTaskRunning) {
         if (!isTaskRunning) return@LaunchedEffect
@@ -464,7 +488,7 @@ private fun MapArtDetail(
         }
     }
 
-    LaunchedEffect(taskId, reload) {
+    LaunchedEffect(taskId, reload, autoTick) {
         if (logsState !is UiState.Success) logsState = UiState.Loading
         when (val r = withContext(Dispatchers.IO) { ApiClient.mapArtLogs(session.baseUrl, session.token, taskId) }) {
             is ApiResult.Ok -> { logsState = UiState.Success(r.data); logsErr = null }
@@ -476,7 +500,7 @@ private fun MapArtDetail(
         }
     }
 
-    LaunchedEffect(taskId, reload) {
+    LaunchedEffect(taskId, reload, autoTick) {
         if (inventoryState !is UiState.Success) inventoryState = UiState.Loading
         when (val r = withContext(Dispatchers.IO) { ApiClient.mapArtBotInventory(session.baseUrl, session.token, taskId) }) {
             is ApiResult.Ok -> { inventoryState = UiState.Success(r.data); inventoryErr = null }
@@ -542,7 +566,7 @@ private fun MapArtDetail(
                 Text(
                     when {
                         action == "stop" -> "确认停止任务？"
-                        isRestartClear -> "确认清空重新开始？"
+                        isRestartClear -> "确认重新启动（断点续建）？"
                         else -> "确认继续建造 / 补建缺漏？"
                     },
                 )
@@ -551,7 +575,7 @@ private fun MapArtDetail(
                 Text(
                     when {
                         action == "stop" -> "停止后任务状态会变为「已停止」，之后可从当前进度继续。"
-                        isRestartClear -> "将从头重新执行建造校验，请确认是否真的要重新开始该任务。"
+                        isRestartClear -> "将保留已放置进度并重新启动建造校验与补建（不会清空已建方块）。"
                         else -> "将从当前进度继续建造并补建缺漏方块（断点续建）。"
                     },
                 )
@@ -564,11 +588,11 @@ private fun MapArtDetail(
                     Text(
                         when {
                             action == "stop" -> "确认停止"
-                            isRestartClear -> "确认重启"
+                            isRestartClear -> "确认启动"
                             isContinue -> "确认继续"
                             else -> "确认"
                         },
-                        color = if (action == "stop" || isRestartClear) VmColors.Danger else VmColors.AccentDeep,
+                        color = if (action == "stop") VmColors.Danger else VmColors.AccentDeep,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -601,6 +625,7 @@ private fun MapArtDetail(
             session = session,
             onDismiss = { showAddBot = false },
             onPick = { id -> showAddBot = false; doManageBot("add", id) },
+            onUnauthorized = onUnauthorized,
         )
     }
 
@@ -661,7 +686,9 @@ private fun MapArtDetail(
                     },
                 ) { Text(if (deleteTaskBusy) "删除中…" else "确认删除", color = VmColors.Danger, fontWeight = FontWeight.SemiBold) }
             },
-            dismissButton = { TextButton(onClick = { showDeleteTaskDialog = false }) { Text("取消") } },
+            dismissButton = {
+                TextButton(enabled = !deleteTaskBusy, onClick = { showDeleteTaskDialog = false }) { Text("取消") }
+            },
         )
     }
 
@@ -753,7 +780,7 @@ private fun MapArtDetail(
                         )
                         if (summaryData != null && !isTaskRunning) {
                             DropdownMenuItem(
-                                text = { Text("清空重新开始", color = VmColors.Danger) },
+                                text = { Text("重新启动（断点续建）") },
                                 enabled = !busy,
                                 onClick = { showHeaderMenu = false; confirmAction = "start_clear" },
                             )
@@ -933,13 +960,22 @@ private fun MapArtDetail(
                         when (detailSection) {
                             0 -> {
                                 val st = sum.status.lowercase()
-                                val canEditBots = st != "completed"
+                                val printerRunning = st == "running" && sum.buildMode.lowercase() == "printer"
+                                val canEditBots = st != "completed" && !printerRunning
                                 SectionTitle(
                                     title = "建造 Bot（${sum.bots.size}）",
                                     actionLabel = if (canEditBots) "＋ 添加 Bot" else null,
-                                    onAction = { showAddBot = true },
+                                    onAction = if (canEditBots) ({ showAddBot = true }) else null,
                                     modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
                                 )
+                                if (printerRunning) {
+                                    Text(
+                                        "打印机模式运行中暂不支持增删 Bot，如需调整请先停止任务",
+                                        fontSize = 11.sp,
+                                        color = VmColors.Warning,
+                                        modifier = Modifier.padding(bottom = 6.dp),
+                                    )
+                                }
                                 if (sum.bots.isEmpty()) {
                                     VmCard(padding = 12.dp, corner = 14.dp) {
                                         Text("尚未分配建造 Bot", fontSize = 12.sp, color = VmColors.Muted)
@@ -1254,7 +1290,14 @@ private fun BotRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            StatusChip(botStateLabel(bot.state), VmColors.Success, VmColors.SuccessBg)
+            val bsColors = when (bot.state.lowercase()) {
+                "building", "placing", "running", "completed" -> StatusColors(VmColors.Success, VmColors.SuccessBg)
+                "restocking", "returning", "moving", "waiting", "paused", "recovering", "reconnecting", "sleeping" ->
+                    StatusColors(VmColors.Warning, VmColors.WarningBg)
+                "error", "failed", "crash", "crashed" -> StatusColors(VmColors.Danger, VmColors.DangerBg)
+                else -> StatusColors(VmColors.Muted, VmColors.Elev)
+            }
+            StatusChip(botStateLabel(bot.state), bsColors.fg, bsColors.bg)
             if (canRemove) {
                 Box {
                     Box(
@@ -1397,7 +1440,7 @@ private fun BotInventorySection(state: UiState<MapArtBotInventory>, error: Strin
                                 Text("背包为空", fontSize = 11.sp, color = VmColors.Muted)
                             } else {
                                 Text(
-                                    b.items.sortedBy { it.slot }
+                                    b.items.sortedBy { it.slot ?: Int.MAX_VALUE }
                                         .joinToString(" · ") { "${itemNameZhFallback(it.name)} ×${it.count}" },
                                     fontSize = 12.sp,
                                     color = VmColors.Sec,
@@ -1417,14 +1460,23 @@ private fun AddBotDialog(
     session: Session,
     onDismiss: () -> Unit,
     onPick: (String) -> Unit,
+    onUnauthorized: (String) -> Unit,
 ) {
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var candidates by remember { mutableStateOf<List<MfBotItem>>(emptyList()) }
     LaunchedEffect(Unit) {
         when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
-            is ApiResult.Ok -> candidates = r.data.items.filter { it.instanceId !in existingIds }
-            is ApiResult.Err -> error = r.message
+            // 后端 /api/build/map-art/tasks/{id}/bots 接收并匹配的是 bot_id（非 instance_id）
+            is ApiResult.Ok -> candidates = r.data.items.filter { it.botId.isNotBlank() && it.botId !in existingIds }
+            is ApiResult.Err -> {
+                if (r.code == 401) {
+                    onDismiss()
+                    onUnauthorized("登录已过期，请重新登录")
+                } else {
+                    error = r.message
+                }
+            }
         }
         loading = false
     }
@@ -1436,19 +1488,19 @@ private fun AddBotDialog(
                 when {
                     loading -> Text("加载 Bot 列表…", fontSize = 13.sp, color = VmColors.Muted)
                     error != null -> VmNoticeBanner("加载失败：$error", tone = NoticeTone.Danger)
-                    candidates.isEmpty() -> Text("没有可添加的 Bot（仅支持 Mineflayer 实例）", fontSize = 13.sp, color = VmColors.Muted)
+                    candidates.isEmpty() -> Text("没有可添加的 Bot（仅支持已分配 bot_id 的 Mineflayer 实例）", fontSize = 13.sp, color = VmColors.Muted)
                     else -> candidates.forEach { b ->
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { onPick(b.instanceId) }
+                                .clickable { onPick(b.botId) }
                                 .padding(horizontal = 6.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(b.displayName.ifBlank { b.slug.ifBlank { shortId(b.instanceId) } }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${shortId(b.instanceId)} · ${botEngineLabel(b.botEngine)}${if (b.online) " · 在线" else ""}", fontSize = 11.sp, color = VmColors.Muted, maxLines = 1)
+                                Text(b.displayName.ifBlank { b.slug.ifBlank { b.botId } }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${b.botId} · ${botEngineLabel(b.botEngine)}${if (b.online) " · 在线" else ""}", fontSize = 11.sp, color = VmColors.Muted, maxLines = 1)
                             }
                             Text("添加", fontSize = 13.sp, color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
                         }
@@ -1524,9 +1576,9 @@ private fun EditTaskDialog(
     onUnauthorized: (String) -> Unit,
 ) {
     var name by remember { mutableStateOf(initialName) }
-    var ox by remember { mutableStateOf(formatCoord(initialOriginX)) }
-    var oy by remember { mutableStateOf(formatCoord(initialOriginY)) }
-    var oz by remember { mutableStateOf(formatCoord(initialOriginZ)) }
+    var ox by remember { mutableStateOf(kotlin.math.round(initialOriginX).toLong().toString()) }
+    var oy by remember { mutableStateOf(kotlin.math.round(initialOriginY).toLong().toString()) }
+    var oz by remember { mutableStateOf(kotlin.math.round(initialOriginZ).toLong().toString()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()

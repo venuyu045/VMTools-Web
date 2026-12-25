@@ -99,8 +99,10 @@ fun VmProgressBar(
     errorTailFraction: Float = 0f,
     errorColor: Color = VmColors.Danger.copy(alpha = 0.45f),
 ) {
-    val clamped = progress.coerceIn(0f, 1f)
-    val errTail = errorTailFraction.coerceIn(0f, (1f - clamped).coerceAtLeast(0f))
+    val safeProgress = if (progress.isFinite()) progress else 0f
+    val clamped = safeProgress.coerceIn(0f, 1f)
+    val safeErr = if (errorTailFraction.isFinite()) errorTailFraction else 0f
+    val errTail = safeErr.coerceIn(0f, (1f - clamped).coerceAtLeast(0f))
     if (errTail <= 0.001f) {
         LinearProgressIndicator(
             progress = { clamped },
@@ -109,14 +111,18 @@ fun VmProgressBar(
             trackColor = trackColor,
         )
     } else {
-        // 明确区分已完成 / 异常待补 / 剩余三段
+        // 明确区分已完成 / 异常待补 / 剩余三段（按实际比例分配宽度）
+        val remain = (1f - clamped - errTail).coerceAtLeast(0f)
         Row(
             modifier = modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(99.dp)).background(trackColor),
         ) {
             if (clamped > 0f) {
-                Box(Modifier.fillMaxWidth(clamped).height(height).background(color))
+                Box(Modifier.weight(clamped).height(height).background(color))
             }
-            Box(Modifier.weight(1f).height(height).background(errorColor))
+            Box(Modifier.weight(errTail).height(height).background(errorColor))
+            if (remain > 0.001f) {
+                Spacer(Modifier.weight(remain).height(height))
+            }
         }
     }
 }
@@ -227,10 +233,11 @@ fun VmFloatingToast(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     LaunchedEffect(text, tone) {
         if (!text.isNullOrBlank() && tone != NoticeTone.Danger) {
             delay(3200)
-            onDismiss()
+            currentOnDismiss()
         }
     }
     AnimatedVisibility(
@@ -470,7 +477,7 @@ fun SectionTitle(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-        if (actionLabel != null) {
+        if (actionLabel != null && onAction != null) {
             Text(
                 actionLabel,
                 fontSize = 12.sp,
@@ -478,7 +485,7 @@ fun SectionTitle(
                 color = VmColors.AccentDeep,
                 modifier = Modifier
                     .clip(RoundedCornerShape(99.dp))
-                    .clickable { onAction?.invoke() }
+                    .clickable { onAction() }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }

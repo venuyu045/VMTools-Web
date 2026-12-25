@@ -9,7 +9,7 @@ internal fun JSONObject.str(key: String, def: String = ""): String =
     if (isNull(key)) def else optString(key, def)
 
 internal fun JSONObject.num(key: String, def: Double = 0.0): Double =
-    if (isNull(key)) def else optDouble(key, def)
+    if (isNull(key)) def else optDouble(key, Double.NaN).takeIf { it.isFinite() } ?: def
 
 internal fun JSONObject.int(key: String, def: Int = 0): Int =
     if (isNull(key)) def else optInt(key, def)
@@ -21,7 +21,7 @@ internal fun JSONObject.bool(key: String, def: Boolean = false): Boolean =
     if (isNull(key)) def else optBoolean(key, def)
 
 internal fun JSONObject.numOrNull(key: String): Double? =
-    if (isNull(key)) null else optDouble(key)
+    if (isNull(key)) null else optDouble(key, Double.NaN).takeIf { it.isFinite() }
 
 internal fun JSONObject.intOrNull(key: String): Int? =
     if (isNull(key)) null else optInt(key)
@@ -454,7 +454,8 @@ fun parseMfBotItem(o: JSONObject): MfBotItem {
         inventoryTotal = o.intOrNull("inventory_total"),
         health = o.numOrNull("health"),
         food = o.numOrNull("food"),
-        position = p?.let { x -> BotPosition(x.num("x"), x.num("y"), x.num("z")) },
+        position = p?.takeIf { !it.isNull("x") || !it.isNull("y") || !it.isNull("z") }
+            ?.let { x -> BotPosition(x.num("x"), x.num("y"), x.num("z")) },
         latencyMs = o.lngOrNull("latency_ms"),
         autoReconnect = o.bool("auto_reconnect"),
         action = o.str("action"),
@@ -699,7 +700,7 @@ fun parseMapArtLogs(o: JSONObject): MapArtLogsResponse = MapArtLogsResponse(
 
 /** GET /api/app/map-art/tasks/{id}/bots/inventory 的单格物品。 */
 data class MapArtInventoryItem(
-    val slot: Int = 0,
+    val slot: Int? = null,
     val name: String = "",
     val count: Int = 0,
 )
@@ -727,7 +728,7 @@ fun parseMapArtBotInventory(o: JSONObject): MapArtBotInventory = MapArtBotInvent
             botName = b.str("bot_name"),
             items = b.objList("items").map {
                 MapArtInventoryItem(
-                    slot = it.int("slot"),
+                    slot = it.intOrNull("slot"),
                     name = it.str("name"),
                     count = it.int("count"),
                 )
@@ -827,7 +828,8 @@ fun parseBotStatusOverview(o: JSONObject): BotStatusOverview = BotStatusOverview
             mcUsername = it.str("mc_username"),
             currentHealth = it.numOrNull("current_health"),
             currentFood = it.intOrNull("current_food"),
-            currentLocation = loc?.let { l -> BotPosition(l.num("x"), l.num("y"), l.num("z")) },
+            currentLocation = loc?.takeIf { !it.isNull("x") || !it.isNull("y") || !it.isNull("z") }
+                ?.let { l -> BotPosition(l.num("x"), l.num("y"), l.num("z")) },
             mcpPort = it.intOrNull("mcp_port"),
             viewerPort = it.intOrNull("viewer_port"),
             lastHeartbeat = it.strOrNull("last_heartbeat"),
@@ -837,7 +839,9 @@ fun parseBotStatusOverview(o: JSONObject): BotStatusOverview = BotStatusOverview
                     owner = r.str("owner"),
                     world = r.str("world"),
                     distance = r.num("distance"),
-                    position = r.optJSONObject("position")?.let { p -> BotPosition(p.num("x"), p.num("y"), p.num("z")) },
+                    position = r.optJSONObject("position")
+                        ?.takeIf { !it.isNull("x") || !it.isNull("y") || !it.isNull("z") }
+                        ?.let { p -> BotPosition(p.num("x"), p.num("y"), p.num("z")) },
                 )
             },
             currentTask = task?.let { t ->

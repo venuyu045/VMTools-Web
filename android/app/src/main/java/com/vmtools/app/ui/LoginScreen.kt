@@ -99,12 +99,17 @@ fun LoginScreen(
                             gameId = d.gameId.ifBlank { gameId.trim() },
                             role = d.role,
                         )
-                        SessionStore.saveBaseUrl(context, normalized)
                         SessionStore.saveLogin(context, session)
                         onLoggedIn(session)
                     }
                 }
-                is ApiResult.Err -> error = result.message
+                is ApiResult.Err -> {
+                    error = if (result.message.contains("User not approved", ignoreCase = true)) {
+                        "账号尚未通过管理员审核，请等待审批后再登录"
+                    } else {
+                        result.message
+                    }
+                }
             }
         }
     }
@@ -233,7 +238,13 @@ fun LoginScreen(
                             colors = vmTextFieldColors(),
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text("默认 https://www.venusyu045.cn，修改后保存到本机", fontSize = 11.sp, color = VmColors.Muted)
+                        val isCleartext = baseUrl.trim().lowercase().startsWith("http://")
+                        Text(
+                            if (isCleartext) "⚠️ 当前为 http:// 明文传输，登录密码与令牌存在泄露风险，建议改用 https://"
+                            else "默认 https://www.venusyu045.cn，修改后保存到本机",
+                            fontSize = 11.sp,
+                            color = if (isCleartext) VmColors.Warning else VmColors.Muted,
+                        )
                     }
                 }
             }

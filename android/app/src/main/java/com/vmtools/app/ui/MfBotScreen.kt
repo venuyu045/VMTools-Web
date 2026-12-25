@@ -124,10 +124,11 @@ fun MfBotScreen(
     var restartTarget by remember { mutableStateOf<MfBotItem?>(null) }
     var deleteTarget by remember { mutableStateOf<MfBotItem?>(null) }
 
-    var showCreate by remember { mutableStateOf(false) }
-    var createForm by remember { mutableStateOf(BotCreateForm()) }
-    var createErr by remember { mutableStateOf<String?>(null) }
-    var creating by remember { mutableStateOf(false) }
+    var showCreate by remember(subTab) { mutableStateOf(false) }
+    var createForm by remember(subTab) { mutableStateOf(BotCreateForm()) }
+    var createErr by remember(subTab) { mutableStateOf<String?>(null) }
+    var creating by remember(subTab) { mutableStateOf(false) }
+    var triedOtherEngine by remember(pendingBotLookup) { mutableStateOf(false) }
     var profiles by remember { mutableStateOf<List<BotAccountProfile>>(emptyList()) }
     var profilesLoading by remember { mutableStateOf(false) }
     var profilesErr by remember { mutableStateOf<String?>(null) }
@@ -176,10 +177,10 @@ fun MfBotScreen(
     }
 
     // 按当前子 tab 的引擎分片监听，避免 MCC/无关模块变动导致无意义全量刷新
-    ContentRevisionEffect(session, part = if (subTab == 0) "mf_bots" else "mcc_instances") { reload += 1 }
+    ContentRevisionEffect(session, part = if (subTab == 0) "mf_bots" else "mcc_instances", onUnauthorized = onUnauthorized) { reload += 1 }
 
-    // 列表加载成功后自动匹配来自主页/地图画的 Bot 跳转请求（按 instanceId / botId / slug / displayName 精准匹配）
-    LaunchedEffect(state, pendingBotLookup) {
+    // 列表加载成功后自动匹配来自主页/地图画的 Bot 跳转请求；当前引擎未命中时自动切另一引擎再找一次
+    LaunchedEffect(state, pendingBotLookup, subTab) {
         val lookup = pendingBotLookup ?: return@LaunchedEffect
         val loaded = (state as? UiState.Success)?.data?.items ?: return@LaunchedEffect
         val key = lookup.first.trim().lowercase()
@@ -190,12 +191,16 @@ fun MfBotScreen(
                 it.displayName.equals(key, true) ||
                 it.mcUsername.equals(key, true)
         }
-        onConsumeBotLookup()
         if (target != null) {
+            onConsumeBotLookup()
             onOpenDetail(target.instanceId, lookup.second)
+        } else if (!triedOtherEngine) {
+            triedOtherEngine = true
+            onSubTabChange(if (subTab == 0) 1 else 0)
         } else {
+            onConsumeBotLookup()
             query = lookup.first
-            showToast("未找到唯一匹配实例「${lookup.first}」，已填入搜索框", NoticeTone.Warning)
+            showToast("在 MF / MCC 中均未找到匹配实例「${lookup.first}」", NoticeTone.Warning)
         }
     }
 

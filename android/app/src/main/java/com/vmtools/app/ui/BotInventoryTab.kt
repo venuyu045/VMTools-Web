@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -250,7 +252,10 @@ fun BotInventoryTab(
                                 onDismissRequest = { detailSlotIndex = null },
                                 title = { Text(invSlotName(ds), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 text = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(
+                                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         if (!ds.customName.isNullOrBlank()) {
                                             Text("自定义命名：${ds.customName}", fontSize = 12.sp, color = VmColors.Warning, modifier = Modifier.padding(bottom = 4.dp))
                                         }
@@ -608,14 +613,18 @@ private fun InvMoveControlPad(
                 val p = pendingPitch
                 when (val r = withContext(Dispatchers.IO) { BotManageApi.look(session.baseUrl, session.token, botId, y, p) }) {
                     is ApiResult.Ok -> {
-                        val ny = r.data.optDouble("yaw", Double.NaN)
-                        val np = r.data.optDouble("pitch", Double.NaN)
-                        if (!ny.isNaN()) baseYaw = ny
-                        if (!np.isNaN()) basePitch = np
+                        // 仅在没有待提交的新拖拽增量时回填服务端视角，避免拖拽过程中画面回弹
+                        if (!lookDirty) {
+                            val ny = r.data.optDouble("yaw", Double.NaN)
+                            val np = r.data.optDouble("pitch", Double.NaN)
+                            if (ny.isFinite()) baseYaw = ny
+                            if (np.isFinite()) basePitch = np
+                        }
                     }
                     is ApiResult.Err -> {
                         if (r.code == 401) {
                             onUnauthorized("登录已过期，请重新登录")
+                            return@LaunchedEffect
                         } else {
                             val now = System.currentTimeMillis()
                             if (now - lastLookErrAt > 5000) {
@@ -629,11 +638,19 @@ private fun InvMoveControlPad(
         }
     }
 
+    val controlMutex = remember(botId) { kotlinx.coroutines.sync.Mutex() }
     fun sendControl(direction: String, state: Boolean) {
         scope.launch {
-            when (val r = withContext(Dispatchers.IO) { BotManageApi.control(session.baseUrl, session.token, botId, direction, state) }) {
-                is ApiResult.Ok -> Unit
-                is ApiResult.Err -> if (r.code == 401) onUnauthorized("登录已过期，请重新登录") else onError("移动控制失败：${r.message}")
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                controlMutex.lock()
+                try {
+                    when (val r = withContext(Dispatchers.IO) { BotManageApi.control(session.baseUrl, session.token, botId, direction, state) }) {
+                        is ApiResult.Ok -> Unit
+                        is ApiResult.Err -> if (r.code == 401) onUnauthorized("登录已过期，请重新登录") else onError("移动控制失败：${r.message}")
+                    }
+                } finally {
+                    controlMutex.unlock()
+                }
             }
         }
     }
@@ -751,7 +768,14 @@ private fun InvMoveControlPad(
                 Spacer(Modifier.height(4.dp))
                 Text("拖动圆球调整左右转头与抬头低头，松手自动回中（80ms 节流）。", fontSize = 12.sp, color = VmColors.Sec)
                 Spacer(Modifier.height(6.dp))
-                SmallTag("yaw ${"%.1f".format(baseYaw)}° · pitch ${"%.1f".format(Math.toDegrees(basePitch))}°")
+                SmallTag(
+                    java.lang.String.format(
+                        java.util.Locale.US,
+                        "yaw %.1f° · pitch %.1f°",
+                        Math.toDegrees(baseYaw),
+                        Math.toDegrees(basePitch),
+                    )
+                )
             }
         }
     }
@@ -941,6 +965,7 @@ private fun InvContainerPanel(
     }
 
     fun clickSlot(slot: Int, mouseButton: Int) {
+        if (busy) return
         val cid = activeId ?: return
         busy = true
         scope.launch {
@@ -959,6 +984,7 @@ private fun InvContainerPanel(
     }
 
     fun closeActive() {
+        if (busy) return
         val cid = activeId ?: return
         busy = true
         scope.launch {
@@ -1147,7 +1173,7 @@ private fun InvContainerPanel(
                                 val dx = c.x - p.x
                                 val dy = c.y - p.y
                                 val dz = c.z - p.z
-                                " · %.1f 米".format(sqrt(dx * dx + dy * dy + dz * dz))
+                                java.lang.String.format(java.util.Locale.US, " · %.1f 米", sqrt(dx * dx + dy * dy + dz * dz))
                             } else ""
                             Text("(${c.x}, ${c.y}, ${c.z})$distText", fontSize = 11.sp, color = VmColors.Muted)
                         }

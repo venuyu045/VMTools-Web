@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -190,15 +191,16 @@ fun AutoTradeScreen(
             }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                else pageState = UiState.Error(r.message)
+                else if (pageState !is UiState.Success) pageState = UiState.Error(r.message)
+                else showToast("刷新失败：${r.message}", NoticeTone.Warning)
             }
         }
     }
 
     // v0.5.0：接 /api/app/revision 的 auto_trade part，版本变才 reload（退后台自动停）。
-    ContentRevisionEffect(session, part = "auto_trade") { if (!formDirty) reload += 1 }
+    ContentRevisionEffect(session, part = "auto_trade", onUnauthorized = onUnauthorized) { if (!formDirty) reload += 1 }
 
-    Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding()) {
+    Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding().imePadding()) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -734,19 +736,20 @@ private suspend fun fetchAutoTradePage(session: Session): ApiResult<AutoTradePag
         )
     }
 
-    val configResult = AutoTradeApi.getConfig(session.baseUrl, session.token)
+    val (configResult, statusResult, botsResult) = kotlinx.coroutines.coroutineScope {
+        val cDef = kotlinx.coroutines.async { AutoTradeApi.getConfig(session.baseUrl, session.token) }
+        val sDef = kotlinx.coroutines.async { AutoTradeApi.getStatus(session.baseUrl, session.token) }
+        val bDef = kotlinx.coroutines.async { ApiClient.mfBots(session.baseUrl, session.token) }
+        Triple(cDef.await(), sDef.await(), bDef.await())
+    }
     val configData = when (configResult) {
         is ApiResult.Ok -> configResult.data
         is ApiResult.Err -> return configResult
     }
-
-    val statusResult = AutoTradeApi.getStatus(session.baseUrl, session.token)
     val statusData = when (statusResult) {
         is ApiResult.Ok -> statusResult.data
         is ApiResult.Err -> return statusResult
     }
-
-    val botsResult = ApiClient.mfBots(session.baseUrl, session.token)
     val botsData = when (botsResult) {
         is ApiResult.Ok -> botsResult.data
         is ApiResult.Err -> return botsResult

@@ -312,7 +312,7 @@ fun parseWarehouseScanControl(o: JSONObject): WarehouseScanControlResult = Wareh
 /* ───────────────────────── API 入口 ───────────────────────── */
 
 object WarehouseApi {
-    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun enc(s: String): String = ApiClient.encPath(s)
 
     private inline fun <T> map(
         r: ApiResult<JSONObject>,

@@ -856,9 +856,9 @@ def _collect_unified_tasks(db: Session, per_type_limit: int = 30) -> list[dict]:
             wname = wh_names.get(wid, wid) if wid else "未知仓库"
             placed = _as_int(s.scanned_containers, 0)
             total = _as_int(s.total_containers, 0)
-            # ScanQueueModel.progress 约定为 0.0~1.0，兼容异常值 >1 的情况
+            # ScanQueueModel.progress 与 ScanStatusModel.progress 均直接存百分数 0.0~100.0
             raw_prog = _as_float(s.progress, 0.0)
-            pct = round(raw_prog * 100.0 if raw_prog <= 1.0 else raw_prog, 1)
+            pct = round(max(0.0, min(100.0, raw_prog)), 1)
             if total > 0 and pct <= 0.0 and placed > 0:
                 pct = _percent(placed, total)
             sort_iso, sort_ts = _pick_sort_time(

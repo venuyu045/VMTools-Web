@@ -14,10 +14,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -108,7 +109,7 @@ fun BotStatusScreen(
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
     ) {
         item {
@@ -168,7 +169,10 @@ fun BotStatusScreen(
                             modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                         )
                     }
-                    items(s.data.items, key = { it.botId.ifBlank { it.name } }) { bot ->
+                    itemsIndexed(
+                        s.data.items,
+                        key = { idx, it -> "$idx:${it.botId.ifBlank { it.name }}" },
+                    ) { _, bot ->
                         BotStatusCard(
                             session = session,
                             isMf = isMf,
@@ -196,15 +200,19 @@ private fun BotStatusCard(
     var viewerUrl by remember(item.botId) { mutableStateOf<String?>(null) }
     var viewerLoading by remember(item.botId) { mutableStateOf(false) }
     var viewerErr by remember(item.botId) { mutableStateOf<String?>(null) }
+    var viewerJob by remember(item.botId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     fun toggleViewer() {
         if (viewerOpen) {
+            viewerJob?.cancel()
+            viewerJob = null
             viewerOpen = false
             viewerUrl = null
             viewerErr = null
             viewerLoading = false
             return
         }
+        viewerJob?.cancel()
         viewerOpen = true
         viewerErr = null
         viewerUrl = null
@@ -213,18 +221,19 @@ private fun BotStatusCard(
             return
         }
         viewerLoading = true
-        scope.launch {
+        viewerJob = scope.launch {
             val r = withContext(Dispatchers.IO) {
                 BotManageApi.viewerToken(session.baseUrl, session.token)
             }
+            if (!viewerOpen) return@launch
             viewerLoading = false
             when (r) {
                 is ApiResult.Ok -> {
                     val base = ApiClient.normalizeBaseUrl(session.baseUrl).trimEnd('/')
-                    val encodedBot = URLEncoder.encode(item.botId, "UTF-8")
+                    val encodedBot = ApiClient.encPath(item.botId)
                     val token = r.data
                     viewerUrl = if (token.isBlank()) "$base/viewer/$encodedBot/"
-                    else "$base/viewer/$encodedBot/?t=${URLEncoder.encode(token, "UTF-8")}"
+                    else "$base/viewer/$encodedBot/?t=${ApiClient.enc(token)}"
                 }
                 is ApiResult.Err -> {
                     viewerErr = r.message

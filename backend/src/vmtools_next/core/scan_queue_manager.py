@@ -727,9 +727,15 @@ class ScanQueueManager:
                 except Exception as e:
                     logger.warning("Teleport to warehouse {} failed: {}", wh_id, e)
 
-            # 容器坐标
+            # 容器坐标（记录发现耗时）
+            t_disc_start = time.monotonic()
             container_positions, disc_truncated, _sc, _tc, _failed = await self._discover_containers(
                 db, qid, wh_id, client, engine_type)
+            disc_elapsed = time.monotonic() - t_disc_start
+            logger.info(
+                "仓库扫描 {}：容器发现完成 count={} elapsed={:.2f}s truncated={} failed_subboxes={}",
+                wh_id[:8], len(container_positions), disc_elapsed, disc_truncated, _failed,
+            )
             ok, disc_err = _decide_discovery_outcome(
                 container_positions, disc_truncated, _sc, _tc, _failed)
             if not ok:
@@ -777,48 +783,67 @@ class ScanQueueManager:
             db.close()
 
         # 进度回调：Socket.IO + scan_status 落库 + 队列项计数（只用本地 qid/wh_id/bot_id）
-        # 落库节流：每 10 个容器或每 2 秒写一次 DB，避免每容器 2 次 commit 拖慢扫描
+        # 性能优化（2026-12-25）：
+        #   - Socket.IO scan_progress 节流到 ≥0.25s 或完成时（2 万容器原发 2 万次包 → 降至 ~100 次）
+        #   - DB 进度写入节流到 ≥200 个容器或 ≥2.0s，并移入 asyncio.to_thread（不阻塞事件循环）
+        _last_emit_ts = 0.0
         _last_db_scanned = -1
         _last_db_ts = 0.0
+        _db_write_inflight = False
 
-        async def on_progress(scanned, total, pos, items):
-            nonlocal _last_db_scanned, _last_db_ts
-            elapsed = max(0.001, time.time() - self._started_at[qid])
-            speed = round(scanned / elapsed, 2) if elapsed > 0 else 0.0
-            eta = round((total - scanned) / speed, 1) if speed > 0 else None
-            await sio.emit("scan_progress", {
-                "warehouse_id": wh_id,
-                "queue_id": qid,
-                "scanned": scanned,
-                "total": total,
-                "items_scanned": items,
-                "current_pos": {"x": pos[0], "y": pos[1], "z": pos[2]},
-                "progress": round(scanned / total * 100, 1) if total > 0 else 0,
-                "speed": speed,
-                "eta_seconds": eta,
-            })
-            now = time.time()
-            if scanned - _last_db_scanned < 10 and now - _last_db_ts < 2.0:
-                return
-            _last_db_scanned = scanned
-            _last_db_ts = now
-            # 落库（新开 session）
+        def _persist_progress_sync(wh_id_s: str, qid_s: str, scanned_s: int,
+                                   total_s: int, pos_s: tuple[int, int, int], items_s: int) -> None:
             S2 = get_session_factory()
             db2 = S2()
             try:
-                from vmtools_next.data.models.warehouse import ScanQueueModel, ScanStatusModel
+                from vmtools_next.data.models.warehouse import ScanQueueModel
                 from vmtools_next.core.warehouse_scan_service import update_scan_progress
-                update_scan_progress(db2, wh_id, scanned, total, pos, items)
+                update_scan_progress(db2, wh_id_s, scanned_s, total_s, pos_s, items_s)
                 qq = db2.query(ScanQueueModel).filter(
-                    ScanQueueModel.queue_id == qid).first()
+                    ScanQueueModel.queue_id == qid_s).first()
                 if qq:
-                    qq.scanned_containers = scanned
-                    qq.items_scanned = items
-                    qq.total_containers = total
-                    qq.progress = round(scanned / total * 100, 1) if total > 0 else 0
+                    qq.scanned_containers = scanned_s
+                    qq.items_scanned = items_s
+                    qq.total_containers = total_s
+                    qq.progress = round(scanned_s / total_s * 100, 1) if total_s > 0 else 0
                     db2.commit()
+            except Exception as _pe:
+                logger.warning("update scan progress failed for {}: {}", qid_s[:8], _pe)
             finally:
                 db2.close()
+
+        async def on_progress(scanned, total, pos, items):
+            nonlocal _last_emit_ts, _last_db_scanned, _last_db_ts, _db_write_inflight
+            now = time.time()
+            is_final = total > 0 and scanned >= total
+            if _last_emit_ts == 0.0 or is_final or (now - _last_emit_ts) >= 0.25:
+                _last_emit_ts = now
+                started = self._started_at.get(qid, now)
+                elapsed = max(0.05, now - started)
+                speed = round(scanned / elapsed, 2) if scanned > 0 else 0.0
+                eta = round((total - scanned) / speed, 1) if speed > 0 else None
+                await sio.emit("scan_progress", {
+                    "warehouse_id": wh_id,
+                    "queue_id": qid,
+                    "scanned": scanned,
+                    "total": total,
+                    "items_scanned": items,
+                    "current_pos": {"x": pos[0], "y": pos[1], "z": pos[2]},
+                    "progress": round(scanned / total * 100, 1) if total > 0 else 0,
+                    "speed": speed,
+                    "eta_seconds": eta,
+                })
+            if _db_write_inflight and not is_final:
+                return
+            if not is_final and (scanned - _last_db_scanned < 200) and (now - _last_db_ts < 2.0):
+                return
+            _last_db_scanned = scanned
+            _last_db_ts = now
+            _db_write_inflight = True
+            try:
+                await asyncio.to_thread(_persist_progress_sync, wh_id, qid, scanned, total, pos, items)
+            finally:
+                _db_write_inflight = False
 
         scanner.set_progress_callback(on_progress)
         success = await scanner.start_scan(container_positions)
@@ -850,57 +875,89 @@ class ScanQueueManager:
         except asyncio.CancelledError:
             return
 
-        Session = get_session_factory()
-        db = Session()
-        try:
-            from vmtools_next.data.models.warehouse import ScanQueueModel, ScanStatusModel
-            q = db.query(ScanQueueModel).filter(
-                ScanQueueModel.queue_id == queue_id).first()
-            if not q:
-                return
-            total = len(scanner._scan_queue) if scanner._scan_queue else 0
-            scanned = len(scanner.results)
-            failed = max(0, total - scanned)
-            items = getattr(scanner, "_scanned_items", 0)
+        total = len(scanner._scan_queue) if scanner._scan_queue else 0
+        results = scanner.results
+        scanned = len(results)
+        failed = max(0, total - scanned)
+        items = getattr(scanner, "_scanned_items", 0)
+        state = scanner.state
+        stats = dict(getattr(scanner, "stats", {}) or {})
 
-            if scanner.state == ScanState.COMPLETED:
-                summary = persist_scan_results(
-                    db, q.warehouse_id, scanner.results,
-                    total_containers=total, scanned_containers=scanned,
-                    failed_containers=failed, status="finished")
-                q.status = "completed"
-                q.scanned_containers = scanned
-                q.items_scanned = items
-                q.finished_at = datetime.now(timezone.utc)
-                db.commit()
+        def _persist_completion_sync() -> dict:
+            """工作线程独立 Session 落库，避免 11~25s 同步写大表阻塞事件循环。"""
+            Session = get_session_factory()
+            db = Session()
+            try:
+                from vmtools_next.data.models.warehouse import ScanQueueModel
+                q = db.query(ScanQueueModel).filter(
+                    ScanQueueModel.queue_id == queue_id).first()
+                if not q:
+                    return {"missing": True}
+                wh_id_local = q.warehouse_id
+                if state == ScanState.COMPLETED:
+                    summary = persist_scan_results(
+                        db, wh_id_local, results,
+                        total_containers=total, scanned_containers=scanned,
+                        failed_containers=failed, status="finished")
+                    q.status = "completed"
+                    q.scanned_containers = scanned
+                    q.failed_containers = failed
+                    q.items_scanned = items
+                    q.progress = 100.0
+                    q.finished_at = datetime.now(timezone.utc)
+                    db.commit()
+                    return {"state": "completed", "warehouse_id": wh_id_local, "summary": summary}
+                if state == ScanState.CANCELED:
+                    if results:
+                        persist_scan_results(db, wh_id_local, results,
+                                             total_containers=total, scanned_containers=scanned,
+                                             failed_containers=failed, status="cancelled")
+                    q.status = "cancelled"
+                    q.scanned_containers = scanned
+                    q.failed_containers = failed
+                    q.items_scanned = items
+                    q.finished_at = datetime.now(timezone.utc)
+                    db.commit()
+                    return {"state": "cancelled", "warehouse_id": wh_id_local}
+                if state == ScanState.FAILED:
+                    q.status = "failed"
+                    q.error = "扫描任务异常"
+                    q.finished_at = datetime.now(timezone.utc)
+                    db.commit()
+                    return {"state": "failed", "warehouse_id": wh_id_local}
+                return {"state": "other", "warehouse_id": wh_id_local}
+            finally:
+                db.close()
+
+        try:
+            outcome = await asyncio.to_thread(_persist_completion_sync)
+            if outcome.get("state") == "completed":
+                summary = outcome["summary"]
+                speed_txt = ""
+                if stats.get("total_elapsed_s"):
+                    speed_txt = (
+                        f"（耗时 {stats['total_elapsed_s']:.1f}s，"
+                        f"{stats.get('rate_per_sec', 0):.1f} 箱/s，"
+                        f"并发 {stats.get('concurrency', 1)}，"
+                        f"落库 {summary.get('persist_elapsed_s', 0):.1f}s）"
+                    )
                 await sio.emit("scan_alert", {
                     "type": "success",
                     "queue_id": queue_id,
-                    "warehouse_id": q.warehouse_id,
-                    "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品",
+                    "warehouse_id": outcome["warehouse_id"],
+                    "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品{speed_txt}",
+                    "stats": stats,
                 })
-            elif scanner.state == ScanState.CANCELED:
-                if scanner.results:
-                    persist_scan_results(db, q.warehouse_id, scanner.results,
-                                         total_containers=total, scanned_containers=scanned,
-                                         failed_containers=failed, status="cancelled")
-                q.status = "cancelled"
-                q.finished_at = datetime.now(timezone.utc)
-                db.commit()
+            elif outcome.get("state") == "cancelled":
                 await sio.emit("scan_alert", {
                     "type": "info", "queue_id": queue_id,
                     "message": f"扫描已取消（已保存 {scanned}/{total} 容器）",
                 })
-            elif scanner.state == ScanState.FAILED:
-                q.status = "failed"
-                q.error = "扫描任务异常"
-                q.finished_at = datetime.now(timezone.utc)
-                db.commit()
+            elif outcome.get("state") == "failed":
                 await sio.emit("scan_alert", {"type": "error", "queue_id": queue_id, "message": "扫描失败"})
         except Exception as e:
             logger.error("Persist scan results failed for {}: {}", queue_id, e)
         finally:
-            db.close()
             self._scanners.pop(queue_id, None)
             self._started_at.pop(queue_id, None)
 

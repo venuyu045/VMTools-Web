@@ -103,6 +103,7 @@ fun BotFilesTab(
     var dialogError by remember(iid) { mutableStateOf<String?>(null) }
     var deletePath by remember(iid) { mutableStateOf<String?>(null) }
     var infoTarget by remember(iid) { mutableStateOf<BotFileEntry?>(null) }
+    var openFileSeq by remember(iid) { mutableStateOf(0) }
 
     fun reportError(r: ApiResult.Err, prefix: String) {
         when {
@@ -113,6 +114,7 @@ fun BotFilesTab(
     }
 
     fun clearEditor() {
+        openFileSeq += 1
         editing = null
         editorContent = ""
         lastDiff = ""
@@ -135,23 +137,35 @@ fun BotFilesTab(
             val r = withContext(Dispatchers.IO) {
                 BotManageApi.downloadFile(session.baseUrl, session.token, iid, path)
             }
-            downloadingPath = null
             when (r) {
                 is ApiResult.Ok -> {
-                    try {
-                        val bytes = Base64.decode(r.data.contentBase64, Base64.DEFAULT)
-                        val safeName = r.data.downloadName.ifBlank { r.data.name }
-                            .ifBlank { path.substringAfterLast('/') }.ifBlank { "download.bin" }
-                        val dir = File(context.filesDir, "downloads")
-                        if (!dir.exists()) dir.mkdirs()
-                        val out = File(dir, safeName)
-                        out.writeBytes(bytes)
-                        message = "已下载到：${out.absolutePath}"
-                    } catch (e: Exception) {
-                        errorMsg = "下载失败：${e.message ?: "保存文件出错"}"
+                    val saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bytes = Base64.decode(r.data.contentBase64, Base64.DEFAULT)
+                            val rawName = r.data.downloadName.ifBlank { r.data.name }
+                                .ifBlank { path.substringAfterLast('/') }.ifBlank { "download.bin" }
+                            // 防路径遍历：剥离任何目录分隔符与 .. 片段，并校验 canonicalPath 前缀
+                            val safeName = rawName.replace('\\', '/').substringAfterLast('/')
+                                .replace("..", "_").ifBlank { "download.bin" }
+                            val dir = File(context.filesDir, "downloads")
+                            if (!dir.exists()) dir.mkdirs()
+                            val out = File(dir, safeName)
+                            val dirCanon = dir.canonicalPath + File.separator
+                            if (!out.canonicalPath.startsWith(dirCanon)) {
+                                throw SecurityException("非法文件名")
+                            }
+                            out.writeBytes(bytes)
+                            out.absolutePath
+                        }
                     }
+                    downloadingPath = null
+                    saved.onSuccess { message = "已下载到：$it" }
+                        .onFailure { e -> errorMsg = "下载失败：${e.message ?: "保存文件出错"}" }
                 }
-                is ApiResult.Err -> reportError(r, "下载失败")
+                is ApiResult.Err -> {
+                    downloadingPath = null
+                    reportError(r, "下载失败")
+                }
             }
         }
     }
@@ -168,6 +182,7 @@ fun BotFilesTab(
             return
         }
         clearEditor()
+        val mySeq = openFileSeq
         message = null
         errorMsg = null
         editorLoading = true
@@ -175,6 +190,7 @@ fun BotFilesTab(
             val r = withContext(Dispatchers.IO) {
                 BotManageApi.readFile(session.baseUrl, session.token, iid, file.path)
             }
+            if (mySeq != openFileSeq) return@launch
             editorLoading = false
             when (r) {
                 is ApiResult.Ok -> {
@@ -190,19 +206,22 @@ fun BotFilesTab(
     fun saveEditing() {
         val e = editing ?: return
         if (busy) return
+        val savingContent = editorContent
         busy = true
         message = null
         errorMsg = null
         scope.launch {
             val r = withContext(Dispatchers.IO) {
-                BotManageApi.saveFile(session.baseUrl, session.token, iid, e.path, editorContent)
+                BotManageApi.saveFile(session.baseUrl, session.token, iid, e.path, savingContent)
             }
             busy = false
             when (r) {
                 is ApiResult.Ok -> {
-                    lastDiff = r.data.diff ?: ""
+                    if (editing?.path == e.path) {
+                        lastDiff = r.data.diff ?: ""
+                        editing = e.copy(size = r.data.size ?: e.size)
+                    }
                     message = if (r.data.maskedSecretsPreserved) "已保存（脱敏密钥已保留原值）" else "文件已保存"
-                    editing = e.copy(size = r.data.size ?: e.size)
                 }
                 is ApiResult.Err -> reportError(r, "保存失败")
             }
@@ -256,29 +275,45 @@ fun BotFilesTab(
             message = null
             errorMsg = null
             scope.launch {
+                val maxBytes = 1024 * 1024
                 try {
-                    val bytes = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
-                    }
-                    if (bytes.isEmpty()) {
-                        errorMsg = "读取所选文件失败：文件为空"
-                    } else if (bytes.size > 1024 * 1024) {
-                        errorMsg = "文件过大（${bytes.size / 1024} KB），在线上传上限 1 MB"
-                    } else {
+                    val outcome = withContext(Dispatchers.IO) {
                         val name = queryDisplayName(context, uri)
                             ?: uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
+                        val out = java.io.ByteArrayOutputStream()
+                        var tooLarge = false
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: return@withContext ApiResult.Err("无法打开所选文件")
+                        input.use { stream ->
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > maxBytes) {
+                                    tooLarge = true
+                                    break
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        if (tooLarge) return@withContext ApiResult.Err("文件超过 1 MB 在线上传上限")
+                        val bytes = out.toByteArray()
+                        if (bytes.isEmpty()) return@withContext ApiResult.Err("读取所选文件失败：文件为空")
                         val target = if (currentPath.isBlank()) name else "$currentPath/$name"
                         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                        val r = withContext(Dispatchers.IO) {
-                            BotManageApi.uploadFile(session.baseUrl, session.token, iid, target, b64, false)
+                        when (val r = BotManageApi.uploadFile(session.baseUrl, session.token, iid, target, b64, false)) {
+                            is ApiResult.Ok -> ApiResult.Ok(target)
+                            is ApiResult.Err -> r
                         }
-                        when (r) {
-                            is ApiResult.Ok -> {
-                                message = "已上传：$target"
-                                reload += 1
-                            }
-                            is ApiResult.Err -> reportError(r, "上传失败")
+                    }
+                    when (outcome) {
+                        is ApiResult.Ok -> {
+                            message = "已上传：${outcome.data}"
+                            reload += 1
                         }
+                        is ApiResult.Err -> reportError(outcome, "上传失败")
                     }
                 } catch (e: Exception) {
                     errorMsg = "上传失败：${e.message ?: "读取所选文件出错"}"
@@ -537,14 +572,17 @@ fun BotFilesTab(
                                     BotManageApi.deleteFile(session.baseUrl, session.token, iid, dp)
                                 }
                                 busy = false
-                                deletePath = null
                                 when (r) {
                                     is ApiResult.Ok -> {
+                                        deletePath = null
                                         if (editing?.path == dp) clearEditor()
                                         message = "文件已删除"
                                         reload += 1
                                     }
-                                    is ApiResult.Err -> reportError(r, "删除失败")
+                                    is ApiResult.Err -> {
+                                        if (r.code == 401 || r.code == 403) deletePath = null
+                                        reportError(r, "删除失败")
+                                    }
                                 }
                             }
                         }

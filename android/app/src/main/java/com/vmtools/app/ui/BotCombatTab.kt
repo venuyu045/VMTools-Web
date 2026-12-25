@@ -114,7 +114,7 @@ fun BotCombatTab(
         mode = if (cfg.optBoolean("move_to_target", false)) "pvp" else "idle"
         scanRadius = cfg.optInt("scan_radius", cfg.optInt("radius", 8)).toString()
         val ar = cfg.optDouble("attack_radius", 3.0)
-        attackRadius = if (ar == Math.floor(ar)) ar.toInt().toString() else String.format("%.1f", ar)
+        attackRadius = if (ar == Math.floor(ar)) ar.toInt().toString() else String.format(java.util.Locale.US, "%.1f", ar)
         val tts = cfg.optJSONArray("target_types")
         val set = LinkedHashSet<String>()
         if (tts != null) for (i in 0 until tts.length()) {
@@ -579,7 +579,11 @@ fun BotCombatTab(
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text("${combatZhName(e.name)}（${e.name}）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink)
-                                    Text("距离 ${"%.1f".format(e.distance)} 米 · ${e.type}", fontSize = 11.sp, color = VmColors.Muted)
+                                    Text(
+                                        java.lang.String.format(java.util.Locale.US, "距离 %.1f 米 · %s", e.distance, e.type),
+                                        fontSize = 11.sp,
+                                        color = VmColors.Muted,
+                                    )
                                 }
                                 SoftPillButton(
                                     "攻击",
@@ -645,7 +649,7 @@ private fun combatZhName(name: String): String = when (name.lowercase()) {
     "horse" -> "马"
     "husk" -> "尸壳"
     "drowned" -> "溺尸"
-    "stray" -> "流髅"
+    "stray" -> "流浪者"
     "phantom" -> "幻翼"
     "warden" -> "循声守卫"
     "piglin" -> "猪灵"
@@ -673,7 +677,7 @@ private fun CombatCompactField(
         modifier = modifier,
         singleLine = true,
         textStyle = TextStyle(fontSize = 13.sp),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         shape = RoundedCornerShape(12.dp),
         colors = vmTextFieldColors(),
     )

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -523,6 +524,7 @@ fun MapArtSupplyScreen(
     fun doSaveBoxes() {
         if (boxSaving) return
         val payload = ArrayList<MapArtSupplyBoxItem>()
+        var droppedZeros = 0
         for (item in boxDrafts) {
             val coords = ArrayList<MapArtSupplyCoord>()
             for (c in item.boxes) {
@@ -531,7 +533,10 @@ fun MapArtSupplyScreen(
                     showToast("潜影盒坐标必须是整数", NoticeTone.Danger)
                     return
                 }
-                if (parsed.x == 0 && parsed.y == 0 && parsed.z == 0) continue
+                if (parsed.x == 0 && parsed.y == 0 && parsed.z == 0) {
+                    droppedZeros += 1
+                    continue
+                }
                 coords.add(parsed)
             }
             payload.add(MapArtSupplyBoxItem(itemId = item.itemId, displayName = item.displayName, boxes = coords))
@@ -545,7 +550,8 @@ fun MapArtSupplyScreen(
             when (r) {
                 is ApiResult.Ok -> {
                     boxDirty = false
-                    showToast("潜影盒配置已保存（${r.data} 个坐标）")
+                    val note = if (droppedZeros > 0) "（已忽略 $droppedZeros 个 (0,0,0) 占位行）" else ""
+                    showToast("潜影盒配置已保存（${r.data} 个坐标）$note", if (droppedZeros > 0) NoticeTone.Warning else NoticeTone.Success)
                     reload += 1
                 }
                 is ApiResult.Err -> {
@@ -723,7 +729,7 @@ fun MapArtSupplyScreen(
 
     /* ───────────────────────── 页面骨架 ───────────────────────── */
 
-    Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding()) {
+    Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding().imePadding()) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -1130,6 +1136,7 @@ fun MapArtSupplyScreen(
                                 when (r) {
                                     is ApiResult.Ok -> {
                                         pendingTemplate = null
+                                        boxDirty = false
                                         showToast("已应用模板：${r.data.saved} 个坐标")
                                         reload += 1
                                     }
@@ -1143,7 +1150,9 @@ fun MapArtSupplyScreen(
                     },
                 ) { Text(if (templateApplying) "应用中…" else "确认应用", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold) }
             },
-            dismissButton = { TextButton(onClick = { pendingTemplate = null }) { Text("取消") } },
+            dismissButton = {
+                TextButton(enabled = !templateApplying, onClick = { pendingTemplate = null }) { Text("取消") }
+            },
         )
     }
 }

@@ -158,7 +158,7 @@ object AutoTradeApi {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 30_000
 
-    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun enc(s: String): String = ApiClient.enc(s)
 
     private inline fun <T> mapResult(
         r: ApiResult<JSONObject>,
@@ -199,11 +199,11 @@ object AutoTradeApi {
             )
         ) { Unit }
 
-    /** 全局启用/关闭：POST /api/plugins/villager_trade/enable|disable（无 body、无 bot_id）。 */
+    /** 全局启用/关闭：POST /api/plugins/villager_trade/enable|disable（无 bot_id）。 */
     fun setGlobalEnabled(baseUrl: String, token: String, enabled: Boolean): ApiResult<Unit> {
         val action = if (enabled) "enable" else "disable"
         return mapResult(
-            ApiClient.request("POST", baseUrl, "/api/plugins/$PLUGIN_NAME/$action", null, token)
+            ApiClient.request("POST", baseUrl, "/api/plugins/$PLUGIN_NAME/$action", JSONObject(), token)
         ) { Unit }
     }
 
@@ -212,7 +212,7 @@ object AutoTradeApi {
         val action = if (enabled) "enable" else "disable"
         return mapResult(
             ApiClient.request(
-                "POST", baseUrl, "/api/plugins/$PLUGIN_NAME/$action?bot_id=${enc(botId)}", null, token
+                "POST", baseUrl, "/api/plugins/$PLUGIN_NAME/$action?bot_id=${enc(botId)}", JSONObject(), token
             )
         ) { Unit }
     }
@@ -244,11 +244,7 @@ object AutoTradeApi {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             if (code !in 200..299) {
-                val detail = try {
-                    JSONObject(text).optString("detail", "")
-                } catch (_: Exception) {
-                    ""
-                }
+                val detail = ApiClient.parseErrorDetail(text)
                 val message = when {
                     detail.isNotBlank() -> detail
                     code == 401 -> "未登录或登录已过期"
@@ -259,7 +255,7 @@ object AutoTradeApi {
             }
             return ApiResult.Ok(if (text.isBlank()) JSONArray() else JSONArray(text))
         } catch (e: SocketTimeoutException) {
-            return ApiResult.Err("网络超时（30 秒），请检查服务器地址或网络后重试")
+            return ApiResult.Err("网络连接或响应超时，请检查服务器地址或网络后重试")
         } catch (e: UnknownHostException) {
             return ApiResult.Err("无法解析服务器地址，请检查服务器地址是否正确")
         } catch (e: IOException) {

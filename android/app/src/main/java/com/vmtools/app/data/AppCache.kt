@@ -44,18 +44,25 @@ object AppCache {
         return File(dir, name)
     }
 
-    /** 读缓存原文；没有 / 损坏 / 未初始化 → null。 */
-    fun get(key: String): String? {
+    data class CacheEntry(val data: String, val savedAt: Long)
+
+    /** 一次读盘同时取缓存原文与写入时间（避免 UI 连续两次读盘与解析 JSON）。 */
+    fun getEntry(key: String): CacheEntry? {
         synchronized(lock) {
             return try {
                 val f = fileFor(key) ?: return null
                 if (!f.exists()) return null
-                JSONObject(f.readText(Charsets.UTF_8)).optString("data", "").takeIf { it.isNotEmpty() }
+                val obj = JSONObject(f.readText(Charsets.UTF_8))
+                val data = obj.optString("data", "").takeIf { it.isNotEmpty() } ?: return null
+                CacheEntry(data = data, savedAt = obj.optLong("savedAt", 0L))
             } catch (_: Exception) {
                 null
             }
         }
     }
+
+    /** 读缓存原文；没有 / 损坏 / 未初始化 → null。 */
+    fun get(key: String): String? = getEntry(key)?.data
 
     /** 写缓存（覆盖）。value 是接口返回的原始 JSON 文本。 */
     fun put(key: String, value: String) {

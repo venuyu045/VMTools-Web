@@ -23,25 +23,93 @@ sealed class ApiResult<out T> {
 object ApiClient {
     private const val TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 30_000
+    private const val MAX_JSON_BYTES = 10L * 1024L * 1024L
+    private const val MAX_IMAGE_BYTES = 2L * 1024L * 1024L
+    private val SCHEME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
     fun normalizeBaseUrl(raw: String): String {
         var s = raw.trim()
         if (s.isEmpty()) return SessionStore.DEFAULT_BASE_URL
-        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://$s"
+        val lower = s.lowercase()
+        if (SCHEME_REGEX.containsMatchIn(s)) {
+            if (lower.startsWith("http://")) {
+                s = "http://" + s.substring(7)
+            } else if (lower.startsWith("https://")) {
+                s = "https://" + s.substring(8)
+            }
+            // 其他协议（如 ftp://）原样保留，交由 isValidBaseUrl 拒绝
+        } else {
+            s = "https://$s"
+        }
         return s.trimEnd('/')
     }
 
     fun isValidBaseUrl(raw: String): Boolean {
         val s = normalizeBaseUrl(raw)
+        if (s.any { it.isWhitespace() }) return false
         return try {
-            val u = URL(s)
-            (u.protocol == "http" || u.protocol == "https") && !u.host.isNullOrBlank()
+            val uri = java.net.URI(s)
+            val scheme = uri.scheme?.lowercase()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
         } catch (_: Exception) {
             false
         }
     }
 
-    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+    /** URL query 参数编码（空格 → +）。 */
+    internal fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+    /** URL path 段编码（空格 → %20，避免路径中出现字面 + 导致 404）。 */
+    internal fun encPath(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    /** 解析 FastAPI 错误响应中的 detail（兼容字符串和 422 校验数组）。 */
+    internal fun parseErrorDetail(text: String): String {
+        if (text.isBlank()) return ""
+        return try {
+            val obj = JSONObject(text)
+            when (val raw = obj.opt("detail")) {
+                is String -> raw.trim()
+                is org.json.JSONArray -> {
+                    val parts = ArrayList<String>(raw.length())
+                    for (i in 0 until raw.length()) {
+                        val item = raw.optJSONObject(i)
+                        if (item != null) {
+                            val msg = item.optString("msg", "").trim()
+                            val loc = item.optJSONArray("loc")
+                            val field = if (loc != null && loc.length() > 0) {
+                                loc.optString(loc.length() - 1, "").trim()
+                            } else ""
+                            if (msg.isNotBlank()) {
+                                parts.add(if (field.isNotBlank() && field != "body") "$field: $msg" else msg)
+                            }
+                        } else {
+                            val s = raw.optString(i, "").trim()
+                            if (s.isNotBlank()) parts.add(s)
+                        }
+                    }
+                    parts.joinToString("；")
+                }
+                else -> obj.optString("message", "").trim()
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** 按上限读取字节流，防止异常大响应导致 OOM。 */
+    private fun readBytesLimited(stream: java.io.InputStream, maxBytes: Long): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
 
     /** v0.3.0：从 private 放宽到 internal，供同包 `BotManageApi.kt` 复用（同一模块内可见）。 */
     internal fun request(
@@ -69,13 +137,15 @@ object ApiClient {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val bytes = if (stream != null) {
+                stream.use { readBytesLimited(it, MAX_JSON_BYTES) }
+                    ?: return ApiResult.Err("响应内容过大（超过 10 MB），已中止读取", code)
+            } else {
+                ByteArray(0)
+            }
+            val text = String(bytes, Charsets.UTF_8)
             if (code !in 200..299) {
-                val detail = try {
-                    JSONObject(text).optString("detail", "")
-                } catch (_: Exception) {
-                    ""
-                }
+                val detail = parseErrorDetail(text)
                 val message = when {
                     detail.isNotBlank() -> detail
                     code == 401 -> "未登录或登录已过期"
@@ -87,7 +157,7 @@ object ApiClient {
             val json = if (text.isBlank()) JSONObject() else JSONObject(text)
             return ApiResult.Ok(json)
         } catch (e: SocketTimeoutException) {
-            return ApiResult.Err("网络超时（30 秒），请检查服务器地址或网络后重试")
+            return ApiResult.Err("网络连接或响应超时，请检查服务器地址或网络后重试")
         } catch (e: UnknownHostException) {
             return ApiResult.Err("无法解析服务器地址，请检查服务器地址是否正确")
         } catch (e: IOException) {
@@ -202,17 +272,17 @@ object ApiClient {
         taskId: String,
         limit: Int = 200,
     ): ApiResult<MapArtLogsResponse> = mapResult(
-        request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/logs?limit=$limit", token = token),
+        request("GET", baseUrl, "/api/app/map-art/tasks/${encPath(taskId)}/logs?limit=$limit", token = token),
         ::parseMapArtLogs,
     )
 
     fun mapArtBotInventory(baseUrl: String, token: String, taskId: String): ApiResult<MapArtBotInventory> =
         mapResult(
-            request("GET", baseUrl, "/api/app/map-art/tasks/${enc(taskId)}/bots/inventory", token = token),
+            request("GET", baseUrl, "/api/app/map-art/tasks/${encPath(taskId)}/bots/inventory", token = token),
             ::parseMapArtBotInventory,
         )
 
-    /** 地图画任务 Bot 增删：action = add | remove，bot_id 为 mineflayer 实例的 instance_id。 */
+    /** 地图画任务 Bot 增删：action = add | remove，bot_id 为实例的 bot_id（非 instance_id）。 */
     fun mapArtManageBot(
         baseUrl: String,
         token: String,
@@ -222,7 +292,7 @@ object ApiClient {
     ): ApiResult<ControlResult> = mapResult(
         request(
             "POST", baseUrl,
-            "/api/build/map-art/tasks/${enc(taskId)}/bots",
+            "/api/build/map-art/tasks/${encPath(taskId)}/bots",
             JSONObject().put("action", action).put("bot_id", botId), token,
         )
     ) { o ->
@@ -234,13 +304,13 @@ object ApiClient {
 
     fun mfBotDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
         mapResult(
-            request("GET", baseUrl, "/api/app/mf-bots/${enc(instanceId)}", token = token),
+            request("GET", baseUrl, "/api/app/mf-bots/${encPath(instanceId)}", token = token),
             ::parseMfBotItem,
         )
 
     fun mccInstanceDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
         mapResult(
-            request("GET", baseUrl, "/api/app/mcc-instances/${enc(instanceId)}", token = token),
+            request("GET", baseUrl, "/api/app/mcc-instances/${encPath(instanceId)}", token = token),
             ::parseMfBotItem,
         )
 
@@ -260,7 +330,7 @@ object ApiClient {
     ): ApiResult<InstanceActionResult> = mapResult(
         request(
             "POST", baseUrl,
-            "/api/mcc/instances/${enc(instanceId)}/${enc(action)}",
+            "/api/mcc/instances/${encPath(instanceId)}/${encPath(action)}",
             JSONObject(), token,
         )
     ) { o ->
@@ -281,14 +351,14 @@ object ApiClient {
     ): ApiResult<Unit> = mapResult(
         request(
             "PATCH", baseUrl,
-            "/api/mcc/instances/${enc(instanceId)}",
+            "/api/mcc/instances/${encPath(instanceId)}",
             JSONObject().put("auto_reconnect", enabled), token,
         )
     ) { Unit }
 
     /** 删除实例：DELETE /api/mcc/instances/{id}（运行中后端会拒绝，提示照常展示）。 */
     fun deleteInstance(baseUrl: String, token: String, instanceId: String): ApiResult<Unit> =
-        mapResult(request("DELETE", baseUrl, "/api/mcc/instances/${enc(instanceId)}", token = token)) { Unit }
+        mapResult(request("DELETE", baseUrl, "/api/mcc/instances/${encPath(instanceId)}", token = token)) { Unit }
 
     /** 终端历史（只读，v0.2 只展示最近 100 行）。 */
     fun terminalHistory(
@@ -299,7 +369,7 @@ object ApiClient {
     ): ApiResult<TerminalHistoryResponse> = mapResult(
         request(
             "GET", baseUrl,
-            "/api/mcc/instances/${enc(instanceId)}/terminal/history?tail=$tail",
+            "/api/mcc/instances/${encPath(instanceId)}/terminal/history?tail=$tail",
             token = token,
         ),
         ::parseTerminalHistory,
@@ -315,7 +385,7 @@ object ApiClient {
     ): ApiResult<Unit> = mapResult(
         request(
             "POST", baseUrl,
-            "/api/mcc/instances/${enc(instanceId)}/terminal/input",
+            "/api/mcc/instances/${encPath(instanceId)}/terminal/input",
             JSONObject().put("input", input).put("append_newline", appendNewline), token,
         )
     ) { Unit }
@@ -348,7 +418,9 @@ object ApiClient {
                 setRequestProperty("Authorization", "Bearer $token")
             }
             if (conn.responseCode !in 200..299) return null
-            return conn.inputStream.use { it.readBytes() }
+            val contentType = conn.contentType?.lowercase().orEmpty()
+            if (contentType.isNotBlank() && !contentType.startsWith("image/")) return null
+            return conn.inputStream.use { readBytesLimited(it, MAX_IMAGE_BYTES) }
         } catch (_: Exception) {
             return null
         } finally {

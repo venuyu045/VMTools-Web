@@ -229,23 +229,34 @@ private fun BotTerminalPaneBody(
     }
     LaunchedEffect(query) { matchIndex = 0 }
 
-    // 仅在前台时轮询，退后台自动暂停（省电省流量；v0.4.0 ON_START 立即重启补拉一次）。
-    LaunchedEffect(reloadKey, instanceId, resumeTick) {
-        if (lines.isEmpty()) initialLoading = true
+    // 仅在前台时轮询，退后台自动暂停（省电省流量；ON_START 增量补拉不丢滚动历史）。
+    LaunchedEffect(reloadKey, instanceId, resumeTick, appInForeground) {
+        if (!appInForeground) return@LaunchedEffect
+        val incremental = lines.isNotEmpty() && lastSeq > 0
+        if (!incremental) initialLoading = true
         loadError = null
-        when (val first = withContext(Dispatchers.IO) {
-            fetchTerminalHistory(session.baseUrl, session.token, instanceId, 500, null)
-        }) {
+        val first = withContext(Dispatchers.IO) {
+            fetchTerminalHistory(session.baseUrl, session.token, instanceId, 500, if (incremental) lastSeq else null)
+        }
+        when (first) {
             is ApiResult.Ok -> {
                 val sorted = first.data.items.sortedBy { it.seq }
-                localEchoes = consumeLocalEchoes(localEchoes, sorted)
-                lines = sorted.takeLast(TERMINAL_MAX_LINES)
-                lastSeq = maxOf(first.data.lastSeq, sorted.lastOrNull()?.seq ?: 0)
+                if (incremental) {
+                    val fresh = sorted.filter { it.seq > lastSeq }
+                    if (fresh.isNotEmpty()) {
+                        localEchoes = consumeLocalEchoes(localEchoes, fresh)
+                        lines = (lines + fresh).takeLast(TERMINAL_MAX_LINES)
+                        lastSeq = maxOf(lastSeq, fresh.maxOf { it.seq })
+                    }
+                } else {
+                    localEchoes = consumeLocalEchoes(localEchoes, sorted)
+                    lines = sorted.takeLast(TERMINAL_MAX_LINES)
+                    lastSeq = maxOf(first.data.lastSeq, sorted.lastOrNull()?.seq ?: 0)
+                }
                 initialLoading = false
                 connected = true
                 while (true) {
                     delay(TERMINAL_POLL_MS)
-                    if (!appInForeground) continue // 退后台不轮询
                     when (val r = withContext(Dispatchers.IO) {
                         fetchTerminalHistory(session.baseUrl, session.token, instanceId, 500, lastSeq)
                     }) {
@@ -260,7 +271,10 @@ private fun BotTerminalPaneBody(
                         }
                         is ApiResult.Err -> {
                             connected = false
-                            if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                            if (r.code == 401) {
+                                onUnauthorized("登录已过期，请重新登录")
+                                break
+                            }
                         }
                     }
                 }
@@ -325,7 +339,7 @@ private fun BotTerminalPaneBody(
                 sending = false
                 when (r) {
                     is ApiResult.Ok -> {
-                        input = ""
+                        if (input.trim() == text) input = ""
                         val updated = (listOf(text) + history.filter { it != text }).take(50)
                         history = updated
                         historyIndex = -1
@@ -362,23 +376,29 @@ private fun BotTerminalPaneBody(
         input = history[historyIndex]
     }
 
-    // v0.4.0 C1：导出当前屏幕终端日志 → filesDir/downloads/vmtools-terminal-*.txt
+    // v0.4.0 C1：导出当前屏幕终端日志 → filesDir/downloads/vmtools-terminal-*.txt（IO 线程执行）
     fun exportTerminalLogs() {
-        try {
-            val dir = File(ctx.filesDir, "downloads")
-            if (!dir.exists()) dir.mkdirs()
-            val now = Date()
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
-            val file = File(dir, "vmtools-terminal-$instanceId-$stamp.txt")
-            val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
-            val body = displayLines.joinToString("\n") { d ->
-                val t = if (d.localEcho) clock.format(now) else formatClockTime(d.createdAt)
-                "[$t] [${d.stream.ifBlank { "-" }}] ${d.content}"
+        val snapshot = displayLines.toList()
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(ctx.filesDir, "downloads")
+                    if (!dir.exists()) dir.mkdirs()
+                    val now = Date()
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
+                    val safeId = instanceId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    val file = File(dir, "vmtools-terminal-$safeId-$stamp.txt")
+                    val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+                    val body = snapshot.joinToString("\n") { d ->
+                        val t = if (d.localEcho) clock.format(now) else formatClockTime(d.createdAt)
+                        "[$t] [${d.stream.ifBlank { "-" }}] ${d.content}"
+                    }
+                    file.writeText(if (body.isEmpty()) body else body + "\n", Charsets.UTF_8)
+                    file.absolutePath
+                }
             }
-            file.writeText(if (body.isEmpty()) body else body + "\n", Charsets.UTF_8)
-            Toast.makeText(ctx, "日志已导出：${file.absolutePath}", Toast.LENGTH_LONG).show()
-        } catch (e: Exception) {
-            Toast.makeText(ctx, "导出日志失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+            res.onSuccess { Toast.makeText(ctx, "日志已导出：$it", Toast.LENGTH_LONG).show() }
+                .onFailure { e -> Toast.makeText(ctx, "导出日志失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -626,6 +646,7 @@ private fun BotTerminalPaneBody(
                 TextButton(onClick = {
                     showClearConfirm = false
                     lines = emptyList()
+                    localEchoes = emptyList()
                 }) { Text("确认清屏", color = VmColors.Danger) }
             },
             dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } },

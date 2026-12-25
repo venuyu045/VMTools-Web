@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -117,6 +118,8 @@ fun BotDetailScreen(
     var viewerUrl by remember(instanceId) { mutableStateOf<String?>(null) }
     var viewerLoading by remember(instanceId) { mutableStateOf(false) }
     var viewerErr by remember(instanceId) { mutableStateOf<String?>(null) }
+    var viewerJob by remember(instanceId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val previewControlMutex = remember(instanceId) { kotlinx.coroutines.sync.Mutex() }
 
     fun showToast(msg: String, tone: NoticeTone = NoticeTone.Success) {
         toastMsg = msg
@@ -162,7 +165,13 @@ fun BotDetailScreen(
         if (!foreground) return@LaunchedEffect
         while (true) {
             val r = withContext(Dispatchers.IO) { BotManageApi.getBotState(session.baseUrl, session.token, liveBotId) }
-            if (r is ApiResult.Ok) liveState = r.data
+            when (r) {
+                is ApiResult.Ok -> liveState = r.data
+                is ApiResult.Err -> if (r.code == 401) {
+                    onUnauthorized("登录已过期，请重新登录")
+                    break
+                }
+            }
             delay(5000)
         }
     }
@@ -239,8 +248,10 @@ fun BotDetailScreen(
 
     val togglePreview: () -> Unit = {
         if (!previewExpanded) {
+            viewerJob?.cancel()
             previewExpanded = true
             viewerErr = null
+            viewerUrl = null
             val botId = loadedItem?.botId.orEmpty()
             if (botId.isBlank()) {
                 viewerErr = "该实例未绑定 Bot，无法加载 3D 预览"
@@ -248,16 +259,17 @@ fun BotDetailScreen(
                 viewerErr = "实例未运行，启动后可查看 3D 预览"
             } else {
                 viewerLoading = true
-                scope.launch {
+                viewerJob = scope.launch {
                     val r = withContext(Dispatchers.IO) { BotManageApi.viewerToken(session.baseUrl, session.token) }
+                    if (!previewExpanded) return@launch
                     viewerLoading = false
                     when (r) {
                         is ApiResult.Ok -> {
                             val base = ApiClient.normalizeBaseUrl(session.baseUrl).trimEnd('/')
-                            val encodedBot = URLEncoder.encode(botId, "UTF-8")
+                            val encodedBot = ApiClient.encPath(botId)
                             val token = r.data
                             viewerUrl = if (token.isBlank()) "$base/viewer/$encodedBot/"
-                            else "$base/viewer/$encodedBot/?t=${URLEncoder.encode(token, "UTF-8")}"
+                            else "$base/viewer/$encodedBot/?t=${ApiClient.enc(token)}"
                         }
                         is ApiResult.Err -> {
                             viewerErr = r.message
@@ -267,6 +279,8 @@ fun BotDetailScreen(
                 }
             }
         } else {
+            viewerJob?.cancel()
+            viewerJob = null
             previewExpanded = false
             viewerUrl = null
             viewerErr = null
@@ -462,8 +476,15 @@ fun BotDetailScreen(
                             onToggleControls = { previewControlsOpen = !previewControlsOpen },
                             onControl = { dir, pressed ->
                                 scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        BotManageApi.control(session.baseUrl, session.token, item.botId, dir, pressed)
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                        previewControlMutex.lock()
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                BotManageApi.control(session.baseUrl, session.token, item.botId, dir, pressed)
+                                            }
+                                        } finally {
+                                            previewControlMutex.unlock()
+                                        }
                                     }
                                 }
                             },
@@ -508,6 +529,7 @@ fun BotDetailScreen(
                             Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
+                                .imePadding()
                                 .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 14.dp)
                                 .padding(top = 8.dp, bottom = 20.dp),

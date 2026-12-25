@@ -372,7 +372,11 @@ fun TaskCenterScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     visibleTypeChips.forEach { chip ->
-                        val count = if (chip.key == "all") allTasks.size else (data.stats.byType[chip.key] ?: 0)
+                        val count = if (chip.key == "all") {
+                            data.stats.total.coerceAtLeast(allTasks.size)
+                        } else {
+                            data.stats.byType[chip.key] ?: 0
+                        }
                         VmFilterChip(
                             text = if (count > 0 || chip.key == "all") "${chip.label} $count" else chip.label,
                             selected = typeFilter == chip.key,

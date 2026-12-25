@@ -43,14 +43,20 @@ fun formatEta(seconds: Long?): String {
     }
 }
 
+private val FMT_MONTH_DAY_HM: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.US)
+private val FMT_CLOCK_HMS: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+private val OFFSET_NO_COLON_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
+private val HEX_COLOR_REGEX = Regex("^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+
 /**
  * 统一解析服务端 ISO 时间戳并转换为设备本地时区。
- * - 兼容带时区（Z / +00:00 / +08:00）与 SQLite 常见的无时区 naive UTC 字符串；
+ * - 兼容带时区（Z / +00:00 / +0000 / +08:00）与 SQLite 常见的无时区 naive UTC 字符串；
  * - 兼容空格分隔（"yyyy-MM-dd HH:mm:ss"）。
  */
 private fun parseServerTimeToLocal(iso: String?): ZonedDateTime? {
     if (iso.isNullOrBlank()) return null
     val normalized = iso.trim().replace(' ', 'T')
+        .replace(OFFSET_NO_COLON_REGEX, "$1:$2")
     return try {
         OffsetDateTime.parse(normalized).atZoneSameInstant(ZoneId.systemDefault())
     } catch (_: Exception) {
@@ -67,7 +73,7 @@ private fun parseServerTimeToLocal(iso: String?): ZonedDateTime? {
 fun formatTime(iso: String?): String {
     if (iso.isNullOrBlank()) return "—"
     return parseServerTimeToLocal(iso)
-        ?.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+        ?.format(FMT_MONTH_DAY_HM)
         ?: iso.trim().take(16).replace("T", " ")
 }
 
@@ -81,7 +87,7 @@ fun formatRelativeTime(iso: String?): String {
         diffSec < 3600L -> "${diffSec / 60L} 分钟前"
         diffSec < 86400L -> "${diffSec / 3600L} 小时前"
         diffSec < 172800L -> "昨天"
-        else -> local.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+        else -> local.format(FMT_MONTH_DAY_HM)
     }
 }
 
@@ -96,11 +102,23 @@ fun taskTypeLabelZh(type: String): String = when (type.lowercase()) {
     else -> type.ifBlank { "任务" }
 }
 
-fun formatCoord(v: Double): String =
-    if (v == Math.floor(v)) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
+fun formatCoord(v: Double): String {
+    if (!v.isFinite()) return "—"
+    return if (v == Math.floor(v) && v >= Long.MIN_VALUE.toDouble() && v <= Long.MAX_VALUE.toDouble()) {
+        v.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.1f", v)
+    }
+}
 
-fun formatDecimal(v: Double): String =
-    if (v == Math.floor(v)) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
+fun formatDecimal(v: Double): String {
+    if (!v.isFinite()) return "—"
+    return if (v == Math.floor(v) && v >= Long.MIN_VALUE.toDouble() && v <= Long.MAX_VALUE.toDouble()) {
+        v.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.1f", v)
+    }
+}
 
 /** 坐标区间统一格式化为「起始 ~ 结束」，避免负数拼出双减号（如 -9041--7990）。 */
 fun formatRange(start: Int, end: Int): String = "$start ~ $end"
@@ -155,6 +173,7 @@ fun copyToClipboard(context: Context, label: String, text: String, toastText: St
 /** "#RRGGBB" / "#AARRGGBB" → Compose Color；非法颜色返回 null（调用方用兜底色）。 */
 fun parseHexColor(hex: String): Color? {
     val s = hex.trim().removePrefix("#")
+    if (!HEX_COLOR_REGEX.matches(s)) return null
     return try {
         when (s.length) {
             6 -> Color(0xFF000000L or s.toLong(16))
@@ -245,7 +264,7 @@ fun botEngineLabel(raw: String): String = when (raw.trim().lowercase()) {
 
 /** 账号状态中文映射。 */
 fun userStatusLabel(raw: String): String = when (raw.trim().lowercase()) {
-    "active", "enabled", "normal" -> "正常"
+    "approved", "active", "enabled", "normal" -> "正常"
     "inactive", "disabled" -> "已禁用"
     "banned" -> "已封禁"
     "pending" -> "待审核"
@@ -435,7 +454,7 @@ fun formatCacheTime(ms: Long): String {
     if (ms <= 0) return "—"
     return try {
         java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            .format(FMT_MONTH_DAY_HM)
     } catch (_: Exception) {
         "—"
     }
@@ -446,7 +465,7 @@ fun formatClockTime(iso: String?): String {
     if (iso.isNullOrBlank()) return "—"
     val trimmed = iso.trim()
     return parseServerTimeToLocal(trimmed)
-        ?.format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+        ?.format(FMT_CLOCK_HMS)
         ?: trimmed.substringAfter('T', trimmed).let { it.substringAfter(' ', it) }.take(8)
 }
 

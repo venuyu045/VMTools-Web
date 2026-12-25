@@ -127,7 +127,10 @@ fun MainScreen(
     BackHandler(enabled = inDetailPage || tab != MainTab.Home) {
         when {
             overlay != null -> closeOverlay()
-            tab == MainTab.Tasks && mapArtRoute != null -> mapArtRoute = null
+            tab == MainTab.Tasks && mapArtRoute != null -> {
+                // 详情态（非空字符串）先退回任务列表页（""），列表态再退回任务中心（null）
+                mapArtRoute = if (mapArtRoute!!.isNotEmpty()) "" else null
+            }
             tab == MainTab.Manage && !botDetailId.isNullOrBlank() -> botDetailId = null
             tab == MainTab.Manage && !statusEngine.isNullOrBlank() -> statusEngine = null
             tab != MainTab.Home -> tab = MainTab.Home

@@ -313,36 +313,51 @@ async def _watch_scan_completion(warehouse_id: str) -> None:
         return
 
     from vmtools_next.core.warehouse_scan_service import persist_scan_results
-    Session = get_session_factory()
-    db = Session()
+    total = len(scanner._scan_queue) if scanner._scan_queue else 0
+    results = scanner.results
+    scanned = len(results)
+    failed = max(0, total - scanned)
+    state = scanner.state
+
+    def _persist_sync() -> dict | None:
+        Session = get_session_factory()
+        db = Session()
+        try:
+            if state == ScanState.COMPLETED:
+                return persist_scan_results(
+                    db, warehouse_id, results,
+                    total_containers=total, scanned_containers=scanned,
+                    failed_containers=failed, status="finished",
+                )
+            if state == ScanState.CANCELED and results:
+                return persist_scan_results(
+                    db, warehouse_id, results,
+                    total_containers=total, scanned_containers=scanned,
+                    failed_containers=failed, status="cancelled",
+                )
+            return None
+        finally:
+            db.close()
+
     try:
-        total = len(scanner._scan_queue) if scanner._scan_queue else 0
-        scanned = len(scanner.results)
-        failed = max(0, total - scanned)
-        if scanner.state == ScanState.COMPLETED:
-            summary = persist_scan_results(
-                db, warehouse_id, scanner.results,
-                total_containers=total, scanned_containers=scanned,
-                failed_containers=failed, status="finished",
-            )
-            await sio.emit("scan_alert", {
-                "type": "success",
-                "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品",
-            })
-        elif scanner.state == ScanState.CANCELED:
+        if state == ScanState.COMPLETED:
+            summary = await asyncio.to_thread(_persist_sync)
+            if summary:
+                await sio.emit("scan_alert", {
+                    "type": "success",
+                    "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品",
+                })
+        elif state == ScanState.CANCELED:
             # 保留已扫描部分
-            if scanner.results:
-                persist_scan_results(db, warehouse_id, scanner.results,
-                                     total_containers=total, scanned_containers=scanned,
-                                     failed_containers=failed, status="cancelled")
+            if results:
+                await asyncio.to_thread(_persist_sync)
             await sio.emit("scan_alert", {"type": "info", "message": f"扫描已取消（已保存 {scanned}/{total} 容器）"})
-        elif scanner.state == ScanState.FAILED:
+        elif state == ScanState.FAILED:
             await sio.emit("scan_alert", {"type": "error", "message": "扫描失败"})
     except Exception as e:
         logger.error("Persist scan results failed for {}: {}", warehouse_id, e)
         await sio.emit("scan_alert", {"type": "error", "message": f"扫描结果保存失败: {e}"})
     finally:
-        db.close()
         _SCANNERS.pop(warehouse_id, None)
 
 

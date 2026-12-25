@@ -1,6 +1,7 @@
 package com.vmtools.app.ui
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -29,10 +30,9 @@ import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.Session
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 
-/** 皮肤头像内存缓存（进程内）：key = "$subTab:$instanceId"。 */
-private val avatarMemoryCache = ConcurrentHashMap<String, ImageBitmap>()
+/** 皮肤头像内存缓存（限容 64 张，按 server baseUrl 隔离避免切服串头像）。 */
+private val avatarMemoryCache = LruCache<String, ImageBitmap>(64)
 
 /**
  * Bot 皮肤头像（v0.2.0 B3）。
@@ -50,18 +50,19 @@ fun BotAvatar(
     corner: Dp = 16.dp,
     bgColor: Color = Color(0xFF9A958A),
 ) {
-    val key = "$subTab:$instanceId"
-    var bitmap by remember(subTab, instanceId) { mutableStateOf(avatarMemoryCache[key]) }
-    LaunchedEffect(subTab, instanceId) {
+    val key = "${session.baseUrl}|$subTab|$instanceId"
+    var bitmap by remember(key) { mutableStateOf(avatarMemoryCache.get(key)) }
+    LaunchedEffect(key, session.token) {
         if (bitmap != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             val basePath = if (subTab == 0) "/api/app/mf-bots" else "/api/app/mcc-instances"
-            val bytes = ApiClient.fetchBytes(session.baseUrl, session.token, "$basePath/$instanceId/avatar")
+            val encId = ApiClient.encPath(instanceId)
+            val bytes = ApiClient.fetchBytes(session.baseUrl, session.token, "$basePath/$encId/avatar")
             if (bytes == null) null
             else runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
         }
         if (loaded != null) {
-            avatarMemoryCache[key] = loaded
+            avatarMemoryCache.put(key, loaded)
             bitmap = loaded
         }
     }
