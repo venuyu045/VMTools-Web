@@ -43,6 +43,8 @@ import com.vmtools.app.data.AutoTradeApi
 import com.vmtools.app.data.AutoTradeBotStatus
 import com.vmtools.app.data.AutoTradeConfigPayload
 import com.vmtools.app.data.AutoTradePlugin
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import com.vmtools.app.data.Session
 import com.vmtools.app.data.autoTradeDefaultConfig
 import com.vmtools.app.ui.theme.VmColors
@@ -736,10 +738,10 @@ private suspend fun fetchAutoTradePage(session: Session): ApiResult<AutoTradePag
         )
     }
 
-    val (configResult, statusResult, botsResult) = kotlinx.coroutines.coroutineScope {
-        val cDef = kotlinx.coroutines.async { AutoTradeApi.getConfig(session.baseUrl, session.token) }
-        val sDef = kotlinx.coroutines.async { AutoTradeApi.getStatus(session.baseUrl, session.token) }
-        val bDef = kotlinx.coroutines.async { ApiClient.mfBots(session.baseUrl, session.token) }
+    val (configResult, statusResult, botsResult) = coroutineScope {
+        val cDef = async { AutoTradeApi.getConfig(session.baseUrl, session.token) }
+        val sDef = async { AutoTradeApi.getStatus(session.baseUrl, session.token) }
+        val bDef = async { ApiClient.mfBots(session.baseUrl, session.token) }
         Triple(cDef.await(), sDef.await(), bDef.await())
     }
     val configData = when (configResult) {
