@@ -94,6 +94,8 @@ export const useWarehouseStore = defineStore('warehouse', {
       this.scanScanned = data.scanned_containers || 0
       this.scanTotal = data.total_containers || 0
       this.scanItems = data.items_scanned || 0
+      this.scanSpeed = data.speed ?? 0
+      this.scanEta = data.eta_seconds ?? null
       return data
     },
     async fetchScanQueue() {

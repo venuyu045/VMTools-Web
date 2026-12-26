@@ -111,14 +111,16 @@ object ApiClient {
         return out.toByteArray()
     }
 
-    /** v0.3.0：从 private 放宽到 internal，供同包 `BotManageApi.kt` 复用（同一模块内可见）。 */
-    internal fun request(
+    /**
+     * 发送 HTTP 请求并返回原始响应文本（支持顶层 JSON 对象 / 数组）。
+     */
+    internal fun requestRaw(
         method: String,
         baseUrl: String,
         path: String,
         body: JSONObject? = null,
         token: String? = null,
-    ): ApiResult<JSONObject> {
+    ): ApiResult<String> {
         var conn: HttpURLConnection? = null
         try {
             val url = URL(normalizeBaseUrl(baseUrl) + path)
@@ -154,20 +156,51 @@ object ApiClient {
                 }
                 return ApiResult.Err(message, code)
             }
-            val json = if (text.isBlank()) JSONObject() else JSONObject(text)
-            return ApiResult.Ok(json)
+            return ApiResult.Ok(text)
         } catch (e: SocketTimeoutException) {
             return ApiResult.Err("网络连接或响应超时，请检查服务器地址或网络后重试")
         } catch (e: UnknownHostException) {
             return ApiResult.Err("无法解析服务器地址，请检查服务器地址是否正确")
         } catch (e: IOException) {
             return ApiResult.Err("网络连接失败：${e.message ?: "未知错误"}")
-        } catch (e: JSONException) {
-            return ApiResult.Err("数据解析失败：${e.message ?: "返回格式不对"}")
         } catch (e: Exception) {
             return ApiResult.Err("请求出错：${e.message ?: "未知错误"}")
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /** 发送请求并解析顶层 JSON 数组响应（如 /api/warehouses、/api/dispatch/bots）。 */
+    internal fun requestArray(
+        method: String,
+        baseUrl: String,
+        path: String,
+        body: JSONObject? = null,
+        token: String? = null,
+    ): ApiResult<org.json.JSONArray> = when (val r = requestRaw(method, baseUrl, path, body, token)) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> try {
+            val txt = r.data.trim()
+            ApiResult.Ok(if (txt.isEmpty()) org.json.JSONArray() else org.json.JSONArray(txt))
+        } catch (e: JSONException) {
+            ApiResult.Err("数据解析失败：${e.message ?: "返回格式不对"}")
+        }
+    }
+
+    /** v0.3.0：从 private 放宽到 internal，供同包 `BotManageApi.kt` 复用（同一模块内可见）。 */
+    internal fun request(
+        method: String,
+        baseUrl: String,
+        path: String,
+        body: JSONObject? = null,
+        token: String? = null,
+    ): ApiResult<JSONObject> = when (val r = requestRaw(method, baseUrl, path, body, token)) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> try {
+            val txt = r.data
+            ApiResult.Ok(if (txt.isBlank()) JSONObject() else JSONObject(txt))
+        } catch (e: JSONException) {
+            ApiResult.Err("数据解析失败：${e.message ?: "返回格式不对"}")
         }
     }
 
@@ -401,13 +434,27 @@ object ApiClient {
         ::parseAppRevision,
     )
 
+    /** 条件请求二进制资源结果（支持 ETag / 304 协商缓存）。 */
+    sealed class FetchBytesResult {
+        data class Ok(val bytes: ByteArray, val etag: String?) : FetchBytesResult()
+        object NotModified : FetchBytesResult()
+        data class Error(val code: Int? = null) : FetchBytesResult()
+    }
+
     /**
-     * 取二进制资源（皮肤站头像）：GET path，带 Authorization: Bearer token。
-     * 成功 → ByteArray；任何失败（404/网络/解析）→ null（调用方回退首字母头像）。
+     * 带 If-None-Match 条件的二进制请求（用于头像本地磁盘缓存静默校验）。
+     * - 200 image 响应 → Ok(bytes, etag)
+     * - 304 Not Modified → NotModified（零图片下载流量）
+     * - 其他/异常 → Error(code)
      */
-    fun fetchBytes(baseUrl: String, token: String, path: String): ByteArray? {
+    fun fetchBytesConditional(
+        baseUrl: String,
+        token: String,
+        path: String,
+        ifNoneMatch: String? = null,
+    ): FetchBytesResult {
         var conn: HttpURLConnection? = null
-        try {
+        return try {
             val url = URL(normalizeBaseUrl(baseUrl) + path)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -416,15 +463,39 @@ object ApiClient {
                 useCaches = false
                 setRequestProperty("Accept", "image/png")
                 setRequestProperty("Authorization", "Bearer $token")
+                if (!ifNoneMatch.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", ifNoneMatch)
+                }
             }
-            if (conn.responseCode !in 200..299) return null
-            val contentType = conn.contentType?.lowercase().orEmpty()
-            if (contentType.isNotBlank() && !contentType.startsWith("image/")) return null
-            return conn.inputStream.use { readBytesLimited(it, MAX_IMAGE_BYTES) }
+            val code = conn.responseCode
+            when {
+                code == HttpURLConnection.HTTP_NOT_MODIFIED -> FetchBytesResult.NotModified
+                code in 200..299 -> {
+                    val contentType = conn.contentType?.lowercase().orEmpty()
+                    if (contentType.isNotBlank() && !contentType.startsWith("image/")) {
+                        FetchBytesResult.Error(code)
+                    } else {
+                        val bytes = conn.inputStream.use { readBytesLimited(it, MAX_IMAGE_BYTES) }
+                        if (bytes == null) FetchBytesResult.Error(code)
+                        else FetchBytesResult.Ok(bytes, conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() })
+                    }
+                }
+                else -> FetchBytesResult.Error(code)
+            }
         } catch (_: Exception) {
-            return null
+            FetchBytesResult.Error(null)
         } finally {
             conn?.disconnect()
         }
     }
+
+    /**
+     * 取二进制资源（皮肤站头像）：GET path，带 Authorization: Bearer token。
+     * 成功 → ByteArray；任何失败（404/网络/解析）→ null（调用方回退首字母头像）。
+     */
+    fun fetchBytes(baseUrl: String, token: String, path: String): ByteArray? =
+        when (val r = fetchBytesConditional(baseUrl, token, path, null)) {
+            is FetchBytesResult.Ok -> r.bytes
+            else -> null
+        }
 }

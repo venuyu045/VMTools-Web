@@ -53,6 +53,8 @@ _OVERVIEW_ITEM_KEYS = {
     "scan_scanned",
     "scan_total",
     "scan_items",
+    "scan_speed",
+    "scan_eta_seconds",
     "queue_position",
 }
 
@@ -177,8 +179,8 @@ def test_revision_v050_changes_when_projection_build_task_created(env):
     assert after["parts"]["projection_build"] != before["parts"]["projection_build"]
     assert after["parts"]["projection_build"].endswith("|1")
     assert after["revision"] != before["revision"]
-    # 旧 key 的值不受新模型影响
-    for key in ("home", "mf_bots", "mcc_instances", "map_art", "tasks"):
+    # 旧 key 中 mf_bots / mcc_instances / map_art / tasks 不受新模型影响（home 自 v0.6.0 起已纳入 pb 签名）
+    for key in ("mf_bots", "mcc_instances", "map_art", "tasks"):
         assert after["parts"][key] == before["parts"][key]
 
 

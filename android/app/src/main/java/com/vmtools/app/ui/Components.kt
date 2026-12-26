@@ -628,16 +628,18 @@ fun OutlinedPillButton(
     bg: Color = VmColors.Elev,
     enabled: Boolean = true,
     fontSize: Int = 13,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 8.dp,
 ) {
     val shape = RoundedCornerShape(99.dp)
     Box(
         modifier = modifier
-            .heightIn(min = 38.dp)
+            .heightIn(min = if (verticalPadding < 8.dp) 32.dp else 38.dp)
             .clip(shape)
             .background(if (enabled) bg else bg.copy(alpha = 0.5f))
             .border(1.dp, if (enabled) borderColor else VmColors.BorderSubtle, shape)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
         contentAlignment = Alignment.Center,
     ) {
         Text(

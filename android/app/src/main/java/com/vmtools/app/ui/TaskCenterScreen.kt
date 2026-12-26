@@ -31,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,11 +47,13 @@ import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.AppCache
 import com.vmtools.app.data.Session
+import com.vmtools.app.data.TasksDispatchApi
 import com.vmtools.app.data.UnifiedTaskItem
 import com.vmtools.app.data.UnifiedTasksOverview
 import com.vmtools.app.data.parseUnifiedTasksOverview
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -105,14 +108,15 @@ private fun unifiedTypeIcon(type: String): Int = when (type.lowercase()) {
 
 /**
  * 统一任务中心（底部「任务」Tab 主页）：
- * - 跨全类型展示：地图画 / 投影建造 2.0 / 仓库扫描 / 物流 / 自动交易 / 手动工作；
- * - 顶部置顶「正在运行」高亮卡片，确保一眼看清当前全部活跃任务；
- * - 下方支持搜索 + 类型筛选（自动收起 0 条目的冷门类型）+ 状态筛选；
- * - 仅监听 /api/app/revision 的 all_tasks 分片，避免无关表更新引起重拉。
+ * 顶部紧凑 3 段切换：总览 | 任务管理 | 调度中心
+ * - 总览：跨全类型展示 + 运行中置顶 + 搜索/筛选 + 卡片「⋮」快捷控制（暂停/继续/停止/派发/删除）；
+ * - 任务管理：全功能移植 TaskManageView.vue（定时任务新建/完整编辑/启停/自动上下线 + 手动工作标记）；
+ * - 调度中心：全功能移植 DispatchCenterView.vue（服务器维护状态/探活/折叠配置与历史 + Bot 排布/队列/折叠背包与 AFK）。
  */
 @Composable
 fun TaskCenterScreen(
     session: Session,
+    initialSection: Int = 0,
     onOpenMapArtTask: (String) -> Unit,
     onOpenMapArtList: () -> Unit,
     onOpenProjection: () -> Unit,
@@ -122,6 +126,14 @@ fun TaskCenterScreen(
     onRunningCountChange: (Int) -> Unit = {},
     onUnauthorized: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    var section by remember(initialSection) { mutableStateOf(initialSection.coerceIn(0, 2)) }
+    var subReloadKey by remember { mutableStateOf(0) }
+    var createSchedTrigger by remember { mutableStateOf(0) }
+    var toastText by remember { mutableStateOf<String?>(null) }
+    var toastTone by remember { mutableStateOf(NoticeTone.Info) }
+    var deleteMapArtTarget by remember { mutableStateOf<UnifiedTaskItem?>(null) }
+
     val cacheKey = "tasks:overview"
     val cached = remember {
         AppCache.get(cacheKey)?.let { raw ->
@@ -171,8 +183,8 @@ fun TaskCenterScreen(
         }
     }
 
-    // 仅监听 all_tasks 分片：地图画、投影、扫描、物流、自动交易、手动工作任一变动即刷新
-    ContentRevisionEffect(session, part = "all_tasks") { reload += 1 }
+    // 仅在「总览」子视图监听 all_tasks 分片：任务管理与调度中心有各自独立分片，避免无谓重拉
+    ContentRevisionEffect(session, part = "all_tasks", enabled = section == 0, onUnauthorized = onUnauthorized) { reload += 1 }
 
     val openTask: (UnifiedTaskItem) -> Unit = { item ->
         when (item.type.lowercase()) {
@@ -189,85 +201,167 @@ fun TaskCenterScreen(
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .padding(top = 8.dp, bottom = 20.dp),
-    ) {
-        val successData = (state as? UiState.Success)?.data
-        val subtitle = when {
-            refreshing && successData != null -> "正在同步最新任务…"
-            successData != null && successData.stats.running > 0 ->
-                "${successData.stats.running} 个运行中 · 共 ${successData.total} 条任务"
-            successData != null -> "当前空闲 · 共 ${successData.total} 条记录"
-            else -> "地图画 · 投影 · 扫描 · 物流 · 自动交易"
-        }
-
-        PageHeader(
-            title = "任务中心",
-            subtitle = subtitle,
-            trailing = {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box {
-                        RoundIconButton(
-                            iconRes = R.drawable.ic_add,
-                            contentDescription = "新建任务",
-                            onClick = { showCreateMenu = true },
-                            size = 34.dp,
-                            tint = VmColors.White,
-                            bg = VmColors.Accent,
-                            borderColor = VmColors.Accent,
-                        )
-                        DropdownMenu(
-                            expanded = showCreateMenu,
-                            onDismissRequest = { showCreateMenu = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("上传地图画投影") },
-                                onClick = {
-                                    showCreateMenu = false
-                                    showUploadMapArt = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("进入地图画任务管理") },
-                                onClick = {
-                                    showCreateMenu = false
-                                    onOpenMapArtList()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("进入投影建造 2.0") },
-                                onClick = {
-                                    showCreateMenu = false
-                                    onOpenProjection()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("进入仓库扫描") },
-                                onClick = {
-                                    showCreateMenu = false
-                                    onOpenWarehouse(null)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("进入自动交易") },
-                                onClick = {
-                                    showCreateMenu = false
-                                    onOpenAutoTrade()
-                                },
-                            )
-                        }
-                    }
-                    RoundIconButton(R.drawable.ic_refresh, "刷新", onClick = { reload += 1 }, size = 34.dp)
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp, bottom = 24.dp),
+        ) {
+            val successData = (state as? UiState.Success)?.data
+            val headerTitle = when (section) {
+                1 -> "任务管理"
+                2 -> "调度中心"
+                else -> "任务中心"
+            }
+            val subtitle = when (section) {
+                1 -> "定时任务编辑 · Bot 手动工作标记"
+                2 -> "维护状态探活 · Bot 排布 · 队列与 AFK"
+                else -> when {
+                    refreshing && successData != null -> "正在同步最新任务…"
+                    successData != null && successData.stats.running > 0 ->
+                        "${successData.stats.running} 个运行中 · 共 ${successData.total} 条任务"
+                    successData != null -> "当前空闲 · 共 ${successData.total} 条记录"
+                    else -> "地图画 · 投影 · 扫描 · 物流 · 自动交易"
                 }
-            },
-        )
+            }
+
+            PageHeader(
+                title = headerTitle,
+                subtitle = subtitle,
+                trailing = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box {
+                            RoundIconButton(
+                                iconRes = R.drawable.ic_add,
+                                contentDescription = "新建任务",
+                                onClick = { showCreateMenu = true },
+                                size = 34.dp,
+                                tint = VmColors.White,
+                                bg = VmColors.Accent,
+                                borderColor = VmColors.Accent,
+                            )
+                            DropdownMenu(
+                                expanded = showCreateMenu,
+                                onDismissRequest = { showCreateMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("新建定时任务") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        section = 1
+                                        createSchedTrigger += 1
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("上传地图画投影") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        showUploadMapArt = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("进入地图画任务管理") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        onOpenMapArtList()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("进入投影建造 2.0") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        onOpenProjection()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("进入仓库扫描") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        onOpenWarehouse(null)
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("进入自动交易") },
+                                    onClick = {
+                                        showCreateMenu = false
+                                        onOpenAutoTrade()
+                                    },
+                                )
+                            }
+                        }
+                        RoundIconButton(
+                            R.drawable.ic_refresh,
+                            "刷新",
+                            onClick = {
+                                reload += 1
+                                subReloadKey += 1
+                            },
+                            size = 34.dp,
+                        )
+                    }
+                },
+            )
+
+            // 顶部 3 段紧凑胶囊：总览 | 任务管理 | 调度中心
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, bottom = 10.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(VmColors.Track)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                listOf("总览", "任务管理", "调度中心").forEachIndexed { idx, label ->
+                    val on = section == idx
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (on) VmColors.Card else Color.Transparent)
+                            .clickable { section = idx }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 13.sp,
+                            fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                            color = if (on) VmColors.Ink else VmColors.Sec,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            if (section == 1) {
+                TaskManagePane(
+                    session = session,
+                    externalReloadKey = subReloadKey,
+                    openCreateTrigger = createSchedTrigger,
+                    onToast = { msg, tone ->
+                        toastText = msg
+                        toastTone = tone
+                    },
+                    onUnauthorized = onUnauthorized,
+                )
+            } else if (section == 2) {
+                DispatchCenterPane(
+                    session = session,
+                    externalReloadKey = subReloadKey,
+                    onOpenMapArtTask = onOpenMapArtTask,
+                    onToast = { msg, tone ->
+                        toastText = msg
+                        toastTone = tone
+                    },
+                    onUnauthorized = onUnauthorized,
+                )
+            } else {
 
         // 仅在同步失败时弹出提示条，平时同步中由副标题承载，避免布局跳动
         if (refreshErr != null) {
@@ -439,13 +533,49 @@ fun TaskCenterScreen(
                         )
                     }
                     else -> {
+                        val quickControl: (UnifiedTaskItem, String) -> Unit = { task, action ->
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) {
+                                    ApiClient.control(session.baseUrl, session.token, task.id, action)
+                                }
+                                when (r) {
+                                    is ApiResult.Ok -> {
+                                        val actZh = when (action) {
+                                            "pause" -> "已暂停"
+                                            "resume" -> "已恢复"
+                                            "stop" -> "已停止"
+                                            "start" -> "已开始"
+                                            else -> "已执行"
+                                        }
+                                        toastText = "${task.name}：$actZh"
+                                        toastTone = NoticeTone.Success
+                                        reload += 1
+                                    }
+                                    is ApiResult.Err -> {
+                                        if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                                        else {
+                                            toastText = r.message
+                                            toastTone = NoticeTone.Danger
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if (runningShown.isNotEmpty() && statusFilter == UnifiedStatusFilter.All) {
                             SectionTitle(
                                 title = "正在进行 (${runningShown.size})",
                                 modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
                             )
                             runningShown.forEach { task ->
-                                UnifiedTaskCard(task = task, highlight = true, onClick = { openTask(task) })
+                                UnifiedTaskCard(
+                                    task = task,
+                                    highlight = true,
+                                    onClick = { openTask(task) },
+                                    onControl = { act -> quickControl(task, act) },
+                                    onDelete = { deleteMapArtTarget = task },
+                                    onOpenDispatch = { section = 2 },
+                                )
                             }
                             if (otherShown.isNotEmpty()) {
                                 SectionTitle(
@@ -454,7 +584,14 @@ fun TaskCenterScreen(
                                 )
                             }
                             otherShown.forEach { task ->
-                                UnifiedTaskCard(task = task, highlight = false, onClick = { openTask(task) })
+                                UnifiedTaskCard(
+                                    task = task,
+                                    highlight = false,
+                                    onClick = { openTask(task) },
+                                    onControl = { act -> quickControl(task, act) },
+                                    onDelete = { deleteMapArtTarget = task },
+                                    onOpenDispatch = { section = 2 },
+                                )
                             }
                         } else {
                             shown.forEach { task ->
@@ -462,6 +599,9 @@ fun TaskCenterScreen(
                                     task = task,
                                     highlight = unifiedStatusBucket(task.status) == "running",
                                     onClick = { openTask(task) },
+                                    onControl = { act -> quickControl(task, act) },
+                                    onDelete = { deleteMapArtTarget = task },
+                                    onOpenDispatch = { section = 2 },
                                 )
                             }
                         }
@@ -469,6 +609,51 @@ fun TaskCenterScreen(
                 }
             }
         }
+            }
+        }
+
+        VmFloatingToast(
+            text = toastText,
+            tone = toastTone,
+            onDismiss = { toastText = null },
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
+        )
+    }
+
+    deleteMapArtTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteMapArtTarget = null },
+            containerColor = VmColors.Bg,
+            title = { Text("删除地图画任务？", fontWeight = FontWeight.Bold) },
+            text = { Text("确认删除「${target.name}」吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteMapArtTarget = null
+                    scope.launch {
+                        val r = withContext(Dispatchers.IO) {
+                            TasksDispatchApi.deleteMapArtTask(session.baseUrl, session.token, target.id)
+                        }
+                        when (r) {
+                            is ApiResult.Ok -> {
+                                toastText = "已删除「${target.name}」"
+                                toastTone = NoticeTone.Success
+                                reload += 1
+                            }
+                            is ApiResult.Err -> {
+                                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                                else {
+                                    toastText = r.message
+                                    toastTone = NoticeTone.Danger
+                                }
+                            }
+                        }
+                    }
+                }) { Text("确认删除", color = VmColors.Danger, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteMapArtTarget = null }) { Text("取消") }
+            },
+        )
     }
 
     if (showUploadMapArt) {
@@ -565,6 +750,9 @@ private fun UnifiedTaskCard(
     task: UnifiedTaskItem,
     highlight: Boolean,
     onClick: () -> Unit,
+    onControl: ((String) -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    onOpenDispatch: (() -> Unit)? = null,
 ) {
     val (typeFg, typeBg) = unifiedTypeColors(task.type)
     val statusColors = mapStatusColors(task.status)
@@ -577,6 +765,8 @@ private fun UnifiedTaskCard(
         "paused", "queued" -> VmColors.Warning
         else -> VmColors.Accent
     }
+    var showMenu by remember(task.id) { mutableStateOf(false) }
+    val isMapArt = task.type.equals("map_art", ignoreCase = true)
 
     VmCard(
         padding = 12.dp,
@@ -640,6 +830,45 @@ private fun UnifiedTaskCard(
                 fg = statusColors.fg,
                 bg = statusColors.bg,
             )
+            if (isMapArt && onControl != null) {
+                Box {
+                    Box(
+                        Modifier
+                            .padding(start = 4.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable { showMenu = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_more_vert),
+                            contentDescription = "更多操作",
+                            tint = VmColors.Muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        if (bucket == "running") {
+                            DropdownMenuItem(text = { Text("暂停") }, onClick = { showMenu = false; onControl("pause") })
+                        }
+                        if (bucket == "paused") {
+                            DropdownMenuItem(text = { Text("继续") }, onClick = { showMenu = false; onControl("resume") })
+                        }
+                        if (bucket == "draft" || bucket == "queued") {
+                            DropdownMenuItem(text = { Text("开始") }, onClick = { showMenu = false; onControl("start") })
+                        }
+                        if (bucket == "running" || bucket == "paused") {
+                            DropdownMenuItem(text = { Text("停止", color = VmColors.Danger) }, onClick = { showMenu = false; onControl("stop") })
+                        }
+                        if (onOpenDispatch != null) {
+                            DropdownMenuItem(text = { Text("前往调度中心派发") }, onClick = { showMenu = false; onOpenDispatch() })
+                        }
+                        if (bucket != "running" && onDelete != null) {
+                            DropdownMenuItem(text = { Text("删除", color = VmColors.Danger) }, onClick = { showMenu = false; onDelete() })
+                        }
+                    }
+                }
+            }
         }
 
         if (showProgress) {

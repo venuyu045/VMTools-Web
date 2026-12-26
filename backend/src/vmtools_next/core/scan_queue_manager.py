@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import os
 import time
@@ -186,8 +187,59 @@ class ScanQueueManager:
         self._poll_interval = poll_interval
         self._scanners: dict[str, object] = {}   # queue_id -> WarehouseScanner
         self._started_at: dict[str, float] = {}  # queue_id -> wall time
+        self._paused_total: dict[str, float] = {}  # queue_id -> 累计暂停秒数
+        self._paused_since: dict[str, float] = {}  # queue_id -> 当前暂停起始时间戳
+        self._speed_samples: dict[str, deque[tuple[float, int]]] = {}  # queue_id -> 滑动窗口 (ts, scanned)
+        self._live_progress: dict[str, dict] = {}  # warehouse_id -> 实时内存进度（供 HTTP 秒级轮询）
         self._scheduler_task: asyncio.Task | None = None
         self._running = False
+
+    def get_live_progress(self, warehouse_id: str) -> dict | None:
+        """返回指定仓库的实时内存进度快照（浅拷贝，零 DB 开销）。"""
+        snap = self._live_progress.get(str(warehouse_id))
+        return dict(snap) if snap is not None else None
+
+    def get_all_live_progress(self) -> dict[str, dict]:
+        """返回全部仓库的实时内存进度快照副本（零 DB 开销）。"""
+        return {k: dict(v) for k, v in self._live_progress.items()}
+
+    def _compute_speed_and_eta(
+        self,
+        qid: str,
+        scanned: int,
+        total: int,
+        now: float,
+    ) -> tuple[float, float | None, float]:
+        """计算有效耗时、实时扫描速度（容器/秒）与预计剩余秒数（自动扣除暂停时长）。"""
+        started = self._started_at.get(qid, now)
+        paused = self._paused_total.get(qid, 0.0)
+        if qid in self._paused_since:
+            paused += max(0.0, now - self._paused_since[qid])
+        elapsed = max(0.05, now - started - paused)
+
+        # 维护约 5 秒滑动窗口以反映实时瞬时速度；避免单帧抖动，窗口过短时回退平均速度
+        samples = self._speed_samples.get(qid)
+        if samples is None:
+            samples = deque(maxlen=64)
+            self._speed_samples[qid] = samples
+        if not samples or (now - samples[-1][0]) >= 0.2 or scanned >= total:
+            samples.append((now, scanned))
+        cutoff = now - 5.0
+        while len(samples) > 2 and samples[0][0] < cutoff:
+            samples.popleft()
+
+        speed = 0.0
+        if len(samples) >= 2:
+            dt = samples[-1][0] - samples[0][0]
+            ds = samples[-1][1] - samples[0][1]
+            if dt >= 0.8 and ds >= 0:
+                speed = ds / dt
+        if speed <= 0.0 and scanned > 0:
+            speed = scanned / elapsed
+
+        speed = round(speed, 2) if speed > 0 else 0.0
+        eta = round((total - scanned) / speed, 1) if (speed > 0 and total > scanned) else None
+        return speed, eta, round(elapsed, 2)
 
     # ── 生命周期 ──
     async def start(self) -> None:
@@ -326,6 +378,14 @@ class ScanQueueManager:
                     q.status = "paused"
                     db.commit()
                     _sync_scan_status("paused")
+                    now_p = time.time()
+                    self._paused_since.setdefault(queue_id, now_p)
+                    live = self._live_progress.get(q.warehouse_id)
+                    if live is not None:
+                        live["status"] = "paused"
+                        live["speed"] = 0.0
+                        live["eta_seconds"] = None
+                        live["updated_at"] = now_p
                 elif q.status == "pending":
                     q.status = "paused"
                     db.commit()
@@ -338,6 +398,16 @@ class ScanQueueManager:
                         await scanner.resume()
                         q.status = "running"
                         _sync_scan_status("scanning")
+                        now_r = time.time()
+                        ps = self._paused_since.pop(queue_id, None)
+                        if ps is not None:
+                            self._paused_total[queue_id] = self._paused_total.get(queue_id, 0.0) + max(0.0, now_r - ps)
+                        # 清空旧速度样本，避免暂停前样本造成恢复瞬间速度跳变
+                        self._speed_samples.pop(queue_id, None)
+                        live = self._live_progress.get(q.warehouse_id)
+                        if live is not None:
+                            live["status"] = "scanning"
+                            live["updated_at"] = now_r
                     else:
                         q.status = "pending"
                         _sync_scan_status("queued")
@@ -353,6 +423,15 @@ class ScanQueueManager:
                 db.commit()
                 self._scanners.pop(queue_id, None)
                 self._started_at.pop(queue_id, None)
+                self._paused_since.pop(queue_id, None)
+                self._paused_total.pop(queue_id, None)
+                self._speed_samples.pop(queue_id, None)
+                live = self._live_progress.get(q.warehouse_id)
+                if live is not None and live.get("queue_id") == queue_id:
+                    live["status"] = "cancelled"
+                    live["speed"] = 0.0
+                    live["eta_seconds"] = None
+                    live["updated_at"] = time.time()
                 try:
                     st = db.query(ScanStatusModel).filter(
                         ScanStatusModel.warehouse_fk == q.warehouse_id).first()
@@ -760,8 +839,28 @@ class ScanQueueManager:
             q.items_scanned = 0
             db.commit()
             mark_scan_started(db, wh_id, len(container_positions))
+            now_start = time.time()
             self._scanners[qid] = scanner
-            self._started_at[qid] = time.time()
+            self._started_at[qid] = now_start
+            self._paused_total[qid] = 0.0
+            self._paused_since.pop(qid, None)
+            self._speed_samples[qid] = deque([(now_start, 0)], maxlen=64)
+            self._live_progress[wh_id] = {
+                "warehouse_id": wh_id,
+                "queue_id": qid,
+                "status": "scanning",
+                "scanned": 0,
+                "total": len(container_positions),
+                "items_scanned": 0,
+                "failed_containers": 0,
+                "current_pos": None,
+                "progress": 0.0,
+                "speed": 0.0,
+                "eta_seconds": None,
+                "elapsed_seconds": 0.0,
+                "concurrency": int(getattr(scanner, "_max_concurrent", 1) or 1),
+                "updated_at": now_start,
+            }
         except Exception as e:
             # 2026-12-10(T9-R2)：发现/启动阶段未预期异常 → 队列项置 failed 收尾，避免 running 残留。
             logger.error("scan start failed for {}: {}", qid[:8], e)
@@ -816,22 +915,42 @@ class ScanQueueManager:
             nonlocal _last_emit_ts, _last_db_scanned, _last_db_ts, _db_write_inflight
             now = time.time()
             is_final = total > 0 and scanned >= total
+            progress_pct = round(scanned / total * 100, 1) if total > 0 else 0.0
+            speed, eta, elapsed = self._compute_speed_and_eta(qid, scanned, total, now)
+            pos_dict = {"x": pos[0], "y": pos[1], "z": pos[2]} if pos else None
+            pos_str = f"{pos[0]},{pos[1]},{pos[2]}" if pos else None
+            # 每次回调都实时更新纯内存快照（零 DB 压力，供 App / Web 秒级读取）
+            cur_status = "paused" if qid in self._paused_since else "scanning"
+            self._live_progress[wh_id] = {
+                "warehouse_id": wh_id,
+                "queue_id": qid,
+                "status": cur_status,
+                "scanned": scanned,
+                "total": total,
+                "items_scanned": items,
+                "failed_containers": max(0, getattr(scanner, "_failed_count", 0)),
+                "current_pos": pos_str,
+                "current_pos_obj": pos_dict,
+                "progress": progress_pct,
+                "speed": 0.0 if cur_status == "paused" else speed,
+                "eta_seconds": None if cur_status == "paused" else eta,
+                "elapsed_seconds": elapsed,
+                "concurrency": int(getattr(scanner, "_max_concurrent", 1) or 1),
+                "updated_at": now,
+            }
             if _last_emit_ts == 0.0 or is_final or (now - _last_emit_ts) >= 0.25:
                 _last_emit_ts = now
-                started = self._started_at.get(qid, now)
-                elapsed = max(0.05, now - started)
-                speed = round(scanned / elapsed, 2) if scanned > 0 else 0.0
-                eta = round((total - scanned) / speed, 1) if speed > 0 else None
                 await sio.emit("scan_progress", {
                     "warehouse_id": wh_id,
                     "queue_id": qid,
                     "scanned": scanned,
                     "total": total,
                     "items_scanned": items,
-                    "current_pos": {"x": pos[0], "y": pos[1], "z": pos[2]},
-                    "progress": round(scanned / total * 100, 1) if total > 0 else 0,
-                    "speed": speed,
-                    "eta_seconds": eta,
+                    "current_pos": pos_dict,
+                    "progress": progress_pct,
+                    "speed": 0.0 if cur_status == "paused" else speed,
+                    "eta_seconds": None if cur_status == "paused" else eta,
+                    "elapsed_seconds": elapsed,
                 })
             if _db_write_inflight and not is_final:
                 return
@@ -853,6 +972,15 @@ class ScanQueueManager:
         else:
             self._scanners.pop(qid, None)
             self._started_at.pop(qid, None)
+            self._paused_since.pop(qid, None)
+            self._paused_total.pop(qid, None)
+            self._speed_samples.pop(qid, None)
+            live = self._live_progress.get(wh_id)
+            if live is not None and live.get("queue_id") == qid:
+                live["status"] = "failed"
+                live["speed"] = 0.0
+                live["eta_seconds"] = None
+                live["updated_at"] = time.time()
             S3 = get_session_factory()
             db3 = S3()
             try:
@@ -931,8 +1059,28 @@ class ScanQueueManager:
 
         try:
             outcome = await asyncio.to_thread(_persist_completion_sync)
+            wh_out = outcome.get("warehouse_id")
             if outcome.get("state") == "completed":
                 summary = outcome["summary"]
+                final_rate = round(float(stats.get("rate_per_sec") or 0.0), 2)
+                final_elapsed = round(float(stats.get("total_elapsed_s") or 0.0), 2)
+                if wh_out:
+                    self._live_progress[wh_out] = {
+                        "warehouse_id": wh_out,
+                        "queue_id": queue_id,
+                        "status": "finished",
+                        "scanned": scanned,
+                        "total": total,
+                        "items_scanned": items,
+                        "failed_containers": failed,
+                        "current_pos": None,
+                        "progress": 100.0,
+                        "speed": final_rate,
+                        "eta_seconds": 0.0,
+                        "elapsed_seconds": final_elapsed,
+                        "concurrency": int(stats.get("concurrency") or getattr(scanner, "_max_concurrent", 1) or 1),
+                        "updated_at": time.time(),
+                    }
                 speed_txt = ""
                 if stats.get("total_elapsed_s"):
                     speed_txt = (
@@ -944,22 +1092,64 @@ class ScanQueueManager:
                 await sio.emit("scan_alert", {
                     "type": "success",
                     "queue_id": queue_id,
-                    "warehouse_id": outcome["warehouse_id"],
+                    "warehouse_id": wh_out,
                     "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品{speed_txt}",
                     "stats": stats,
                 })
             elif outcome.get("state") == "cancelled":
+                if wh_out:
+                    self._live_progress[wh_out] = {
+                        "warehouse_id": wh_out,
+                        "queue_id": queue_id,
+                        "status": "cancelled",
+                        "scanned": scanned,
+                        "total": total,
+                        "items_scanned": items,
+                        "failed_containers": failed,
+                        "current_pos": None,
+                        "progress": round(scanned / total * 100, 1) if total > 0 else 0.0,
+                        "speed": 0.0,
+                        "eta_seconds": None,
+                        "elapsed_seconds": round(float(stats.get("total_elapsed_s") or 0.0), 2),
+                        "concurrency": int(stats.get("concurrency") or getattr(scanner, "_max_concurrent", 1) or 1),
+                        "updated_at": time.time(),
+                    }
                 await sio.emit("scan_alert", {
                     "type": "info", "queue_id": queue_id,
+                    "warehouse_id": wh_out,
                     "message": f"扫描已取消（已保存 {scanned}/{total} 容器）",
                 })
             elif outcome.get("state") == "failed":
-                await sio.emit("scan_alert", {"type": "error", "queue_id": queue_id, "message": "扫描失败"})
+                if wh_out:
+                    self._live_progress[wh_out] = {
+                        "warehouse_id": wh_out,
+                        "queue_id": queue_id,
+                        "status": "failed",
+                        "scanned": scanned,
+                        "total": total,
+                        "items_scanned": items,
+                        "failed_containers": failed,
+                        "current_pos": None,
+                        "progress": round(scanned / total * 100, 1) if total > 0 else 0.0,
+                        "speed": 0.0,
+                        "eta_seconds": None,
+                        "elapsed_seconds": round(float(stats.get("total_elapsed_s") or 0.0), 2),
+                        "concurrency": int(stats.get("concurrency") or getattr(scanner, "_max_concurrent", 1) or 1),
+                        "updated_at": time.time(),
+                    }
+                await sio.emit("scan_alert", {
+                    "type": "error", "queue_id": queue_id,
+                    "warehouse_id": wh_out,
+                    "message": "扫描失败",
+                })
         except Exception as e:
             logger.error("Persist scan results failed for {}: {}", queue_id, e)
         finally:
             self._scanners.pop(queue_id, None)
             self._started_at.pop(queue_id, None)
+            self._paused_since.pop(queue_id, None)
+            self._paused_total.pop(queue_id, None)
+            self._speed_samples.pop(queue_id, None)
 
         await self._broadcast_queue()
         await self._schedule_once()

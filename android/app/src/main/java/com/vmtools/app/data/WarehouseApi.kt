@@ -24,6 +24,8 @@ data class WarehouseOverviewItem(
     val scanScanned: Int = 0,
     val scanTotal: Int = 0,
     val scanItems: Long = 0L,
+    val scanSpeed: Double = 0.0,
+    val scanEtaSeconds: Double? = null,
     val queuePosition: Int? = null,
 )
 
@@ -56,6 +58,10 @@ data class WarehouseScanStatus(
     val itemsScanned: Long = 0L,
     val startedAt: String? = null,
     val finishedAt: String? = null,
+    val speed: Double = 0.0,
+    val etaSeconds: Double? = null,
+    val elapsedSeconds: Double? = null,
+    val concurrency: Int? = null,
 )
 
 data class WarehouseScanDiffSummary(
@@ -115,6 +121,10 @@ data class WarehouseScanQueueItem(
     val createdAt: String? = null,
     val startedAt: String? = null,
     val finishedAt: String? = null,
+    val speed: Double = 0.0,
+    val etaSeconds: Double? = null,
+    val elapsedSeconds: Double? = null,
+    val concurrency: Int? = null,
 )
 
 data class WarehouseScanQueueResponse(
@@ -182,6 +192,8 @@ fun parseWarehouseOverview(o: JSONObject): WarehouseOverviewResponse = Warehouse
             scanScanned = it.int("scan_scanned"),
             scanTotal = it.int("scan_total"),
             scanItems = it.lng("scan_items"),
+            scanSpeed = it.num("scan_speed").takeIf { v -> v.isFinite() && v >= 0.0 } ?: 0.0,
+            scanEtaSeconds = if (it.isNull("scan_eta_seconds")) null else it.num("scan_eta_seconds").takeIf { v -> v.isFinite() && v >= 0.0 },
             queuePosition = it.intOrNull("queue_position"),
         )
     },
@@ -210,6 +222,10 @@ fun parseWarehouseScanStatus(o: JSONObject): WarehouseScanStatus = WarehouseScan
     itemsScanned = o.lng("items_scanned"),
     startedAt = o.strOrNull("started_at")?.takeIf { it.isNotBlank() },
     finishedAt = o.strOrNull("finished_at")?.takeIf { it.isNotBlank() },
+    speed = o.num("speed").takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+    etaSeconds = if (o.isNull("eta_seconds")) null else o.num("eta_seconds").takeIf { it.isFinite() && it >= 0.0 },
+    elapsedSeconds = if (o.isNull("elapsed_seconds")) null else o.num("elapsed_seconds").takeIf { it.isFinite() && it >= 0.0 },
+    concurrency = o.intOrNull("concurrency"),
 )
 
 fun parseWarehouseScanDiff(o: JSONObject): WarehouseScanDiffResponse {
@@ -271,6 +287,10 @@ fun parseWarehouseScanQueue(o: JSONObject): WarehouseScanQueueResponse = Warehou
             createdAt = it.strOrNull("created_at")?.takeIf { v -> v.isNotBlank() },
             startedAt = it.strOrNull("started_at")?.takeIf { v -> v.isNotBlank() },
             finishedAt = it.strOrNull("finished_at")?.takeIf { v -> v.isNotBlank() },
+            speed = it.num("speed").takeIf { v -> v.isFinite() && v >= 0.0 } ?: 0.0,
+            etaSeconds = if (it.isNull("eta_seconds")) null else it.num("eta_seconds").takeIf { v -> v.isFinite() && v >= 0.0 },
+            elapsedSeconds = if (it.isNull("elapsed_seconds")) null else it.num("elapsed_seconds").takeIf { v -> v.isFinite() && v >= 0.0 },
+            concurrency = it.intOrNull("concurrency"),
         )
     },
 )

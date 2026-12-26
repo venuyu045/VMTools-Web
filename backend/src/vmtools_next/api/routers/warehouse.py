@@ -125,6 +125,10 @@ class ScanStatusResponse(BaseModel):
     items_scanned: int = 0
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
+    speed: float = 0.0
+    eta_seconds: Optional[float] = None
+    elapsed_seconds: Optional[float] = None
+    concurrency: Optional[int] = None
 
 
 class ScanDiffSummary(BaseModel):
@@ -307,7 +311,24 @@ async def list_scan_queue(db: Session = Depends(get_db),
     qm = get_scan_queue_manager()
     if not qm:
         return {"items": []}
-    return {"items": await qm.list_queue()}
+    items = await qm.list_queue()
+    try:
+        live_map = qm.get_all_live_progress() if hasattr(qm, "get_all_live_progress") else {}
+        for it in items:
+            live = live_map.get(str(it.get("warehouse_id") or ""))
+            if live and str(live.get("queue_id") or "") == str(it.get("queue_id") or ""):
+                if it.get("status") in ("running", "paused"):
+                    it["scanned_containers"] = int(live.get("scanned", it.get("scanned_containers", 0)) or 0)
+                    it["total_containers"] = int(live.get("total", it.get("total_containers", 0)) or 0)
+                    it["items_scanned"] = int(live.get("items_scanned", it.get("items_scanned", 0)) or 0)
+                    it["progress"] = float(live.get("progress", it.get("progress", 0.0)) or 0.0)
+                it["speed"] = float(live.get("speed", 0.0) or 0.0)
+                it["eta_seconds"] = live.get("eta_seconds")
+                it["elapsed_seconds"] = live.get("elapsed_seconds")
+                it["concurrency"] = live.get("concurrency")
+    except Exception:
+        pass
+    return {"items": items}
 
 
 @router.get("/items/search", response_model=ItemSearchPage)
@@ -602,21 +623,72 @@ def get_scan_status(warehouse_id: str, db: Session = Depends(get_db),
     wh = _get_scoped_warehouse(db, user, warehouse_id)
     st = db.query(ScanStatusModel).filter(
         ScanStatusModel.warehouse_fk == wh.warehouse_id).first()
-    if not st:
+
+    # 优先合并 ScanQueueManager 的纯内存实时进度快照（解决 DB 节流导致 App 进度一跳一跳）
+    live = None
+    try:
+        from vmtools_next.main import get_scan_queue_manager
+        qm = get_scan_queue_manager()
+        if qm is not None and hasattr(qm, "get_live_progress"):
+            live = qm.get_live_progress(wh.warehouse_id)
+    except Exception:
+        live = None
+
+    if not st and not live:
         return ScanStatusResponse(warehouse_id=wh.warehouse_id, status="idle", progress=0.0,
                                   current_pos=None, total_containers=0,
                                   scanned_containers=0, failed_containers=0)
+
+    status = st.status if st else "idle"
+    progress = float(st.progress or 0.0) if st else 0.0
+    current_pos = st.current_pos if st else None
+    total_c = int(st.total_containers or 0) if st else 0
+    scanned_c = int(st.scanned_containers or 0) if st else 0
+    failed_c = int(st.failed_containers or 0) if st else 0
+    items_s = int(st.items_scanned or 0) if st else 0
+    started_at = st.started_at.isoformat() if (st and st.started_at) else None
+    finished_at = st.finished_at.isoformat() if (st and st.finished_at) else None
+    speed = 0.0
+    eta_seconds = None
+    elapsed_seconds = None
+    concurrency = None
+
+    if live:
+        live_status = str(live.get("status") or "")
+        # 活跃态无条件使用实时内存值；终态保留本次扫描的平均速度/耗时摘要
+        if live_status in ("scanning", "paused", "queued"):
+            status = live_status
+            progress = float(live.get("progress") or 0.0)
+            current_pos = live.get("current_pos") or current_pos
+            total_c = int(live.get("total") or total_c)
+            scanned_c = int(live.get("scanned") if live.get("scanned") is not None else scanned_c)
+            failed_c = int(live.get("failed_containers") or failed_c)
+            items_s = int(live.get("items_scanned") if live.get("items_scanned") is not None else items_s)
+            speed = float(live.get("speed") or 0.0)
+            eta_seconds = live.get("eta_seconds")
+            elapsed_seconds = live.get("elapsed_seconds")
+            concurrency = live.get("concurrency")
+        elif live_status in ("finished", "cancelled", "failed") and (status == live_status or not st):
+            speed = float(live.get("speed") or 0.0)
+            eta_seconds = live.get("eta_seconds")
+            elapsed_seconds = live.get("elapsed_seconds")
+            concurrency = live.get("concurrency")
+
     return ScanStatusResponse(
         warehouse_id=wh.warehouse_id,
-        status=st.status,
-        progress=st.progress or 0.0,
-        current_pos=st.current_pos,
-        total_containers=st.total_containers or 0,
-        scanned_containers=st.scanned_containers or 0,
-        failed_containers=st.failed_containers or 0,
-        items_scanned=st.items_scanned or 0,
-        started_at=st.started_at.isoformat() if st.started_at else None,
-        finished_at=st.finished_at.isoformat() if st.finished_at else None,
+        status=status,
+        progress=progress,
+        current_pos=current_pos,
+        total_containers=total_c,
+        scanned_containers=scanned_c,
+        failed_containers=failed_c,
+        items_scanned=items_s,
+        started_at=started_at,
+        finished_at=finished_at,
+        speed=speed,
+        eta_seconds=eta_seconds,
+        elapsed_seconds=elapsed_seconds,
+        concurrency=concurrency,
     )
 
 

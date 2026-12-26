@@ -34,11 +34,13 @@ import com.vmtools.app.BuildConfig
 import com.vmtools.app.R
 import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
+import com.vmtools.app.data.AppCache
 import com.vmtools.app.data.Session
 import com.vmtools.app.data.UserInfo
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /** 我的：GET /api/auth/me 用户信息 + 服务器与版本 + 退出登录（二次确认防误触）。 */
 @Composable
@@ -50,6 +52,13 @@ fun ProfileScreen(
     var state by remember { mutableStateOf<UiState<UserInfo>>(UiState.Loading) }
     var reload by remember { mutableStateOf(0) }
     var confirmLogout by remember { mutableStateOf(false) }
+    var cacheClearedMsg by remember { mutableStateOf<String?>(null) }
+    var avatarStats by remember { mutableStateOf(BotAvatarCache.CacheStats(0, 0L)) }
+    val context = LocalContext.current
+
+    LaunchedEffect(reload, cacheClearedMsg) {
+        avatarStats = withContext(Dispatchers.IO) { BotAvatarCache.stats(context) }
+    }
 
     LaunchedEffect(reload) {
         if (state !is UiState.Success) state = UiState.Loading
@@ -65,7 +74,6 @@ fun ProfileScreen(
         }
     }
 
-    val context = LocalContext.current
     val user = (state as? UiState.Success)?.data
     val displayName = user?.displayName?.takeIf { it.isNotBlank() } ?: session.gameId
     val role = user?.role?.takeIf { it.isNotBlank() } ?: session.role
@@ -131,7 +139,32 @@ fun ProfileScreen(
             ThinDivider()
             InfoRow("应用版本", "v${BuildConfig.VERSION_NAME}（build ${BuildConfig.VERSION_CODE}）")
             ThinDivider()
-            InfoRow("实时机制", "终端 1.5s 增量轮询（后台自动暂停）/ 页面 1.8s 版本号驱动刷新")
+            InfoRow("实时机制", "终端 1.5s · 扫描进度 0.5s 实时直读 · 页面 1.8s 版本驱动")
+            ThinDivider()
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text("本地头像缓存", fontSize = 13.sp, color = VmColors.Muted)
+                    Text(
+                        "${avatarStats.count} 张 · ${formatCacheBytes(avatarStats.bytes)}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VmColors.Ink,
+                    )
+                }
+                OutlinedPillButton(
+                    text = "清理缓存",
+                    onClick = {
+                        BotAvatarCache.clearAll(context)
+                        AppCache.clearAll()
+                        cacheClearedMsg = "已清空本地头像与数据缓存"
+                    },
+                    fontSize = 12,
+                )
+            }
+            cacheClearedMsg?.let { msg ->
+                Spacer(Modifier.height(6.dp))
+                Text(msg, fontSize = 11.sp, color = VmColors.Success)
+            }
         }
 
         Spacer(Modifier.height(20.dp))
@@ -168,6 +201,12 @@ fun ProfileScreen(
             },
         )
     }
+}
+
+private fun formatCacheBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }
 
 private fun roleLabel(role: String): String = when (role) {

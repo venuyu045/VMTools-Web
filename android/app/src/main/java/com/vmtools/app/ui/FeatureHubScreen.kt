@@ -43,6 +43,8 @@ fun FeatureHubScreen(
     onOpenAutoTrade: () -> Unit,
     onOpenWarehouse: () -> Unit,
     onOpenMapArt: () -> Unit,
+    onOpenTaskManage: () -> Unit = {},
+    onOpenDispatch: () -> Unit = {},
 ) {
     Column(
         Modifier
@@ -98,9 +100,29 @@ fun FeatureHubScreen(
             onClick = onOpenAutoTrade,
         )
 
+        Spacer(Modifier.height(10.dp))
+        SectionTitle("任务与调度", modifier = Modifier.padding(top = 4.dp, bottom = 4.dp))
+        FeatureEntryCard(
+            iconRes = R.drawable.ic_nav_tasks,
+            iconBg = VmColors.AccentSoft,
+            iconFg = VmColors.AccentDeep,
+            title = "任务管理",
+            subtitle = "定时任务新建/编辑/启停 · Bot 手动工作标记",
+            onClick = onOpenTaskManage,
+        )
+        Spacer(Modifier.height(8.dp))
+        FeatureEntryCard(
+            iconRes = R.drawable.ic_nav_manage,
+            iconBg = VmColors.InfoBg,
+            iconFg = VmColors.Info,
+            title = "调度中心",
+            subtitle = "服务器维护状态探活 · Bot 排布 · 队列与 AFK",
+            onClick = onOpenDispatch,
+        )
+
         Spacer(Modifier.height(14.dp))
         Text(
-            "调度中心、物流模板配置、监控与成员权限请在网页端管理 · ${session.gameId}",
+            "物流模板配置、监控与成员权限请在网页端管理 · ${session.gameId}",
             fontSize = 11.sp,
             color = VmColors.Muted,
             modifier = Modifier.padding(horizontal = 4.dp),

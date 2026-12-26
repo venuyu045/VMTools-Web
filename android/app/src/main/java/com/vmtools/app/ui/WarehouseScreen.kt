@@ -1,6 +1,8 @@
 package com.vmtools.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,8 +69,10 @@ import com.vmtools.app.data.WarehouseScanStatus
 import com.vmtools.app.data.WarehouseApi
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /**
  * v0.5.0 · 仓库扫描（仓库状态 / 仓库详情）两页合一 Composable。
@@ -156,6 +160,22 @@ private fun warehouseQueuePosition(queue: List<WarehouseScanQueueItem>, warehous
 /** current_pos 后端存 "x,y,z" 字符串 → 展示成 "x, y, z"。 */
 private fun warehousePosText(raw: String): String =
     raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+
+private fun formatScanSpeed(speed: Double): String =
+    if (speed > 0.0 && speed.isFinite()) String.format(Locale.US, "%.1f 箱/秒", speed) else ""
+
+private fun formatScanDuration(seconds: Double?): String {
+    if (seconds == null || !seconds.isFinite() || seconds < 0.0) return ""
+    val s = seconds.toLong()
+    val h = s / 3600L
+    val m = (s % 3600L) / 60L
+    val sec = s % 60L
+    return when {
+        h > 0 -> "${h}时${m}分"
+        m > 0 -> "${m}分${sec}秒"
+        else -> "${sec}秒"
+    }
+}
 
 private fun warehouseScanActionText(action: String): String = when (action) {
     "start" -> "已提交开始扫描"
@@ -253,6 +273,27 @@ private fun WarehouseListPage(
     }
 
     ContentRevisionEffect(session, part = "warehouse", onUnauthorized = onUnauthorized) { reload += 1 }
+
+    // 列表中有活跃扫描仓库时启用 0.8s 轻量轮询，实时显示进度与速度（多少箱/秒）
+    val foreground = rememberAppForeground()
+    val hasActiveScan = (state as? UiState.Success)?.data?.items?.any {
+        it.scanStatus.lowercase() in setOf("scanning", "queued", "paused")
+    } == true
+    LaunchedEffect(hasActiveScan, foreground) {
+        if (!hasActiveScan || !foreground) return@LaunchedEffect
+        while (true) {
+            delay(800L)
+            when (val r = withContext(Dispatchers.IO) { WarehouseApi.overview(session.baseUrl, session.token) }) {
+                is ApiResult.Ok -> state = UiState.Success(r.data)
+                is ApiResult.Err -> {
+                    if (r.code == 401) {
+                        onUnauthorized("登录已过期，请重新登录")
+                        break
+                    }
+                }
+            }
+        }
+    }
 
     val clearSearch: () -> Unit = {
         query = ""
@@ -421,9 +462,14 @@ private fun WarehouseOverviewCard(item: WarehouseOverviewItem, onClick: () -> Un
         }
 
         if (statusLower == "scanning" || statusLower == "paused" || statusLower == "queued") {
+            val animProgress by animateFloatAsState(
+                targetValue = (item.scanProgress / 100.0).toFloat().coerceIn(0f, 1f),
+                animationSpec = tween(durationMillis = 350),
+                label = "wh_list_scan_progress",
+            )
             Spacer(Modifier.height(8.dp))
             VmProgressBar(
-                progress = (item.scanProgress / 100.0).toFloat(),
+                progress = animProgress,
                 height = 6.dp,
                 color = if (statusLower == "paused") VmColors.Warning else VmColors.Accent,
             )
@@ -437,7 +483,16 @@ private fun WarehouseOverviewCard(item: WarehouseOverviewItem, onClick: () -> Un
                     append(formatInt(item.scanScanned.toLong()))
                     append("/")
                     append(formatInt(item.scanTotal.toLong()))
-                    append(" 容器")
+                    append(" 箱")
+                    if (item.scanSpeed > 0.0 && statusLower == "scanning") {
+                        append(" · ")
+                        append(formatScanSpeed(item.scanSpeed))
+                    }
+                    val etaTxt = formatScanDuration(item.scanEtaSeconds)
+                    if (etaTxt.isNotBlank() && statusLower == "scanning" && (item.scanEtaSeconds ?: 0.0) > 0.0) {
+                        append(" · 剩 ")
+                        append(etaTxt)
+                    }
                     if (item.scanItems > 0) {
                         append(" · ")
                         append(formatInt(item.scanItems))
@@ -691,7 +746,49 @@ private fun WarehouseDetailPage(
         }
     }
 
-    ContentRevisionEffect(session, part = "warehouse", onUnauthorized = onUnauthorized) { reload += 1 }
+    // 活跃扫描期间仅启用轻量 0.5s 实时进度轮询（后端直读内存快照，零 DB 压力）；
+    // 平时不频繁重拉 detail / diff / materials / queue / bots 5 个重接口。
+    val foreground = rememberAppForeground()
+    val currentScanStatusRaw = (scanState as? UiState.Success)?.data?.status?.trim()?.lowercase().orEmpty()
+    val isLiveScanActive = currentScanStatusRaw in setOf("scanning", "queued", "paused")
+    LaunchedEffect(warehouseId, isLiveScanActive, foreground) {
+        if (!isLiveScanActive || !foreground) return@LaunchedEffect
+        var prevStatus = currentScanStatusRaw
+        while (true) {
+            val delayMs = when (prevStatus) {
+                "scanning" -> 500L
+                "queued" -> 1000L
+                else -> 2000L
+            }
+            delay(delayMs)
+            when (val r = withContext(Dispatchers.IO) { WarehouseApi.scanStatus(session.baseUrl, session.token, warehouseId) }) {
+                is ApiResult.Ok -> {
+                    scanState = UiState.Success(r.data)
+                    val nextStatus = r.data.status.trim().lowercase()
+                    if (nextStatus != prevStatus) {
+                        prevStatus = nextStatus
+                        // 发生跨态切换（如排队→扫描、扫描→完成/失败/取消）时刷新全部关联区块
+                        reload += 1
+                        if (nextStatus !in setOf("scanning", "queued", "paused")) break
+                    }
+                }
+                is ApiResult.Err -> {
+                    if (r.code == 401) {
+                        onUnauthorized("登录已过期，请重新登录")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // 非活跃扫描态下依赖 revision 监听仓库变化；扫描进行中则由上面的 0.5s 实时通道接管，避免 6 接口抖动
+    ContentRevisionEffect(
+        session,
+        part = "warehouse",
+        enabled = !isLiveScanActive,
+        onUnauthorized = onUnauthorized,
+    ) { reload += 1 }
 
     fun runScanControl(action: String, botId: String? = null) {
         if (controlBusy) return
@@ -877,22 +974,63 @@ private fun WarehouseScanStatusCard(
     val selectedBot = bots.firstOrNull { it.botId == selectedBotId }
     val selectedName = selectedBot?.let { it.displayName.ifBlank { it.botId } }
 
+    val animScanProgress by animateFloatAsState(
+        targetValue = (scan.progress / 100.0).toFloat().coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 320),
+        label = "wh_detail_scan_progress",
+    )
+    val speedText = formatScanSpeed(scan.speed)
+    val etaText = formatScanDuration(scan.etaSeconds)
+    val elapsedText = formatScanDuration(scan.elapsedSeconds)
+
     VmCard(modifier = Modifier.padding(bottom = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("当前状态", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink, modifier = Modifier.weight(1f))
+            if (status == "scanning" && speedText.isNotBlank()) {
+                SmallTag(speedText, fg = VmColors.AccentDeep, bg = VmColors.AccentSoft)
+                Spacer(Modifier.width(6.dp))
+            }
             StatusChip(warehouseScanStatusLabel(status), sc.fg, sc.bg)
         }
         Spacer(Modifier.height(8.dp))
-        VmProgressBar(progress = (scan.progress / 100.0).toFloat(), height = 8.dp, color = progressColor)
-        Spacer(Modifier.height(5.dp))
+        VmProgressBar(progress = animScanProgress, height = 8.dp, color = progressColor)
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${warehouseScanStatusLabel(status)} · ${formatPercent(scan.progress)}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = VmColors.Ink,
+                modifier = Modifier.weight(1f),
+            )
+            if (status == "scanning" && etaText.isNotBlank() && (scan.etaSeconds ?: 0.0) > 0.0) {
+                Text("预计剩余 $etaText", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = VmColors.AccentDeep)
+            } else if (status == "finished" && speedText.isNotBlank()) {
+                Text("平均 $speedText", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = VmColors.Success)
+            }
+        }
+        // 实时速度 / 并发 / 耗时 紧凑指标条（扫描中或刚完成且有统计时展示）
+        if (status == "scanning" || (scan.elapsedSeconds != null && scan.elapsedSeconds > 0.0)) {
+            Spacer(Modifier.height(4.dp))
+            val metricParts = buildList {
+                if (status == "scanning") {
+                    add("速度 ${speedText.ifBlank { "计算中…" }}")
+                    if (elapsedText.isNotBlank()) add("已用 $elapsedText")
+                } else {
+                    if (elapsedText.isNotBlank()) add("总耗时 $elapsedText")
+                    if (speedText.isNotBlank()) add("均速 $speedText")
+                }
+                if (scan.concurrency != null && scan.concurrency > 1) {
+                    add("并发 ${scan.concurrency}")
+                }
+            }
+            if (metricParts.isNotEmpty()) {
+                Text(metricParts.joinToString(" · "), fontSize = 11.sp, color = VmColors.Sec)
+            }
+        }
+        Spacer(Modifier.height(2.dp))
         Text(
-            "${warehouseScanStatusLabel(status)} · ${formatPercent(scan.progress)}",
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = VmColors.Ink,
-        )
-        Text(
-            "已扫描 ${formatInt(scan.scannedContainers.toLong())} / ${formatInt(scan.totalContainers.toLong())} 容器 · ${formatInt(scan.itemsScanned)} 物品",
+            "已扫描 ${formatInt(scan.scannedContainers.toLong())} / ${formatInt(scan.totalContainers.toLong())} 箱 · ${formatInt(scan.itemsScanned)} 物品",
             fontSize = 12.sp,
             color = VmColors.Sec,
         )

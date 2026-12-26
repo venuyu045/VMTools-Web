@@ -113,7 +113,12 @@
               <td><el-switch :model-value="t.auto_manage" size="small" @change="(v: string | number | boolean) => toggleAutoManage(t, !!v)" /></td>
               <td><el-switch :model-value="t.enabled" size="small" @change="(v: string | number | boolean) => toggleScheduled(t, !!v)" /></td>
               <td class="mono">{{ t.last_run_at ? fmtShort(t.last_run_at) : '—' }}</td>
-              <td><button class="pixel-btn mini danger" @click="delScheduled(t)">删除</button></td>
+              <td>
+                <div class="sched-actions">
+                  <button class="pixel-btn mini outline" @click="openEdit(t)">编辑</button>
+                  <button class="pixel-btn mini danger" @click="delScheduled(t)">删除</button>
+                </div>
+              </td>
             </tr>
             <tr v-if="!scheduled.length && !schedLoading">
               <td colspan="9" class="empty-text">-- 暂无定时任务，点击右上角「+ 新建定时任务」创建 --</td>
@@ -123,14 +128,14 @@
       </div>
     </div>
 
-    <!-- 新建定时任务对话框 -->
-    <el-dialog v-model="dialogVisible" title="新建定时任务" width="520px" :close-on-click-modal="false">
+    <!-- 新建 / 编辑定时任务对话框 -->
+    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑定时任务' : '新建定时任务'" width="520px" :close-on-click-modal="false">
       <el-form label-width="90px" label-position="left">
         <el-form-item label="任务名称" required>
           <el-input v-model="form.name" placeholder="如：每日 14:30 扫描主仓库" />
         </el-form-item>
         <el-form-item label="任务类型" required>
-          <el-select v-model="form.task_type" style="width: 100%" @change="onTypeChange">
+          <el-select v-model="form.task_type" style="width: 100%" @change="() => onTypeChange(false)">
             <el-option label="仓库扫描" value="scan" />
             <el-option label="物流任务" value="logistics" />
             <el-option label="地图画（启动已建任务）" value="map_art" />
@@ -184,7 +189,7 @@
       </el-form>
       <template #footer>
         <button class="pixel-btn outline" @click="dialogVisible = false">取消</button>
-        <button class="pixel-btn" :disabled="savingSched" @click="submitScheduled">创建</button>
+        <button class="pixel-btn" :disabled="savingSched" @click="submitScheduled">{{ editingId ? '保存' : '创建' }}</button>
       </template>
     </el-dialog>
   </div>
@@ -222,6 +227,9 @@ interface ScheduledRow {
   target_name: string
   bot_ids: string[]
   schedule_kind: string
+  run_at?: string | null
+  schedule_time?: string
+  schedule_weekday?: number
   schedule_text: string
   enabled: boolean
   auto_manage: boolean
@@ -235,6 +243,7 @@ const bots = ref<ManualWorkRow[]>([])
 const schedLoading = ref(false)
 const scheduled = ref<ScheduledRow[]>([])
 const dialogVisible = ref(false)
+const editingId = ref<string | null>(null)
 const savingSched = ref(false)
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const targetOptions = ref<{ value: string; label: string }[]>([])
@@ -343,8 +352,8 @@ async function loadScheduled() {
   }
 }
 
-async function onTypeChange() {
-  form.value.target_id = ''
+async function onTypeChange(preserveTarget = false) {
+  if (!preserveTarget) form.value.target_id = ''
   targetOptions.value = []
   try {
     if (form.value.task_type === 'scan') {
@@ -375,6 +384,7 @@ async function onTypeChange() {
 }
 
 function openCreate() {
+  editingId.value = null
   form.value = {
     name: '',
     task_type: 'scan',
@@ -390,6 +400,23 @@ function openCreate() {
   onTypeChange()
 }
 
+function openEdit(t: ScheduledRow) {
+  editingId.value = t.id
+  form.value = {
+    name: t.name || '',
+    task_type: t.task_type || 'scan',
+    target_id: t.target_id || '',
+    bot_ids: Array.isArray(t.bot_ids) ? [...t.bot_ids] : [],
+    schedule_kind: t.schedule_kind || 'daily',
+    run_at: t.run_at ? String(t.run_at).slice(0, 19) : null,
+    schedule_time: t.schedule_time || '14:30',
+    schedule_weekday: typeof t.schedule_weekday === 'number' ? t.schedule_weekday : 0,
+    auto_manage: !!t.auto_manage,
+  }
+  dialogVisible.value = true
+  onTypeChange(true)
+}
+
 async function submitScheduled() {
   const f = form.value
   if (!(f.name || '').trim()) return ElMessage.warning('请填写任务名称')
@@ -398,23 +425,30 @@ async function submitScheduled() {
   if (f.schedule_kind === 'once' && !f.run_at) return ElMessage.warning('请选择一次性执行时间')
   if (f.schedule_kind !== 'once' && !f.schedule_time) return ElMessage.warning('请选择执行时间')
   savingSched.value = true
+  const payload = {
+    name: f.name.trim(),
+    task_type: f.task_type,
+    target_id: f.target_id,
+    bot_ids: f.bot_ids,
+    schedule_kind: f.schedule_kind,
+    run_at: f.schedule_kind === 'once' ? f.run_at : null,
+    schedule_time: f.schedule_kind === 'once' ? '' : f.schedule_time,
+    schedule_weekday: f.schedule_weekday,
+    auto_manage: f.auto_manage,
+  }
   try {
-    await tasksApi.createScheduled({
-      name: f.name.trim(),
-      task_type: f.task_type,
-      target_id: f.target_id,
-      bot_ids: f.bot_ids,
-      schedule_kind: f.schedule_kind,
-      run_at: f.run_at,
-      schedule_time: f.schedule_kind === 'once' ? '' : f.schedule_time,
-      schedule_weekday: f.schedule_weekday,
-      auto_manage: f.auto_manage,
-    })
-    ElMessage.success('定时任务已创建')
+    if (editingId.value) {
+      await tasksApi.updateScheduled(editingId.value, payload)
+      ElMessage.success('定时任务已更新')
+    } else {
+      await tasksApi.createScheduled(payload)
+      ElMessage.success('定时任务已创建')
+    }
     dialogVisible.value = false
+    editingId.value = null
     await loadScheduled()
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.detail || '创建失败')
+    ElMessage.error(e?.response?.data?.detail || (editingId.value ? '更新失败' : '创建失败'))
   } finally {
     savingSched.value = false
   }
@@ -501,6 +535,7 @@ onMounted(() => {
 .sched-type.logistics { background: var(--bg-active); color: var(--text-secondary); }
 .sched-type.map_art { background: rgba(217, 119, 87, 0.15); color: var(--accent); }
 .sched-bots { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-actions { display: flex; align-items: center; gap: 6px; }
 .auto-manage-tip { margin-left: 10px; font-size: 11px; color: var(--text-muted); line-height: 1.5; }
 
 /* ============ 移动端适配 ============ */

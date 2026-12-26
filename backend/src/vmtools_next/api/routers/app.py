@@ -41,7 +41,7 @@ import zlib
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -2060,8 +2060,29 @@ def _avatar_for_instance(instance_id: str) -> Optional[bytes]:
     return data
 
 
-def _avatar_response(db: Session, engine: str, instance_id: str):
-    """头像端点公共实现：实例存在性 → 取头像 → 200 image/png / 404 JSON。"""
+def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    """判断请求头 If-None-Match 是否匹配当前 ETag（兼容多值 / 引号 / W/ 前缀）。"""
+    if not if_none_match:
+        return False
+    target = current_etag.strip().strip('"')
+    for token in if_none_match.split(","):
+        cand = token.strip()
+        if cand == "*":
+            return True
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand.strip('"') == target:
+            return True
+    return False
+
+
+def _avatar_response(
+    db: Session,
+    engine: str,
+    instance_id: str,
+    if_none_match: Optional[str] = None,
+):
+    """头像端点公共实现：实例存在性 → 取头像 → ETag/304 协商缓存 → 200 image/png / 404 JSON。"""
     try:
         exists = (
             db.query(MccInstanceModel)
@@ -2082,23 +2103,37 @@ def _avatar_response(db: Session, engine: str, instance_id: str):
         data = None
     if not data:
         raise HTTPException(status_code=404, detail="头像不可用")
-    return Response(content=data, media_type="image/png")
+    etag_val = hashlib.sha256(data).hexdigest()[:16]
+    etag_hdr = f'"{etag_val}"'
+    headers = {
+        "ETag": etag_hdr,
+        "Cache-Control": "private, max-age=3600",
+    }
+    if _etag_matches(if_none_match, etag_val):
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type="image/png", headers=headers)
 
 
 @router.get("/mf-bots/{instance_id}/avatar")
 def get_mf_bot_avatar(
-    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+    instance_id: str,
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
 ):
-    """MF Bot 皮肤站头像（64×64 PNG；失败 404，前端回退首字母）。"""
-    return _avatar_response(db, "mineflayer", instance_id)
+    """MF Bot 皮肤站头像（64×64 PNG；支持 ETag/304 协商缓存；失败 404，前端回退首字母）。"""
+    return _avatar_response(db, "mineflayer", instance_id, if_none_match=if_none_match)
 
 
 @router.get("/mcc-instances/{instance_id}/avatar")
 def get_mcc_instance_avatar(
-    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+    instance_id: str,
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
 ):
-    """MCC 实例皮肤站头像（64×64 PNG；失败 404，前端回退首字母）。"""
-    return _avatar_response(db, "mcc", instance_id)
+    """MCC 实例皮肤站头像（64×64 PNG；支持 ETag/304 协商缓存；失败 404，前端回退首字母）。"""
+    return _avatar_response(db, "mcc", instance_id, if_none_match=if_none_match)
 
 
 # ──────────────────────────────────────────────
@@ -3058,6 +3093,75 @@ def _revision_manual_part(db: Session) -> str:
         return ""
 
 
+def _revision_scheduled_part(db: Session) -> str:
+    """定时任务轻量签名（数量 + 启用/自动上下线/时间/上次执行）。"""
+    try:
+        from vmtools_next.data.models.scheduled_task import ScheduledTaskModel
+
+        rows = (
+            db.query(
+                ScheduledTaskModel.id,
+                ScheduledTaskModel.name,
+                ScheduledTaskModel.enabled,
+                ScheduledTaskModel.auto_manage,
+                ScheduledTaskModel.schedule_kind,
+                ScheduledTaskModel.schedule_time,
+                ScheduledTaskModel.schedule_weekday,
+                ScheduledTaskModel.run_at,
+                ScheduledTaskModel.last_run_at,
+            )
+            .order_by(ScheduledTaskModel.id.asc())
+            .all()
+        )
+        return ";".join(
+            f"{r[0]}:{r[1]}:{int(bool(r[2]))}{int(bool(r[3]))}:{r[4]}:{r[5]}:{r[6]}:{_revision_ts_text(r[7])}:{_revision_ts_text(r[8])}"
+            for r in rows
+        )
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
+def _revision_dispatch_part(db: Session) -> str:
+    """调度中心轻量签名（队列数量/顺序/优先级 + 服务器维护状态机）。"""
+    try:
+        q_rows = (
+            db.query(
+                DispatchTaskQueue.id,
+                DispatchTaskQueue.bot_id,
+                DispatchTaskQueue.seq,
+                DispatchTaskQueue.priority,
+                DispatchTaskQueue.status,
+            )
+            .order_by(DispatchTaskQueue.id.asc())
+            .all()
+        )
+        q_sig = ",".join(f"{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}" for r in q_rows)
+        srv_sig = ""
+        try:
+            from vmtools_next.core.maintenance_state import get_maintenance_state
+
+            srv = get_maintenance_state().get_status(db, include_history=False) or {}
+            srv_sig = (
+                f"{srv.get('state','')}|{srv.get('consecutive_failures',0)}|"
+                f"{srv.get('failure_threshold',0)}|{srv.get('probe_interval_s',0)}|"
+                f"{srv.get('probe_bot_id','')}|{srv.get('last_probe_result','')}|"
+                f"{srv.get('next_probe_at','')}"
+            )
+        except Exception:
+            srv_sig = ""
+        return f"q={q_sig};srv={srv_sig}"
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return ""
+
+
 def _app_revision_parts(db: Session) -> dict:
     """组装 /api/app/revision 的 parts（每个 part 都是便宜聚合的标量串）。"""
     snapshot = _revision_max_count(db, BotStatusSnapshot)
@@ -3090,6 +3194,8 @@ def _app_revision_parts(db: Session) -> dict:
     auto_trade = _revision_auto_trade_part()
     logistics_part = _revision_logistics_part(db)
     manual_part = _revision_manual_part(db)
+    scheduled_part = _revision_scheduled_part(db)
+    dispatch_part = _revision_dispatch_part(db)
     all_tasks = (
         f"ma={map_art_task};ts={tracker_sum};pb={projection_build};"
         f"wh={warehouse_part};lg={logistics_part};at={auto_trade};mn={manual_part}"
@@ -3110,6 +3216,8 @@ def _app_revision_parts(db: Session) -> dict:
         "warehouse": warehouse_part,
         "auto_trade": auto_trade,
         "all_tasks": all_tasks,
+        "scheduled": f"mn={manual_part};sc={scheduled_part}",
+        "dispatch": f"dp={dispatch_part};snap={snapshot}",
     }
 
 
@@ -3232,17 +3340,48 @@ async def get_app_warehouse_overview(
         scan_map = {}
 
     queue_positions: dict[str, int] = {}
+    live_map: dict[str, dict] = {}
     try:
         qm = _app_scan_queue_manager()
         if qm is not None:
             queue_positions = _warehouse_queue_positions(await qm.list_queue())
+            if hasattr(qm, "get_all_live_progress"):
+                live_map = qm.get_all_live_progress() or {}
     except Exception:
         queue_positions = {}
+        live_map = {}
 
     for wh in warehouses:
         try:
             wid = str(wh.warehouse_id or "")
             st = scan_map.get(wid)
+            scan_status = str(getattr(st, "status", None) or "idle") if st else "idle"
+            scan_progress = _as_float(getattr(st, "progress", 0.0), 0.0) if st else 0.0
+            scan_scanned = _as_int(getattr(st, "scanned_containers", 0), 0) if st else 0
+            scan_total = _as_int(getattr(st, "total_containers", 0), 0) if st else 0
+            scan_items = _as_int(getattr(st, "items_scanned", 0), 0) if st else 0
+            scan_speed = 0.0
+            scan_eta: Optional[float] = None
+            live = live_map.get(wid)
+            if isinstance(live, dict):
+                live_status = str(live.get("status") or "")
+                if live_status in ("scanning", "paused", "queued"):
+                    scan_status = live_status
+                    scan_progress = _as_float(live.get("progress"), scan_progress)
+                    scan_scanned = _as_int(live.get("scanned"), scan_scanned)
+                    scan_total = _as_int(live.get("total"), scan_total)
+                    scan_items = _as_int(live.get("items_scanned"), scan_items)
+                    scan_speed = _as_float(live.get("speed"), 0.0)
+                    raw_eta = live.get("eta_seconds")
+                    scan_eta = _as_float(raw_eta, -1.0) if raw_eta is not None else None
+                    if scan_eta is not None and scan_eta < 0:
+                        scan_eta = None
+                elif live_status in ("finished", "cancelled", "failed") and (scan_status == live_status or not st):
+                    scan_speed = _as_float(live.get("speed"), 0.0)
+                    raw_eta = live.get("eta_seconds")
+                    scan_eta = _as_float(raw_eta, -1.0) if raw_eta is not None else None
+                    if scan_eta is not None and scan_eta < 0:
+                        scan_eta = None
             items.append(
                 {
                     "warehouse_id": wid,
@@ -3251,11 +3390,13 @@ async def get_app_warehouse_overview(
                     "total_items": _as_int(wh.total_items, 0),
                     "material_count": material_counts.get(wid, 0),
                     "last_scan_time": _iso(wh.last_scan_time) or None,
-                    "scan_status": str(getattr(st, "status", None) or "idle") if st else "idle",
-                    "scan_progress": _as_float(getattr(st, "progress", 0.0), 0.0) if st else 0.0,
-                    "scan_scanned": _as_int(getattr(st, "scanned_containers", 0), 0) if st else 0,
-                    "scan_total": _as_int(getattr(st, "total_containers", 0), 0) if st else 0,
-                    "scan_items": _as_int(getattr(st, "items_scanned", 0), 0) if st else 0,
+                    "scan_status": scan_status,
+                    "scan_progress": scan_progress,
+                    "scan_scanned": scan_scanned,
+                    "scan_total": scan_total,
+                    "scan_items": scan_items,
+                    "scan_speed": scan_speed,
+                    "scan_eta_seconds": scan_eta,
                     "queue_position": queue_positions.get(wid),
                 }
             )

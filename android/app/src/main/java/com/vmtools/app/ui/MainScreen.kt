@@ -57,6 +57,7 @@ fun MainScreen(
     var tab by remember { mutableStateOf(MainTab.Home) }
     // 非 null 时「任务」tab 进入地图画列表("")或某条地图画详情(taskId)；null 显示统一任务中心。
     var mapArtRoute by remember { mutableStateOf<String?>(null) }
+    var tasksSection by remember { mutableStateOf(0) } // 0=总览 1=任务管理 2=调度中心
     var manageTab by remember { mutableStateOf(0) }
     // 把 Bot 详情状态提升到主框架：进入二级页时自动隐藏底部导航栏，并统一接管系统返回键。
     var botDetailId by remember { mutableStateOf<String?>(null) }
@@ -157,6 +158,7 @@ fun MainScreen(
                             statusEngine = null
                             if (next == MainTab.Tasks && tab == MainTab.Tasks) {
                                 mapArtRoute = null
+                                tasksSection = 0
                             }
                             tab = next
                         },
@@ -181,6 +183,20 @@ fun MainScreen(
                         onOpenAutoTrade = { openOverlay("auto_trade", true, null) },
                         onOpenWarehouse = { openOverlay("warehouse", true, null) },
                         onOpenMapArt = { openMapArt("") },
+                        onOpenTaskManage = {
+                            overlay = null
+                            overlayReturnToHub = false
+                            mapArtRoute = null
+                            tasksSection = 1
+                            tab = MainTab.Tasks
+                        },
+                        onOpenDispatch = {
+                            overlay = null
+                            overlayReturnToHub = false
+                            mapArtRoute = null
+                            tasksSection = 2
+                            tab = MainTab.Tasks
+                        },
                     )
                     "projection" -> ProjectionBuildScreen(
                         session = session,
@@ -245,6 +261,7 @@ fun MainScreen(
                     } else {
                         TaskCenterScreen(
                             session = session,
+                            initialSection = tasksSection,
                             onOpenMapArtTask = { id -> mapArtRoute = id },
                             onOpenMapArtList = { mapArtRoute = "" },
                             onOpenProjection = { openOverlay("projection", false, null) },
