@@ -284,6 +284,17 @@ def _run_lightweight_migrations(engine) -> None:
                         conn.execute(text("ALTER TABLE scan_status ADD COLUMN finished_at DATETIME"))
                 except Exception as _e:
                     logger.warning("scan_status migration check: {}", _e)
+                # container_items / container_item_details 动态增量同步扩展列（updated_at / source）
+                try:
+                    for _tbl in ("container_items", "container_item_details"):
+                        _cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({_tbl})")).fetchall()}
+                        if _cols:
+                            if "updated_at" not in _cols:
+                                conn.execute(text(f"ALTER TABLE {_tbl} ADD COLUMN updated_at DATETIME"))
+                            if "source" not in _cols:
+                                conn.execute(text(f"ALTER TABLE {_tbl} ADD COLUMN source VARCHAR DEFAULT 'scan'"))
+                except Exception as _e:
+                    logger.warning("container freshness migration check: {}", _e)
                 # mcc_bots 战斗配置持久化（combat_config JSON，2026-08-11）：
                 # {mode, enabled, radius, target_types, interval_ms, stop_durability, move_to_target}
                 # bot 重启/面板重开时恢复上次配置（不自动启用）。

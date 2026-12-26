@@ -327,6 +327,15 @@ async def lifespan(app: FastAPI):
     await get_scheduled_task_scheduler().start()
     logger.info("Scheduled Task Scheduler started")
 
+    # 7.75 过期仓库自动重扫调度器（Plan B：配合客户端开箱增量上报做兜底校准）
+    from vmtools_next.core.warehouse_auto_rescan import (
+        WarehouseAutoRescanScheduler,
+        set_warehouse_auto_rescan_scheduler,
+    )
+    _wh_auto_rescan = WarehouseAutoRescanScheduler()
+    set_warehouse_auto_rescan_scheduler(_wh_auto_rescan)
+    await _wh_auto_rescan.start()
+
     # 7.8 调度中心：服务器维护状态机自动探活 + build_progress_delta 增量广播
     from vmtools_next.core.maintenance_state import get_maintenance_state
     from vmtools_next.core.dispatch_service import get_dispatch_service
@@ -372,6 +381,10 @@ async def lifespan(app: FastAPI):
         await _mineflayer_process_manager.stop_all()
     if _scan_queue_manager:
         await _scan_queue_manager.stop()
+    from vmtools_next.core.warehouse_auto_rescan import get_warehouse_auto_rescan_scheduler
+    _wh_rescan = get_warehouse_auto_rescan_scheduler()
+    if _wh_rescan:
+        await _wh_rescan.stop()
     from vmtools_next.core.scheduled_task_scheduler import get_scheduled_task_scheduler
     _sts = get_scheduled_task_scheduler()
     if _sts:
