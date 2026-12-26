@@ -130,19 +130,40 @@
           上次扫描 {{ formatTime(scanDiff.prev_scan_time) }} → 本次扫描 {{ formatTime(scanDiff.cur_scan_time) }}
         </p>
         <div class="scan-diff-summary">
-          <span class="diff-chip added">新增 {{ scanDiff.summary.added }}</span>
-          <span class="diff-chip removed">消失 {{ scanDiff.summary.removed }}</span>
-          <span class="diff-chip increased">增多 {{ scanDiff.summary.increased }}</span>
-          <span class="diff-chip decreased">减少 {{ scanDiff.summary.decreased }}</span>
-          <span class="diff-chip unchanged">未变 {{ scanDiff.summary.unchanged }}</span>
+          <span
+            class="diff-chip added"
+            title="上次扫描数量为 0、本次 > 0 的新物品种类"
+          >新品种 {{ scanDiff.summary.added }}</span>
+          <span
+            class="diff-chip removed"
+            title="上次扫描数量 > 0、本次已归零的物品种类"
+          >已清空 {{ scanDiff.summary.removed }}</span>
+          <span
+            class="diff-chip increased"
+            title="上次和本次都有、且数量增加的物品种类"
+          >增多 {{ scanDiff.summary.increased }}</span>
+          <span
+            class="diff-chip decreased"
+            title="上次和本次都有、且数量减少（未归零）的物品种类"
+          >减少 {{ scanDiff.summary.decreased }}</span>
+          <span
+            class="diff-chip unchanged"
+            title="上次和本次数量完全相同的物品种类"
+          >未变 {{ scanDiff.summary.unchanged }}</span>
         </div>
-        <el-table v-if="scanDiff.items.length" :data="scanDiff.items" size="small" max-height="420" style="margin-top: 12px">
+        <p class="scan-diff-legend">按物品种类统计：新品种（0→有）· 已清空（有→0）· 增多（已有变多）· 减少（已有变少）· 未变</p>
+        <el-table v-if="scanDiff.items.length" :data="scanDiff.items" size="small" max-height="420" style="margin-top: 10px">
           <el-table-column label="物品" min-width="220">
             <template #default="{ row }">
               <span class="diff-item">
                 <ItemIcon :item-id="row.item_id" :name="row.item_name_zh || row.display_name" :size="22" />
                 <span>{{ row.item_name_zh || row.display_name || row.item_id }}</span>
               </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="类型" width="90">
+            <template #default="{ row }">
+              <span :class="['diff-type-tag', row.change]">{{ diffChangeLabel(row.change) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="上次数量" width="140">
@@ -244,6 +265,17 @@ const emptyScanDiff = (): ScanDiffResponse => ({
   items: [],
 })
 const scanDiff = ref<ScanDiffResponse>(emptyScanDiff())
+
+function diffChangeLabel(change: string): string {
+  switch ((change || '').toLowerCase()) {
+    case 'added': return '新品种'
+    case 'removed': return '已清空'
+    case 'increased': return '增多'
+    case 'decreased': return '减少'
+    case 'unchanged': return '未变'
+    default: return change || '变化'
+  }
+}
 
 async function fetchScanDiff() {
   try {
@@ -439,6 +471,13 @@ onBeforeUnmount(() => {
 .diff-chip.increased { color: #e6a23c; }
 .diff-chip.decreased { color: #409eff; }
 .diff-chip.unchanged { color: var(--text-secondary); }
+.scan-diff-legend { color: var(--text-muted); font-size: 12px; margin: 6px 0 0; }
+.diff-type-tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid currentColor; white-space: nowrap; }
+.diff-type-tag.added { color: #67c23a; }
+.diff-type-tag.removed { color: #f56c6c; }
+.diff-type-tag.increased { color: #e6a23c; }
+.diff-type-tag.decreased { color: #409eff; }
+.diff-type-tag.unchanged { color: var(--text-secondary); }
 .diff-item { display: flex; align-items: center; gap: 6px; }
 .diff-delta { font-weight: 600; }
 .diff-delta.plus { color: #67c23a; }

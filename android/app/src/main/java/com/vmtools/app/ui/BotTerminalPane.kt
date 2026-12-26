@@ -136,9 +136,6 @@ private data class TermStyle(
 fun BotTerminalPane(
     session: Session,
     instanceId: String,
-    canPreview: Boolean = false,
-    previewExpanded: Boolean = false,
-    onTogglePreview: () -> Unit = {},
     onUnauthorized: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -146,9 +143,6 @@ fun BotTerminalPane(
         BotTerminalPaneBody(
             session = session,
             instanceId = instanceId,
-            canPreview = canPreview,
-            previewExpanded = previewExpanded,
-            onTogglePreview = onTogglePreview,
             onUnauthorized = onUnauthorized,
             modifier = modifier,
         )
@@ -159,9 +153,6 @@ fun BotTerminalPane(
 private fun BotTerminalPaneBody(
     session: Session,
     instanceId: String,
-    canPreview: Boolean,
-    previewExpanded: Boolean,
-    onTogglePreview: () -> Unit,
     onUnauthorized: (String) -> Unit,
     modifier: Modifier,
 ) {
@@ -403,7 +394,7 @@ private fun BotTerminalPaneBody(
     }
 
     Column(modifier = modifier.fillMaxSize().imePadding()) {
-        // ── 极简顶部工具条（状态 + 3D 预览开关 + 搜索 + ⋯ 收纳次要工具） ──
+        // ── 极简顶部工具条（状态 + 搜索 + ⋯ 收纳次要工具） ──
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -422,13 +413,6 @@ private fun BotTerminalPaneBody(
             }
             StatusChip("${displayLines.size}行 · $statusText", statusColor, statusColor.copy(alpha = 0.12f))
             Spacer(Modifier.weight(1f))
-            if (canPreview) {
-                TermActionChip(
-                    text = if (previewExpanded) "收起3D" else "3D预览",
-                    onClick = onTogglePreview,
-                    selected = previewExpanded,
-                )
-            }
             TermActionChip(
                 text = if (showSearch) "收起搜索" else "搜索",
                 onClick = {

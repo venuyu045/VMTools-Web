@@ -2,6 +2,7 @@ package com.vmtools.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -35,9 +37,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,12 +112,34 @@ private fun warehouseQueueStatusLabel(raw: String): String = when (raw.trim().lo
 }
 
 private fun warehouseDiffChangeLabel(raw: String): String = when (raw.trim().lowercase()) {
-    "added" -> "新增"
-    "removed" -> "消失"
+    "added" -> "新品种"
+    "removed" -> "已清空"
     "increased" -> "增多"
     "decreased" -> "减少"
     "unchanged" -> "未变"
     else -> raw.ifBlank { "变化" }
+}
+
+private fun warehouseDiffChangeColors(raw: String): StatusColors = when (raw.trim().lowercase()) {
+    "added" -> StatusColors(VmColors.Success, VmColors.SuccessBg)
+    "removed" -> StatusColors(VmColors.Danger, VmColors.DangerBg)
+    "increased" -> StatusColors(VmColors.Warning, VmColors.WarningBg)
+    "decreased" -> StatusColors(VmColors.Info, VmColors.InfoBg)
+    else -> StatusColors(VmColors.Muted, VmColors.Elev)
+}
+
+/** 扫描 Bot 汉化状态 + 颜色（排序权重：在线=0、运行中=1、异常=2、已停止/其他=3）。 */
+private fun pickerBotStatusMeta(bot: MfBotItem): Triple<String, StatusColors, Int> {
+    val st = bot.status.trim().lowercase()
+    val isErr = !bot.online && (st.contains("error") || st.contains("fail") || st.contains("crash"))
+    return when {
+        bot.online -> Triple("在线", StatusColors(VmColors.Success, VmColors.SuccessBg), 0)
+        isErr -> Triple("异常", StatusColors(VmColors.Danger, VmColors.DangerBg), 2)
+        st == "running" -> Triple("运行中", StatusColors(VmColors.Warning, VmColors.WarningBg), 1)
+        st == "stopped" || st == "offline" || st.isBlank() -> Triple("已停止", StatusColors(VmColors.Muted, VmColors.Track), 3)
+        st == "starting" -> Triple("启动中", StatusColors(VmColors.Warning, VmColors.WarningBg), 1)
+        else -> Triple(botStateLabel(st), StatusColors(VmColors.Muted, VmColors.Track), 3)
+    }
 }
 
 /** 当前仓库在全局 pending 队列里的 1-based 位次（1=队首）；没有 pending 项 → null。 */
@@ -783,6 +809,7 @@ private fun WarehouseDetailPage(
 
     if (showBotPicker) {
         WarehouseBotPickerDialog(
+            session = session,
             bots = botItems,
             selectedBotId = selectedBotId,
             onSelect = {
@@ -847,7 +874,8 @@ private fun WarehouseScanStatusCard(
         "paused" -> VmColors.Warning
         else -> VmColors.Accent
     }
-    val selectedName = bots.firstOrNull { it.botId == selectedBotId }?.let { it.displayName.ifBlank { it.botId } }
+    val selectedBot = bots.firstOrNull { it.botId == selectedBotId }
+    val selectedName = selectedBot?.let { it.displayName.ifBlank { it.botId } }
 
     VmCard(modifier = Modifier.padding(bottom = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -919,11 +947,24 @@ private fun WarehouseScanStatusCard(
                 )
             }
             else -> {
+                val selMeta = selectedBot?.let { pickerBotStatusMeta(it) }
                 OutlinedPillButton(
-                    text = if (selectedBotId.isBlank()) "选择扫描 Bot（mineflayer）" else "扫描 Bot：${selectedName ?: selectedBotId}",
+                    text = if (selectedBotId.isBlank()) {
+                        "选择扫描 Bot（mineflayer）"
+                    } else {
+                        "扫描 Bot：${selectedName ?: selectedBotId}${selMeta?.let { "（${it.first}）" }.orEmpty()}"
+                    },
                     onClick = onPickBot,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (selectedBot != null && !selectedBot.online) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "提示：所选 Bot 当前${selMeta?.first ?: "未在线"}，开始扫描前请确保已上线。",
+                        fontSize = 11.sp,
+                        color = VmColors.Warning,
+                    )
+                }
                 if (bots.isEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -1008,6 +1049,13 @@ private fun WarehouseScanQueueSection(
 
 @Composable
 private fun WarehouseScanDiffCard(diff: WarehouseScanDiffResponse) {
+    // 点击顶部统计块可按类型筛选变化明细（仅 4 类变化支持筛选；未变仅作计数）
+    var filterChange by remember(diff.curScanTime, diff.prevScanTime) { mutableStateOf<String?>(null) }
+    val filteredItems = remember(diff.items, filterChange) {
+        val f = filterChange
+        if (f == null) diff.items else diff.items.filter { it.change.equals(f, ignoreCase = true) }
+    }
+
     VmCard(modifier = Modifier.padding(bottom = 10.dp)) {
         if (!diff.hasPrevious) {
             EmptyView("首次扫描，暂无对比", hint = "完成两次完整扫描后可查看变化")
@@ -1019,20 +1067,88 @@ private fun WarehouseScanDiffCard(diff: WarehouseScanDiffResponse) {
             )
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                WarehouseDiffChip("新增", diff.summary.added, VmColors.Success, VmColors.SuccessBg, Modifier.weight(1f))
-                WarehouseDiffChip("消失", diff.summary.removed, VmColors.Danger, VmColors.DangerBg, Modifier.weight(1f))
-                WarehouseDiffChip("增多", diff.summary.increased, VmColors.Warning, VmColors.WarningBg, Modifier.weight(1f))
-                WarehouseDiffChip("减少", diff.summary.decreased, VmColors.Info, VmColors.InfoBg, Modifier.weight(1f))
-                WarehouseDiffChip("未变", diff.summary.unchanged, VmColors.Muted, VmColors.Elev, Modifier.weight(1f))
+                WarehouseDiffChip(
+                    label = "新品种",
+                    value = diff.summary.added,
+                    fg = VmColors.Success,
+                    bg = VmColors.SuccessBg,
+                    selected = filterChange == "added",
+                    onClick = { filterChange = if (filterChange == "added") null else "added" },
+                    modifier = Modifier.weight(1f),
+                )
+                WarehouseDiffChip(
+                    label = "已清空",
+                    value = diff.summary.removed,
+                    fg = VmColors.Danger,
+                    bg = VmColors.DangerBg,
+                    selected = filterChange == "removed",
+                    onClick = { filterChange = if (filterChange == "removed") null else "removed" },
+                    modifier = Modifier.weight(1f),
+                )
+                WarehouseDiffChip(
+                    label = "增多",
+                    value = diff.summary.increased,
+                    fg = VmColors.Warning,
+                    bg = VmColors.WarningBg,
+                    selected = filterChange == "increased",
+                    onClick = { filterChange = if (filterChange == "increased") null else "increased" },
+                    modifier = Modifier.weight(1f),
+                )
+                WarehouseDiffChip(
+                    label = "减少",
+                    value = diff.summary.decreased,
+                    fg = VmColors.Info,
+                    bg = VmColors.InfoBg,
+                    selected = filterChange == "decreased",
+                    onClick = { filterChange = if (filterChange == "decreased") null else "decreased" },
+                    modifier = Modifier.weight(1f),
+                )
+                WarehouseDiffChip(
+                    label = "未变",
+                    value = diff.summary.unchanged,
+                    fg = VmColors.Muted,
+                    bg = VmColors.Elev,
+                    selected = false,
+                    onClick = null,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "按物品种类统计：新品种（0→有）· 已清空（有→0）· 增多 · 减少 · 未变",
+                fontSize = 10.sp,
+                color = VmColors.Muted,
+            )
+            if (filterChange != null) {
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "当前筛选：${warehouseDiffChangeLabel(filterChange.orEmpty())}（${filteredItems.size}）",
+                        fontSize = 11.sp,
+                        color = VmColors.AccentDeep,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "清除筛选",
+                        fontSize = 11.sp,
+                        color = VmColors.AccentDeep,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { filterChange = null }.padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
             }
             Spacer(Modifier.height(8.dp))
-            if (diff.items.isEmpty()) {
-                Text("与上次扫描相比无变化", fontSize = 13.sp, color = VmColors.Muted)
+            if (filteredItems.isEmpty()) {
+                Text(
+                    if (filterChange == null) "与上次扫描相比无变化" else "该分类下暂无变化物品",
+                    fontSize = 13.sp,
+                    color = VmColors.Muted,
+                )
             } else {
-                diff.items.take(30).forEach { item -> WarehouseScanDiffRow(item) }
-                if (diff.items.size > 30) {
+                filteredItems.take(30).forEach { item -> WarehouseScanDiffRow(item) }
+                if (filteredItems.size > 30) {
                     Text(
-                        "共 ${diff.items.size} 条变化，仅显示前 30 条",
+                        "共 ${filteredItems.size} 条变化，仅显示前 30 条",
                         fontSize = 11.sp,
                         color = VmColors.Muted,
                         modifier = Modifier.padding(top = 4.dp),
@@ -1044,9 +1160,23 @@ private fun WarehouseScanDiffCard(diff: WarehouseScanDiffResponse) {
 }
 
 @Composable
-private fun WarehouseDiffChip(label: String, value: Int, fg: Color, bg: Color, modifier: Modifier = Modifier) {
+private fun WarehouseDiffChip(
+    label: String,
+    value: Int,
+    fg: Color,
+    bg: Color,
+    selected: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
     Column(
-        modifier = modifier.clip(RoundedCornerShape(10.dp)).background(bg).padding(horizontal = 4.dp, vertical = 6.dp),
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .then(if (selected) Modifier.border(1.5.dp, fg, shape) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("$value", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = fg, maxLines = 1)
@@ -1057,14 +1187,26 @@ private fun WarehouseDiffChip(label: String, value: Int, fg: Color, bg: Color, m
 @Composable
 private fun WarehouseScanDiffRow(item: WarehouseScanDiffItem) {
     val name = item.itemNameZh.ifBlank { item.displayName }.ifBlank { item.itemId }
+    val changeColors = warehouseDiffChangeColors(item.change)
     val deltaColor = when {
         item.delta > 0 -> VmColors.Success
         item.delta < 0 -> VmColors.Danger
         else -> VmColors.Muted
     }
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    name,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VmColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                SmallTag(warehouseDiffChangeLabel(item.change), fg = changeColors.fg, bg = changeColors.bg)
+            }
             Text(item.itemId, fontSize = 11.sp, color = VmColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Column(horizontalAlignment = Alignment.End) {
@@ -1073,8 +1215,6 @@ private fun WarehouseScanDiffRow(item: WarehouseScanDiffItem) {
                 buildString {
                     if (item.delta > 0) append("+")
                     append(formatInt(item.delta))
-                    append(" ")
-                    append(warehouseDiffChangeLabel(item.change))
                 },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1139,45 +1279,148 @@ private fun WarehouseCompactCount(value: Long) {
 
 @Composable
 private fun WarehouseBotPickerDialog(
+    session: Session,
     bots: List<MfBotItem>,
     selectedBotId: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // 在线优先 → 运行中未就绪 → 异常 → 已停止，再按名称/ID 稳定排序
+    val sortedBots = remember(bots) {
+        bots.sortedWith(
+            compareBy<MfBotItem> { pickerBotStatusMeta(it).third }
+                .thenBy { it.displayName.ifBlank { it.botId }.lowercase() },
+        )
+    }
+    val onlineCount = remember(sortedBots) { sortedBots.count { it.online } }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择扫描 Bot") },
+        containerColor = VmColors.Bg,
+        title = {
+            Column {
+                Text("选择扫描 Bot", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = VmColors.Ink)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "在线 $onlineCount / ${sortedBots.size} · 已按在线状态排序，建议选空闲在线 Bot",
+                    fontSize = 12.sp,
+                    color = VmColors.Muted,
+                )
+            }
+        },
         text = {
-            if (bots.isEmpty()) {
-                Text("暂无可用 MF Bot（需 mineflayer 实例）", fontSize = 13.sp)
+            if (sortedBots.isEmpty()) {
+                EmptyView("暂无可用 MF Bot", hint = "需要 mineflayer 实例才能执行仓库扫描")
             } else {
-                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    bots.forEach { bot ->
+                Column(
+                    Modifier
+                        .heightIn(max = 420.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    sortedBots.forEach { bot ->
+                        val (statusLabel, statusColors, _) = pickerBotStatusMeta(bot)
+                        val selected = bot.botId == selectedBotId
+                        val cardShape = RoundedCornerShape(14.dp)
+                        val borderColor = when {
+                            selected -> VmColors.Accent
+                            bot.online -> VmColors.Success.copy(alpha = 0.35f)
+                            else -> VmColors.Border
+                        }
+                        val bgColor = when {
+                            selected -> VmColors.AccentSoft
+                            bot.online -> VmColors.Card
+                            else -> VmColors.Elev
+                        }
+                        val task = bot.task
+                        val hintText = when {
+                            task != null -> "执行中：${task.name.ifBlank { shortId(task.taskId) }}"
+                            bot.online -> "空闲可用"
+                            bot.status.equals("running", true) -> "进程已启动，等待上线"
+                            else -> "未启动（扫描前需先上线）"
+                        }
+                        val hintColor = when {
+                            task != null -> VmColors.Warning
+                            bot.online -> VmColors.Success
+                            else -> VmColors.Muted
+                        }
+
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(cardShape)
+                                .background(bgColor)
+                                .border(if (selected) 1.5.dp else 1.dp, borderColor, cardShape)
                                 .clickable { onSelect(bot.botId) }
-                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 10.dp)
+                                .alpha(if (bot.online || selected) 1f else 0.78f),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(Modifier.weight(1f)) {
+                            BotAvatar(
+                                session = session,
+                                subTab = 0,
+                                instanceId = bot.instanceId,
+                                name = bot.displayName.ifBlank { bot.botId },
+                                size = 38.dp,
+                                corner = 11.dp,
+                                bgColor = if (bot.online) Color(0xFF8C5A43) else Color(0xFF9A958A),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        bot.displayName.ifBlank { bot.botId },
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VmColors.Ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    StatusChip(statusLabel, statusColors.fg, statusColors.bg)
+                                }
+                                Spacer(Modifier.height(2.dp))
                                 Text(
-                                    bot.displayName.ifBlank { bot.botId },
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VmColors.Ink,
+                                    bot.botId,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = VmColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                Text("${bot.botId} · ${bot.status.ifBlank { "—" }}", fontSize = 11.sp, color = VmColors.Muted)
+                                Text(
+                                    hintText,
+                                    fontSize = 11.sp,
+                                    color = hintColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            if (bot.botId == selectedBotId) {
-                                Text("已选", fontSize = 12.sp, color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+                            if (selected) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check_circle),
+                                    contentDescription = "已选中",
+                                    tint = VmColors.AccentDeep,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            } else {
+                                Box(
+                                    Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .border(1.5.dp, VmColors.Muted.copy(alpha = 0.6f), CircleShape),
+                                )
                             }
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold)
+            }
+        },
     )
 }

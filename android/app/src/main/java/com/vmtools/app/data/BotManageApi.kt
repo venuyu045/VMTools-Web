@@ -8,7 +8,7 @@ import java.net.URLEncoder
 /**
  * v0.3.0 · Bot 管理全量移植：API 封装。
  *
- * 复用网页版同一批后端接口（`/api/mcc/instances/…`、`/api/mcc-bots/…`、`/api/plugins/…`、`/api/auth/viewer-token`），
+ * 复用网页版同一批后端接口（`/api/mcc/instances/…`、`/api/mcc-bots/…`、`/api/plugins/…`），
  * 与 `ApiClient` 的 `ApiResult` 约定一致。所有路径参数都经 URLEncoder 编码。
  */
 object BotManageApi {
@@ -348,11 +348,7 @@ object BotManageApi {
         )
     )
 
-    /* ───────────────────────── 3D 预览 token / 延迟 ───────────────────────── */
-
-    fun viewerToken(baseUrl: String, token: String): ApiResult<String> = map(
-        ApiClient.request("GET", baseUrl, "/api/auth/viewer-token", null, token)
-    ) { o -> o.str("token") }
+    /* ───────────────────────── 延迟探测 ───────────────────────── */
 
     /**
      * 与网页 `probeLatency()` 同口径：GET /api/ping 的往返毫秒数（无鉴权，失败返回 null）。

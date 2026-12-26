@@ -1,12 +1,5 @@
 package com.vmtools.app.ui
 
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,7 +44,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.vmtools.app.R
 import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
@@ -60,17 +52,14 @@ import com.vmtools.app.data.BotPlayerState
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.theme.VmColors
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URLEncoder
 
 /**
  * Bot 详情页（彻底重构版）：
- * - 固定顶部 Header（返回 / Bot 名+状态 / 快捷启动或停止 / ⋮更多菜单：重启、自动重连、3D预览、删除）；
+ * - 固定顶部 Header（返回 / Bot 名+状态 / 快捷启动或停止 / ⋮更多菜单：刷新、重启、自动重连、删除）；
  * - 固定吸顶 Tab 栏（MF：终端/概览/账号/文件/背包/攻击/功能/插件；MCC：终端/概览/账号/文件/背包）；
  * - **消除嵌套滚动打架**：终端 Tab 直接弹性占满屏幕剩余高度，输入栏贴底；其余 Tab 各自独立滚动；
  * - 原来永远拖在每个 tab 底部的「控制卡/22行信息/背包快照/当前任务」全部归位到「概览」Tab！
@@ -111,15 +100,6 @@ fun BotDetailScreen(
 
     var liveState by remember(instanceId) { mutableStateOf<BotPlayerState?>(null) }
     var latencyMs by remember(instanceId) { mutableStateOf<Long?>(null) }
-
-    // MF 3D 实时预览（默认折叠，收起即销毁 WebView；附带快捷移动遥控开关）
-    var previewExpanded by remember(instanceId) { mutableStateOf(false) }
-    var previewControlsOpen by remember(instanceId) { mutableStateOf(false) }
-    var viewerUrl by remember(instanceId) { mutableStateOf<String?>(null) }
-    var viewerLoading by remember(instanceId) { mutableStateOf(false) }
-    var viewerErr by remember(instanceId) { mutableStateOf<String?>(null) }
-    var viewerJob by remember(instanceId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    val previewControlMutex = remember(instanceId) { kotlinx.coroutines.sync.Mutex() }
 
     fun showToast(msg: String, tone: NoticeTone = NoticeTone.Success) {
         toastMsg = msg
@@ -243,48 +223,6 @@ fun BotDetailScreen(
                     }
                 }
             }
-        }
-    }
-
-    val togglePreview: () -> Unit = {
-        if (!previewExpanded) {
-            viewerJob?.cancel()
-            previewExpanded = true
-            viewerErr = null
-            viewerUrl = null
-            val botId = loadedItem?.botId.orEmpty()
-            if (botId.isBlank()) {
-                viewerErr = "该实例未绑定 Bot，无法加载 3D 预览"
-            } else if (loadedItem?.status?.lowercase() != "running") {
-                viewerErr = "实例未运行，启动后可查看 3D 预览"
-            } else {
-                viewerLoading = true
-                viewerJob = scope.launch {
-                    val r = withContext(Dispatchers.IO) { BotManageApi.viewerToken(session.baseUrl, session.token) }
-                    if (!previewExpanded) return@launch
-                    viewerLoading = false
-                    when (r) {
-                        is ApiResult.Ok -> {
-                            val base = ApiClient.normalizeBaseUrl(session.baseUrl).trimEnd('/')
-                            val encodedBot = ApiClient.encPath(botId)
-                            val token = r.data
-                            viewerUrl = if (token.isBlank()) "$base/viewer/$encodedBot/"
-                            else "$base/viewer/$encodedBot/?t=${ApiClient.enc(token)}"
-                        }
-                        is ApiResult.Err -> {
-                            viewerErr = r.message
-                            if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                        }
-                    }
-                }
-            }
-        } else {
-            viewerJob?.cancel()
-            viewerJob = null
-            previewExpanded = false
-            viewerUrl = null
-            viewerErr = null
-            viewerLoading = false
         }
     }
 
@@ -423,12 +361,6 @@ fun BotDetailScreen(
                             onClick = { showMenu = false; reload += 1 },
                         )
                         if (loadedItem != null) {
-                            if (subTab == 0 && loadedItem.botId.isNotBlank()) {
-                                DropdownMenuItem(
-                                    text = { Text(if (previewExpanded) "收起 3D 预览" else "展开 3D 预览") },
-                                    onClick = { showMenu = false; togglePreview() },
-                                )
-                            }
                             DropdownMenuItem(
                                 text = { Text("重启实例") },
                                 enabled = !busy,
@@ -466,42 +398,6 @@ fun BotDetailScreen(
                 is UiState.Success -> {
                     val item = s.data
 
-                    // 可选展开的 MF 3D 预览（内置快捷方向控制开关，方便边看画面边操控）
-                    if (previewExpanded && subTab == 0 && item.botId.isNotBlank()) {
-                        DetailPreviewBlock(
-                            loading = viewerLoading,
-                            url = viewerUrl,
-                            error = viewerErr,
-                            controlsOpen = previewControlsOpen,
-                            onToggleControls = { previewControlsOpen = !previewControlsOpen },
-                            onControl = { dir, pressed ->
-                                scope.launch {
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                                        previewControlMutex.lock()
-                                        try {
-                                            withContext(Dispatchers.IO) {
-                                                BotManageApi.control(session.baseUrl, session.token, item.botId, dir, pressed)
-                                            }
-                                        } finally {
-                                            previewControlMutex.unlock()
-                                        }
-                                    }
-                                }
-                            },
-                            onJump = {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        BotManageApi.jump(session.baseUrl, session.token, item.botId)
-                                    }
-                                }
-                            },
-                            onClose = {
-                                previewControlsOpen = false
-                                togglePreview()
-                            },
-                        )
-                    }
-
                     // 吸顶横向可滚动 Tab 栏（左右留足边距避免文字贴边生硬截断）
                     DetailTabBar(
                         titles = tabTitles,
@@ -515,9 +411,6 @@ fun BotDetailScreen(
                         BotTerminalPane(
                             session = session,
                             instanceId = item.instanceId,
-                            canPreview = subTab == 0 && item.botId.isNotBlank(),
-                            previewExpanded = previewExpanded,
-                            onTogglePreview = togglePreview,
                             onUnauthorized = onUnauthorized,
                             modifier = Modifier
                                 .weight(1f)
@@ -778,134 +671,6 @@ private fun DetailOverviewTab(
         bg = Color.Transparent,
         enabled = !busy && !isRunning,
         fontSize = 12,
-    )
-}
-
-@Composable
-private fun DetailPreviewBlock(
-    loading: Boolean,
-    url: String?,
-    error: String?,
-    controlsOpen: Boolean,
-    onToggleControls: () -> Unit,
-    onControl: (String, Boolean) -> Unit,
-    onJump: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val ctx = LocalContext.current
-    VmCard(padding = 10.dp, corner = 16.dp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("3D 实时预览", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VmColors.Ink, modifier = Modifier.weight(1f))
-            if (url != null) {
-                OutlinedPillButton(
-                    text = "浏览器",
-                    onClick = { openViewerInBrowser(ctx, url) },
-                    fontSize = 11,
-                )
-            }
-            VmFilterChip(
-                text = if (controlsOpen) "收起遥控" else "移动遥控",
-                selected = controlsOpen,
-                onClick = onToggleControls,
-            )
-            SoftPillButton(text = "收起", onClick = onClose, fontSize = 11)
-        }
-        Spacer(Modifier.height(6.dp))
-        when {
-            loading -> Text("3D 预览加载中…", fontSize = 12.sp, color = VmColors.Muted)
-            !error.isNullOrBlank() -> Text("加载失败：$error", fontSize = 12.sp, color = VmColors.Danger)
-            url != null -> Box(Modifier.fillMaxWidth().height(210.dp).clip(RoundedCornerShape(12.dp))) {
-                ViewerWebView(url = url, modifier = Modifier.fillMaxSize())
-                if (controlsOpen) {
-                    // 联动悬浮简化方向盘，边看画面边操作
-                    Row(
-                        Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .background(Color(0x99141413))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MiniHoldKey("前", "forward", onControl)
-                        MiniHoldKey("后", "back", onControl)
-                        MiniHoldKey("左", "left", onControl)
-                        MiniHoldKey("右", "right", onControl)
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(VmColors.Accent)
-                                .clickable(onClick = onJump)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("跳", fontSize = 12.sp, color = VmColors.White, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            }
-            else -> Text("3D 预览未加载", fontSize = 12.sp, color = VmColors.Muted)
-        }
-    }
-}
-
-@Composable
-private fun MiniHoldKey(label: String, dir: String, onControl: (String, Boolean) -> Unit) {
-    var pressed by remember { mutableStateOf(false) }
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (pressed) VmColors.Accent else Color(0x66FFFFFF))
-            .pointerInput(dir) {
-                detectTapGestures(
-                    onPress = {
-                        pressed = true
-                        onControl(dir, true)
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            pressed = false
-                            onControl(dir, false)
-                        }
-                    },
-                )
-            }
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-    ) {
-        Text(label, fontSize = 12.sp, color = VmColors.White, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-/** v0.4.0 C2：系统浏览器打开 3D 预览（带 viewer token 的同一 URL）；无浏览器时 Toast 提示。 */
-private fun openViewerInBrowser(context: Context, url: String) {
-    try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-    } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
-    } catch (e: Exception) {
-        Toast.makeText(context, "打开浏览器失败：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
-    }
-}
-
-@Composable
-private fun ViewerWebView(url: String, modifier: Modifier = Modifier) {
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                webViewClient = WebViewClient()
-                loadUrl(url)
-            }
-        },
-        update = { wv -> if (wv.url != url) wv.loadUrl(url) },
-        onRelease = { wv ->
-            wv.onPause()
-            wv.destroy()
-        },
     )
 }
 

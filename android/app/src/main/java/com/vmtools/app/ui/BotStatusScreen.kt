@@ -1,11 +1,7 @@
 package com.vmtools.app.ui
 
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,7 +22,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,22 +32,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.vmtools.app.R
-import com.vmtools.app.data.ApiClient
 import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.BotManageApi
 import com.vmtools.app.data.BotStatusItem
 import com.vmtools.app.data.BotStatusOverview
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.theme.VmColors
-import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -62,7 +53,6 @@ import kotlinx.coroutines.withContext
  * - 10 秒自动刷新 + 右上角「更新于 HH:mm:ss」+ 手动刷新按钮
  * - 每张卡片：name（大）+ bot_id（mono）+ 状态徽标 + 血量条（/20）+ 饱食度条（/20）
  *   + 当前工作（type 徽标 + name + progress%）+ 坐标 + 最近领地（label/owner/distance）
- * - 仅 MF：卡片有「视奸→」→ viewer-token → WebView {base}/viewer/{bot_id}/?t={token}
  * - 空态 / 加载中 / 错误态（不崩，可重试）
  */
 private const val BOT_STATUS_REFRESH_MS = 10_000L
@@ -173,12 +163,7 @@ fun BotStatusScreen(
                         s.data.items,
                         key = { idx, it -> "$idx:${it.botId.ifBlank { it.name }}" },
                     ) { _, bot ->
-                        BotStatusCard(
-                            session = session,
-                            isMf = isMf,
-                            item = bot,
-                            onUnauthorized = onUnauthorized,
-                        )
+                        BotStatusCard(item = bot)
                     }
                 }
             }
@@ -187,62 +172,7 @@ fun BotStatusScreen(
 }
 
 @Composable
-private fun BotStatusCard(
-    session: Session,
-    isMf: Boolean,
-    item: BotStatusItem,
-    onUnauthorized: (String) -> Unit,
-) {
-    val scope = rememberCoroutineScope()
-
-    // 「视奸→」展开态（仅 MF）：不开就不取 token / 不建 WebView；收起 = 移出组合 → onRelease destroy。
-    var viewerOpen by remember(item.botId) { mutableStateOf(false) }
-    var viewerUrl by remember(item.botId) { mutableStateOf<String?>(null) }
-    var viewerLoading by remember(item.botId) { mutableStateOf(false) }
-    var viewerErr by remember(item.botId) { mutableStateOf<String?>(null) }
-    var viewerJob by remember(item.botId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-
-    fun toggleViewer() {
-        if (viewerOpen) {
-            viewerJob?.cancel()
-            viewerJob = null
-            viewerOpen = false
-            viewerUrl = null
-            viewerErr = null
-            viewerLoading = false
-            return
-        }
-        viewerJob?.cancel()
-        viewerOpen = true
-        viewerErr = null
-        viewerUrl = null
-        if (item.botId.isBlank()) {
-            viewerErr = "该 bot 没有 bot_id，无法加载 3D 预览"
-            return
-        }
-        viewerLoading = true
-        viewerJob = scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                BotManageApi.viewerToken(session.baseUrl, session.token)
-            }
-            if (!viewerOpen) return@launch
-            viewerLoading = false
-            when (r) {
-                is ApiResult.Ok -> {
-                    val base = ApiClient.normalizeBaseUrl(session.baseUrl).trimEnd('/')
-                    val encodedBot = ApiClient.encPath(item.botId)
-                    val token = r.data
-                    viewerUrl = if (token.isBlank()) "$base/viewer/$encodedBot/"
-                    else "$base/viewer/$encodedBot/?t=${ApiClient.enc(token)}"
-                }
-                is ApiResult.Err -> {
-                    viewerErr = r.message
-                    if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
-                }
-            }
-        }
-    }
-
+private fun BotStatusCard(item: BotStatusItem) {
     VmCard(padding = 12.dp, modifier = Modifier.padding(top = 8.dp)) {
         // 头部：name（大）+ bot_id（mono）+ 状态徽标
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -335,35 +265,6 @@ private fun BotStatusCard(
                 )
             }
         }
-
-        // B4：MF 才有「视奸→」（viewer token → WebView）
-        if (isMf) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                if (viewerOpen) "收起视奸" else "视奸→",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = VmColors.Accent,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(99.dp))
-                    .background(VmColors.AccentSoft)
-                    .clickable { toggleViewer() }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            )
-            if (viewerOpen) {
-                Spacer(Modifier.height(6.dp))
-                val u = viewerUrl
-                when {
-                    viewerLoading -> Text("3D 预览加载中…", fontSize = 12.sp, color = VmColors.Muted)
-                    !viewerErr.isNullOrBlank() -> Text("3D 预览加载失败：$viewerErr", fontSize = 12.sp, color = VmColors.Danger)
-                    u != null -> BotStatusViewerWebView(
-                        url = u,
-                        modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(12.dp)),
-                    )
-                    else -> Text("3D 预览未加载", fontSize = 12.sp, color = VmColors.Muted)
-                }
-            }
-        }
     }
 }
 
@@ -400,28 +301,4 @@ private fun taskTypeLabel(type: String): String = when (type.lowercase()) {
 private fun botStatusCoordText(item: BotStatusItem): String {
     val loc = item.currentLocation ?: return "—"
     return "x ${formatCoord(loc.x)} y ${formatCoord(loc.y)} z ${formatCoord(loc.z)}"
-}
-
-/** Android 系统 WebView 加载 viewer iframe 同款 URL；离开组合时 pause + destroy（同 BotDetailScreen）。 */
-@Composable
-private fun BotStatusViewerWebView(url: String, modifier: Modifier = Modifier) {
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                webViewClient = WebViewClient()
-                loadUrl(url)
-            }
-        },
-        update = { wv -> if (wv.url != url) wv.loadUrl(url) },
-        onRelease = { wv ->
-            wv.onPause()
-            wv.destroy()
-        },
-    )
 }
