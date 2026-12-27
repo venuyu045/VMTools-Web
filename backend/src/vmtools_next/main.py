@@ -36,16 +36,19 @@ from vmtools_next.api.routers.build_map_art import router as map_art_router
 from vmtools_next.api.routers.lixiangxiang import router as lixiangxiang_router
 from vmtools_next.api.routers.tasks import router as tasks_router
 from vmtools_next.api.routers.access import router as access_router
-# 安卓 APP 第一版（v0.1.0）只读 BFF 聚合接口（/api/app/*）
+# 安卓 APP 只读 BFF 聚合接口（/api/app/*）
 from vmtools_next.api.routers.app import router as app_router
 # 2026-12-11 调度中心（服务器维护状态机 / Bot 队列 / AFK / 状态快照）
 from vmtools_next.api.routers.dispatch import router as dispatch_router
 from vmtools_next.api.routers.fashion import router as fashion_router
 from vmtools_next.api.routers.ping import router as ping_router
+from vmtools_next.api.routers.container_debug import router as container_debug_router
 # 2026-12-08 打印机（投影自动建造）控制面
 from vmtools_next.api.routers.printer import router as printer_router
 # 2026-12-16 投影建造 2.0（3D 多层 + blockstate）控制面
 from vmtools_next.api.routers.projection_build import router as projection_build_router
+# 芒果方块链接整合页 & 我的 Mod 下载/更新公告
+from vmtools_next.api.routers.community import router as community_router
 from vmtools_next.adapters.mcc.mcc_session_pool import MccSessionPool
 from vmtools_next.adapters.mineflayer.mineflayer_session_pool import MineflayerSessionPool
 from vmtools_next.core.task_engine import TaskEngine
@@ -629,6 +632,8 @@ def create_app() -> FastAPI:
     app.include_router(printer_router)
     # 投影建造 2.0（3D 多层 + blockstate）：独立新页面/新表/新路由
     app.include_router(projection_build_router)
+    # 芒果方块链接导航 & 我的 Mod 下载/更新公告
+    app.include_router(community_router)
     # VMT_FASHION__ENABLED（docs/fashion-api.md §11）：默认开启；关闭后不挂载时装路由
     if config.fashion.enabled:
         app.include_router(fashion_router)
@@ -636,6 +641,7 @@ def create_app() -> FastAPI:
     # 用 getattr 兜底：老配置对象 / 离线 stub 环境下 config.ping 可能是 None。
     if getattr(getattr(config, "ping", None), "enabled", True):
         app.include_router(ping_router)
+        app.include_router(container_debug_router)
 
     # Static files (Web UI — will be populated in phase 6)
     static_dir = BASE_DIR.parent.parent / "static"
