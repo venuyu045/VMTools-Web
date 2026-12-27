@@ -204,8 +204,8 @@ function onNavClick() {
  * - 管理员(2)：+ 调度中心、任务管理、MCC 管理、MF 管理、上下线提醒、仓库管理、系统监控；「建造与物流」子抽屉（地图画建造/投影建造/自动交易/打印任务/物流管理）
  * - 站点管理员(3)：全部 + 成员管理、系统配置、插件管理
  *
- * 可见性规则（2026-08-12 权限可见性改造）：
- * - 访客（未登录）：显示 总览/工具/管理/系统 四栏；总览、工具、管理可展开（管理栏点击项跳登录），系统栏锁定不可展开
+ * 可见性规则（2026-12-27 与生产现状对齐）：
+ * - 访客（未登录）：显示 总览/工具/系统；隐藏管理栏（与线上保持一致），系统栏锁定不可展开
  * - user(1)：总览、工具可展开；管理、系统锁定（点击提示）
  * - admin(2)：总览、工具、管理可展开；系统锁定（点击提示）
  * - site_admin(3)：全部可展开
@@ -240,8 +240,8 @@ const navGroups: NavGroup[] = [
   {
     title: '管理',
     expandMinRank: 2,
-    guestVisible: true,
-    guestExpandable: true,
+    guestVisible: false,
+    guestExpandable: false,
     items: [
       // 调度中心：仅管理员（admin / site_admin）可见可访问；访客侧栏亦隐藏（2026-12-11）
       { path: '/tasks', label: '调度中心', minRole: 2, guestHidden: true },
