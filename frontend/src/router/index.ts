@@ -55,6 +55,9 @@ const routes = [
       { path: 'player-alerts', name: 'PlayerAlerts', component: () => import('@/views/PlayerAlertsView.vue'), meta: { title: '上下线提醒', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'warehouse-status', name: 'WarehouseStatus', component: () => import('@/views/WarehouseStatusView.vue'), meta: { title: '仓库状态', roles: ALL_LOGGED_IN, guestReadable: true } },
       { path: 'warehouse-status/:id', name: 'WarehouseItems', component: () => import('@/views/WarehouseItemsView.vue'), meta: { title: '仓库物品', roles: ALL_LOGGED_IN, guestReadable: true } },
+      // 芒果方块链接导航 & 我的 Mod（公开可访问，管理员可增删改查 / 上传安装包）
+      { path: 'mango-links', name: 'MangoLinks', component: () => import('@/views/MangoLinksView.vue'), meta: { title: '芒果链接', public: true } },
+      { path: 'mods', name: 'Mods', component: () => import('@/views/ModsView.vue'), meta: { title: '我的 Mod', public: true } },
       // 调度中心：服务器维护状态 / Bot 状态与任务排布 / 队列 / 任务 CRUD
       // 2026-12-11：由「任务中心」升级为「调度中心」，route name 保留 TaskCenter 兼容旧跳转
       // 2026-12-11：改为「仅管理员（admin / site_admin）可访问」——移除 guestReadable：

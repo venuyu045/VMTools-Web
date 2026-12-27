@@ -233,6 +233,8 @@ const navGroups: NavGroup[] = [
       { path: '/mcc-status', label: 'MCC 状态', minRole: 1 },
       { path: '/mf-status', label: 'MF 状态', minRole: 1 },
       { path: '/warehouse-status', label: '仓库状态', minRole: 1 },
+      { path: '/mango-links', label: '芒果链接', minRole: 1 },
+      { path: '/mods', label: '我的 Mod', minRole: 1 },
     ],
   },
   {
