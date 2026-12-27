@@ -69,6 +69,8 @@ class ContainerItemModel(Base):
     item_id = Column(String, index=True)
     item_name_zh = Column(String)
     count = Column(BigInteger, default=0)
+    updated_at = Column(DateTime, nullable=True)
+    source = Column(String, default="scan")
 
     __table_args__ = (
         UniqueConstraint("warehouse_fk", "container_x", "container_y", "container_z", name="uq_container_pos"),
@@ -96,7 +98,11 @@ class ContainerItemDetailModel(Base):
     item_id = Column(String, index=True)
     item_name_zh = Column(String)
     count = Column(BigInteger, default=0)
+    updated_at = Column(DateTime, nullable=True)
+    source = Column(String, default="scan")
     slot = Column(Integer, default=-1)
+    updated_at = Column(DateTime, nullable=True)
+    source = Column(String, default="scan")
 
     __table_args__ = (
         Index("idx_detail_wh_item", "warehouse_fk", "item_id"),
@@ -180,6 +186,8 @@ class WarehouseScanSnapshotModel(Base):
     item_id = Column(String, index=True)
     display_name = Column(String, default="")
     count = Column(BigInteger, default=0)
+    updated_at = Column(DateTime, nullable=True)
+    source = Column(String, default="scan")
     scanned_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
