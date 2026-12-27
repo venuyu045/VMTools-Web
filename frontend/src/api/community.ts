@@ -114,6 +114,15 @@ export const communityApi = {
       timeout: 120_000,
     })
   },
+  /** 通过 axios 携带 Bearer token 下载站内托管的 Mod 安装包（后端要求登录） */
+  downloadModFile(downloadUrl: string) {
+    // client 已配 baseURL='/api'，需剥离前导 /api 防止重复拼接
+    const path = downloadUrl.startsWith('/api/') ? downloadUrl.slice(4) : downloadUrl
+    return client.get<Blob>(path, {
+      responseType: 'blob',
+      timeout: 120_000,
+    })
+  },
 
   // ── Mod 更新公告 / 版本日志 ──
   listAnnouncements(modId?: string) {

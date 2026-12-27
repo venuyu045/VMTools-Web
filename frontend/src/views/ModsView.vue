@@ -8,7 +8,7 @@
       <div>
         <h2 class="page-title">我的 Mod</h2>
         <p class="page-subtitle">
-          模组下载入口与版本更新公告（站内直链单 IP 限流：每小时 3 次 / 每 24 小时 6 次）
+          模组下载入口与版本更新公告（站内直链需登录后下载，单 IP 限流：每小时 3 次 / 每 24 小时 6 次）
         </p>
       </div>
       <div v-if="isAdmin" class="header-actions">
@@ -55,8 +55,18 @@
           <p v-if="mod.summary" class="mod-summary">{{ mod.summary }}</p>
 
           <div class="mod-actions">
+            <template v-if="mod.download_url && isLocalModDownloadUrl(mod.download_url)">
+              <el-button
+                type="primary"
+                size="small"
+                :loading="downloadingId === mod.id"
+                @click="handleDownloadMod(mod)"
+              >
+                {{ isLoggedIn ? '下载安装包' : '登录后下载' }}
+              </el-button>
+            </template>
             <a
-              v-if="mod.download_url && isValidDownloadUrl(mod.download_url)"
+              v-else-if="mod.download_url && isHttpUrl(mod.download_url)"
               :href="mod.download_url"
               target="_blank"
               rel="noopener noreferrer"
@@ -306,7 +316,9 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { AxiosError } from 'axios'
 import { useAuthStore } from '@/stores/auth'
 import { errMsg } from '@/utils/error'
 import { fmtApiTime } from '@/utils/time'
@@ -316,7 +328,9 @@ import {
   type ModItem,
 } from '@/api/community'
 
+const router = useRouter()
 const authStore = useAuthStore()
+const isLoggedIn = computed(() => authStore.isLoggedIn)
 const isAdmin = computed(() => authStore.isAdmin)
 
 const mods = ref<ModItem[]>([])
@@ -324,6 +338,7 @@ const announcements = ref<ModAnnouncementItem[]>([])
 const modsLoading = ref(false)
 const announcementsLoading = ref(false)
 const selectedModId = ref('')
+const downloadingId = ref<string | null>(null)
 
 const modDialogVisible = ref(false)
 const editingModId = ref<string | null>(null)
@@ -391,12 +406,80 @@ function isHttpUrl(url: string): boolean {
   return /^https?:\/\/\S+/i.test(url)
 }
 
+function isLocalModDownloadUrl(url: string): boolean {
+  return url.startsWith('/api/community/mods/download/') && !url.includes('..')
+}
+
 function isValidDownloadUrl(url: string): boolean {
   if (!url) return true
-  if (url.startsWith('/api/community/mods/download/') && !url.includes('..')) {
+  if (isLocalModDownloadUrl(url)) {
     return true
   }
   return isHttpUrl(url)
+}
+
+/** 从 Content-Disposition 响应头或 URL 末尾解析下载文件名 */
+function resolveDownloadFilename(headerValue: unknown, url: string): string {
+  if (typeof headerValue === 'string') {
+    const utf8Match = headerValue.match(/filename\*=UTF-8''([^;]+)/i)
+    if (utf8Match?.[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].trim())
+      } catch {
+        // 解析失败时继续兜底
+      }
+    }
+    const plainMatch = headerValue.match(/filename="?([^";]+)"?/i)
+    if (plainMatch?.[1]) return plainMatch[1].trim()
+  }
+  return url.split('/').pop()?.split('?')[0] || 'mod.jar'
+}
+
+/** 解析 responseType='blob' 接口报错时响应体里的 JSON detail */
+async function extractBlobErrorMsg(e: unknown, fallback: string): Promise<string> {
+  const err = e as AxiosError<Blob> | undefined
+  const data = err?.response?.data
+  if (data instanceof Blob) {
+    try {
+      const text = await data.text()
+      const parsed = JSON.parse(text) as { detail?: unknown }
+      if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+        return parsed.detail
+      }
+    } catch {
+      // 非 JSON 错误体，回退到通用错误转换
+    }
+  }
+  return errMsg(e, fallback)
+}
+
+async function handleDownloadMod(mod: ModItem) {
+  if (!isLoggedIn.value) {
+    ElMessage.warning('请先登录后再下载 Mod 安装包')
+    router.push({ path: '/login', query: { redirect: '/mods' } })
+    return
+  }
+  if (!mod.download_url) return
+
+  downloadingId.value = mod.id
+  try {
+    const res = await communityApi.downloadModFile(mod.download_url)
+    const filename = resolveDownloadFilename(res.headers['content-disposition'], mod.download_url)
+    const blobUrl = URL.createObjectURL(res.data)
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+  } catch (e) {
+    // 401 已由 axios 拦截器统一提示并跳转登录，避免重复弹窗
+    if ((e as { authErrorHandled?: boolean } | undefined)?.authErrorHandled) return
+    ElMessage.error(await extractBlobErrorMsg(e, '下载失败'))
+  } finally {
+    downloadingId.value = null
+  }
 }
 
 async function fetchAll() {

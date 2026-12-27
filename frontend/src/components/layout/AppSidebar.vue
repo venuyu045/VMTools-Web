@@ -205,7 +205,7 @@ function onNavClick() {
  * - 站点管理员(3)：全部 + 成员管理、系统配置、插件管理
  *
  * 可见性规则（2026-12-27 与生产现状对齐）：
- * - 访客（未登录）：显示 总览/工具/系统；隐藏管理栏（与线上保持一致），系统栏锁定不可展开
+ * - 访客（未登录）：仅显示并可展开 总览/工具；隐藏 管理、系统 两栏
  * - user(1)：总览、工具可展开；管理、系统锁定（点击提示）
  * - admin(2)：总览、工具、管理可展开；系统锁定（点击提示）
  * - site_admin(3)：全部可展开
@@ -216,6 +216,7 @@ const navGroups: NavGroup[] = [
     title: '总览',
     expandMinRank: 1,
     guestVisible: true, // 访客保留总览（仪表盘对访客开放）
+    guestExpandable: true,
     items: [
       { path: '/dashboard', label: '仪表盘', minRole: 1 },
       // 理想乡官网入口已移至顶部横向入口（AppHeader），此处不再重复
@@ -270,8 +271,8 @@ const navGroups: NavGroup[] = [
   {
     title: '系统',
     expandMinRank: 3,
-    guestVisible: true,
-    guestExpandable: false, // 访客始终折叠不可展开
+    guestVisible: false,
+    guestExpandable: false,
     items: [
       { path: '/members', label: '成员管理', minRole: 3 },
       // 时装管理入口已移到「时装中心」专属侧边栏（仅站点管理员可见）

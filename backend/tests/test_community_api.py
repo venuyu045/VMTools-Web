@@ -189,6 +189,14 @@ def test_mod_download_rate_limit(env, monkeypatch: pytest.MonkeyPatch):
     assert up.status_code == 200
     dl_url = up.json()["url"]
 
+    # 未登录访问站内直链（GET / HEAD）一律 401，且不消耗配额
+    _as(state, None)
+    assert client.get(dl_url).status_code == 401
+    assert client.head(dl_url).status_code == 401
+
+    # 普通已登录用户可正常下载
+    _as(state, "user")
+
     # HEAD 不计次
     assert client.head(dl_url).status_code == 200
     assert client.head(dl_url).status_code == 200
