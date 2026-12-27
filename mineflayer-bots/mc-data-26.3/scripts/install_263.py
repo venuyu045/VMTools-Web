@@ -59,7 +59,7 @@ MARKERS = {
     REL_CHUNK: ["26.3: require"],
     REL_MF_VER: ["'26.3'"],
     REL_PHYS_FEAT: ['"26.3"'],
-    REL_PHYS: ["yaw: newYaw, pitch: newPitch", "跳过多余的 forced-move 位置包", "chunk 未加载也结束本 tick"],
+    REL_PHYS: ["yaw, pitch", "跳过多余的 forced-move 位置包", "tick_end"],
     REL_NORM_JS: ["mc263-types"],
     REL_NORM_CJS: ["mc263-types"],
     REL_ENTITIES: ["swingPacketName"],
@@ -93,6 +93,14 @@ def is_patched(rel):
     if not os.path.exists(p):
         return False
     t = _read(p)
+    if rel == REL_PHYS:
+        # 兼容 mineflayer 4.39.0 与 4.39.1 两种补丁形态：
+        # - 4.39.0：teleport_confirm 含 "yaw: newYaw, pitch: newPitch"，chunk 未加载含 "chunk 未加载也结束本 tick"
+        # - 4.39.1：teleport_confirm 含 "x: pos.x, y: pos.y, z: pos.z, yaw, pitch"，原生已含 chunk 未加载后发 tick_end
+        has_tc = ("yaw: newYaw, pitch: newPitch" in t) or ("x: pos.x, y: pos.y, z: pos.z, yaw, pitch" in t)
+        has_dedup = "跳过多余的 forced-move 位置包" in t
+        has_tick_end = ("chunk 未加载也结束本 tick" in t) or ("if (sendsTickEnd) bot._client.write('tick_end', {})" in t)
+        return has_tc and has_dedup and has_tick_end
     ms = MARKERS.get(rel, [])
     # 同一文件可能有多处独立补丁：要求全部标记都在，才算「已完整打补丁」
     return bool(ms) and all(m in t for m in ms)
@@ -249,12 +257,19 @@ def patch_mineflayer_and_physics():
 
     ph = _nm(REL_PHYS)
     ps = _read(ph)
-    old = "bot._client.write('teleport_confirm', { teleportId: packet.teleportId })"
-    new = ("bot._client.write('teleport_confirm', { teleportId: packet.teleportId, " +
-           "x: pos.x, y: pos.y, z: pos.z, yaw: newYaw, pitch: newPitch })")
-    if old in ps:
-        _write(ph, ps.replace(old, new, 1))
-        log("[6c] mineflayer physics teleport_confirm += destination")
+    # 兼容 mineflayer 4.39.0（packet.teleportId）与 4.39.1（answerTeleport 局部变量 teleportId/yaw/pitch）
+    old_4390 = "bot._client.write('teleport_confirm', { teleportId: packet.teleportId })"
+    new_4390 = ("bot._client.write('teleport_confirm', { teleportId: packet.teleportId, " +
+                "x: pos.x, y: pos.y, z: pos.z, yaw: newYaw, pitch: newPitch })")
+    old_4391 = "bot._client.write('teleport_confirm', { teleportId })"
+    new_4391 = ("bot._client.write('teleport_confirm', { teleportId, " +
+                "x: pos.x, y: pos.y, z: pos.z, yaw, pitch })")
+    if old_4391 in ps:
+        _write(ph, ps.replace(old_4391, new_4391, 1))
+        log("[6c] mineflayer 4.39.1 physics teleport_confirm += destination")
+    elif old_4390 in ps:
+        _write(ph, ps.replace(old_4390, new_4390, 1))
+        log("[6c] mineflayer 4.39.0 physics teleport_confirm += destination")
     else:
         log("[6c] teleport_confirm 已打过或未找到，跳过")
 
@@ -262,9 +277,10 @@ def patch_mineflayer_and_physics():
 def patch_physics_no_dup_move():
     """26.3 真实服修复：收到 position(teleport) 后不再额外发一个 position_look。
 
-    accept_teleportation 已回显目标坐标；若再立刻发 position_look，会与下一 tick 的
+    accept_teleportation 已回显目标坐标；若再立刻发 position_look，会与同一/下一 tick 的
     移动包形成「两个移动包之间无 tick_end」，严格服（Paper/Velocity）会踢
     multiplayer.disconnect.invalid_player_movement。
+    同时兼容 mineflayer 4.39.0 与 4.39.1（answerTeleport + flushReplies）。
     """
     ph = _nm(REL_PHYS)
     ps = _read(ph)
@@ -272,47 +288,88 @@ def patch_physics_no_dup_move():
     if mark in ps:
         log("[6d] forced-move 去重已打，跳过")
         return
-    old = ("    sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
-           "\n"
-           "    shouldUsePhysics = true")
-    new = ("    if (sendsTickEnd) {\n"
-           "      // 26.3/1.21.2+：跳过多余的 forced-move 位置包（accept_teleportation 已回显目标坐标）；\n"
-           "      // 否则该 position_look 与下一 tick 的移动包之间没有 tick_end，严格服会踢 invalid_player_movement。\n"
-           "      lastSent.x = pos.x\n"
-           "      lastSent.y = pos.y\n"
-           "      lastSent.z = pos.z\n"
-           "      lastSent.yaw = bot.entity.yaw\n"
-           "      lastSent.pitch = bot.entity.pitch\n"
-           "      lastSent.onGround = bot.entity.onGround\n"
-           "      lastSent.flags = { onGround: bot.entity.onGround, hasHorizontalCollision: undefined }\n"
-           "    } else {\n"
-           "      sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
-           "    }\n"
-           "\n"
-           "    shouldUsePhysics = true")
-    if old not in ps:
+    # 4.39.1 分支：answerTeleport() 在 tickPhysics() 开头的 flushReplies() 中执行，
+    # 如果再发 sendPacketPositionAndLook()，同 tick 后方的 updatePosition() 会紧接着发第二个移动包
+    old_4391 = ("    }\n"
+                "\n"
+                "    sendPacketPositionAndLook(pos, yaw, pitch, false)\n"
+                "    confirmMove()\n"
+                "  }")
+    new_4391 = ("    }\n"
+                "\n"
+                "    if (sendsTickEnd) {\n"
+                "      // 26.3/1.21.2+：跳过多余的 forced-move 位置包（accept_teleportation 已回显目标坐标）；\n"
+                "      // 否则 flushReplies() 在 tickPhysics() 开头先发 position_look，紧接着 updatePosition() 又发一个，\n"
+                "      // 同一 tick 内出现两个移动包且中间无 tick_end，严格服会踢 invalid_player_movement。\n"
+                "      lastSent.x = pos.x\n"
+                "      lastSent.y = pos.y\n"
+                "      lastSent.z = pos.z\n"
+                "      // lastSent.yaw/pitch 在 sendPacketPositionAndLook 中使用 Notchian 角度制\n"
+                "      lastSent.yaw = yaw\n"
+                "      lastSent.pitch = pitch\n"
+                "      lastSent.onGround = bot.entity.onGround\n"
+                "      lastSent.flags = { onGround: bot.entity.onGround, hasHorizontalCollision: undefined }\n"
+                "    } else {\n"
+                "      sendPacketPositionAndLook(pos, yaw, pitch, false)\n"
+                "    }\n"
+                "    confirmMove()\n"
+                "  }")
+    old_4390 = ("    sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
+                "\n"
+                "    shouldUsePhysics = true")
+    new_4390 = ("    if (sendsTickEnd) {\n"
+                "      // 26.3/1.21.2+：跳过多余的 forced-move 位置包（accept_teleportation 已回显目标坐标）；\n"
+                "      // 否则该 position_look 与下一 tick 的移动包之间没有 tick_end，严格服会踢 invalid_player_movement。\n"
+                "      lastSent.x = pos.x\n"
+                "      lastSent.y = pos.y\n"
+                "      lastSent.z = pos.z\n"
+                "      lastSent.yaw = newYaw\n"
+                "      lastSent.pitch = newPitch\n"
+                "      lastSent.onGround = bot.entity.onGround\n"
+                "      lastSent.flags = { onGround: bot.entity.onGround, hasHorizontalCollision: undefined }\n"
+                "    } else {\n"
+                "      sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)\n"
+                "    }\n"
+                "\n"
+                "    shouldUsePhysics = true")
+    if old_4391 in ps:
+        ps = ps.replace(old_4391, new_4391, 1)
+        old2_4391 = ("        sendPacketPositionAndLook(pos, yaw, pitch, false)\n"
+                     "        confirmMove()")
+        new2_4391 = ("        sendPacketPositionAndLook(pos, yaw, pitch, false)\n"
+                     "        if (sendsTickEnd && bot._client.state === 'play') bot._client.write('tick_end', {})\n"
+                     "        confirmMove()")
+        if old2_4391 in ps:
+            ps = ps.replace(old2_4391, new2_4391, 1)
+        _write(ph, ps)
+        log("[6d] mineflayer 4.39.1 forced-move 去重 + respawn tick_end 已打")
+    elif old_4390 in ps:
+        ps = ps.replace(old_4390, new_4390, 1)
+        # respawn 后延迟的 out-of-band 移动包：补一个 tick_end 关闭该 tick
+        old2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
+                "        shouldUsePhysics = true")
+        new2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
+                "        if (sendsTickEnd) bot._client.write('tick_end', {})\n"
+                "        shouldUsePhysics = true")
+        if old2 in ps:
+            ps = ps.replace(old2, new2, 1)
+        _write(ph, ps)
+        log("[6d] mineflayer 4.39.0 forced-move 去重 + respawn tick_end 已打")
+    else:
         raise SystemExit("[6d] 定位 forced-move 失败，无法打 26.3 移动去重补丁")
-    ps = ps.replace(old, new, 1)
-    # respawn 后延迟的 out-of-band 移动包：补一个 tick_end 关闭该 tick
-    old2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
-            "        shouldUsePhysics = true")
-    new2 = ("        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)\n"
-            "        if (sendsTickEnd) bot._client.write('tick_end', {})\n"
-            "        shouldUsePhysics = true")
-    if old2 in ps:
-        ps = ps.replace(old2, new2, 1)
-    _write(ph, ps)
-    log("[6d] forced-move 去重 + respawn tick_end 已打")
 
 
 def patch_physics_tick_end_early():
     """chunk 未加载导致 tickPhysics 提前 return 时，也补发 tick_end，贴合 vanilla「每 tick 一个 tick_end」。
-    该分支没有移动包，因此不会造成「两个移动包之间无 tick_end」。"""
+    4.39.1 已原生将 tick_end 放在 chunk 加载判断之外；本函数保留用于兼容 4.39.0。"""
     ph = _nm(REL_PHYS)
     ps = _read(ph)
     mark = "chunk 未加载也结束本 tick"
     if mark in ps:
         log("[6f] 提前返回 tick_end 已打，跳过")
+        return
+    if "if (bot.blockAt(bot.entity.position) != null) {" in ps and "if (sendsTickEnd) bot._client.write('tick_end', {})" in ps:
+        log("[6f] mineflayer 4.39.1 原生已覆盖 chunk 未加载 tick_end，跳过")
         return
     old = "    if (bot.blockAt(bot.entity.position) == null) return // check if chunk is unloaded"
     new = ("    if (bot.blockAt(bot.entity.position) == null) { // chunk 未加载也结束本 tick\n"
