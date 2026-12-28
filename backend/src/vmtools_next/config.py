@@ -203,6 +203,8 @@ class MineflayerConfig(BaseModel):
     # 睡觉前传回初始点的传送指令（默认空 → 用 return_fixed，如 /ehomes mapart；
     # 床在初始点附近，站初始点上面可直接点到床，再寻路保险）
     map_art_sleep_go_command: str = ""
+    # 睡觉点（休息区）距建造区告警阈值（格；0=关闭）。默认只提示不硬拦截。
+    map_art_sleep_max_distance: int = 128
     # ── 2026-08-16 P2：寻路/放置/兜底参数收敛（原散落硬编码）──
     # 寻路失败重试次数（baritone+旧 pathfinder 各自重试，默认 2）
     map_art_move_retries: int = 2
@@ -459,6 +461,11 @@ class FashionSettings(BaseModel):
     resolve_cache_ttl_seconds: int = 5
     # 单个玩家的最大穿戴槽位数
     max_loadout_items: int = 8
+    # 未绑定网站账号的 mod token 写付费时装时的策略：
+    #   warn  = 保留旧兼容（放行），但 PUT /loadout 返回 unbound_paid_skipped warning
+    #   block = 未绑定账号不允许写付费时装（返回 unbound_paid_blocked warning 并跳过）
+    # 背景：user_id 为空时旧逻辑直接跳过付费校验 → 未绑定者可白嫖/误穿付费时装。
+    unbound_paid_policy: str = "warn"
 
     # ── 包级下发签名（可选，mod 契约 docs/fashion-api.md §6） ──
     # Ed25519 私钥（base64：裸 32 字节种子或 PKCS#8 DER）。留空 = 清单不带
@@ -524,6 +531,48 @@ class PingSettings(BaseModel):
     token_ttl_seconds: int = 86400
 
 
+class CoopRoomSettings(BaseModel):
+    """合作房间（R3「标记区」）配置。
+
+    环境变量：``VMT_COOP_ROOM__MAX_COMPLETED_PER_ROOM=20000`` 等。
+    ``max_completed_per_room`` 是防 DoS 的软上限（不是旧 container-debug 的
+    硬编码 4096）：超过即 413 ``completed_limit_exceeded``。
+    """
+
+    enabled: bool = True
+    # 每个合作房间最多保存的「已完成」坐标条数（全房间合计，软上限）
+    max_completed_per_room: int = 20000
+    # 每个合作房间最多合作范围数
+    max_zones_per_room: int = 200
+    # 单次 /completed/ops 请求最多 ops 数
+    max_completed_ops_per_request: int = 2048
+    # 加入接口防爆破：同 user_id|ip 在窗口内最多失败次数，之后 429
+    join_fail_limit: int = 5
+    join_fail_window_seconds: int = 60
+    # 房间名 / 密码长度限制
+    room_name_min_length: int = 1
+    room_name_max_length: int = 32
+    password_min_length: int = 4
+    password_max_length: int = 64
+
+
+class ModSettingsConfig(BaseModel):
+    """Mod 设置多设备同步（R10）配置。
+
+    环境变量：``VMT_MOD_SETTINGS__PUT_RATE_LIMIT=60`` 等。
+    """
+
+    # 每 user 的 PUT 滑动窗口限流：N 次 / 窗口秒
+    put_rate_limit: int = 60
+    put_rate_window_seconds: float = 60.0
+    # settings JSON 序列化后的 UTF-8 字节硬上限（256KB）
+    max_settings_bytes: int = 262144
+    # 整个请求体上限（字节）
+    max_request_bytes: int = 1048576
+    # settings 嵌套深度上限（根 dict 为第 1 层）
+    max_depth: int = 8
+
+
 class AppConfig(BaseSettings):
     """Top-level application configuration."""
 
@@ -550,6 +599,8 @@ class AppConfig(BaseSettings):
     access_control: AccessControlConfig = Field(default_factory=AccessControlConfig)
     fashion: FashionSettings = Field(default_factory=FashionSettings)
     ping: PingSettings = Field(default_factory=PingSettings)
+    coop_room: CoopRoomSettings = Field(default_factory=CoopRoomSettings)
+    mod_settings: ModSettingsConfig = Field(default_factory=ModSettingsConfig)
 
 
 # ── Loader ──────────────────────────────────────────────────────────────

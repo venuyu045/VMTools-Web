@@ -57,6 +57,15 @@ from vmtools_next.data.models.community import (  # noqa: F401
 from vmtools_next.data.models.container_debug import (  # noqa: F401
     ContainerDebugStateModel,
 )
+# 合作房间（R3 合作标记区）
+from vmtools_next.data.models.coop_room import (  # noqa: F401
+    CoopRoomModel,
+    CoopRoomMemberModel,
+    CoopRoomZoneModel,
+    CoopRoomCompletedModel,
+)
+# Mod 设置多设备同步（R10）
+from vmtools_next.data.models.mod_settings import ModUserSettingsModel  # noqa: F401
 
 __all__ = [
     # warehouse
@@ -102,4 +111,8 @@ __all__ = [
     "MangoLinkModel", "ModItemModel", "ModAnnouncementModel",
     # container_debug（容器调试标记多端同步）
     "ContainerDebugStateModel",
+    # coop_room（合作房间 / 合作标记区）
+    "CoopRoomModel", "CoopRoomMemberModel", "CoopRoomZoneModel", "CoopRoomCompletedModel",
+    # mod_settings（Mod 设置多设备同步）
+    "ModUserSettingsModel",
 ]
