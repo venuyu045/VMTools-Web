@@ -482,28 +482,52 @@ async def terminal_input(
 @router.get("/{instance_id}/terminal/log")
 def terminal_log_export(
     instance_id: str,
+    limit: int = Query(default=5000, ge=1, le=50000),
+    before_seq: int | None = Query(default=None, ge=0),
     db: Session = Depends(get_db),
     user: UserModel = Depends(require_admin),
 ):
     """Export the full terminal log for an instance as plain text.
 
-    Returns every persisted line (oldest → newest); unlike /history this is not
-    capped by the in-memory ring buffer.
+    分页/限量保护（2026-12-28 夜间 R12）：旧实现 `.all()` 把该实例的全部持久化
+    日志一次读进内存再拼字符串 —— 长期跑的实例有几十万行，一次导出能把
+    uvicorn 内存打爆。现在默认最多导出最新 5000 行（`limit` 上限 50000），
+    用 `before_seq` 可向后翻页（返回 seq < before_seq 的更早行）；返回
+    `X-Log-Total` / `X-Log-Count` / `X-Log-Limit` 头。行仍按 oldest → newest 输出。
     """
     service.get_instance(db, user, instance_id)
-    rows = (
-        db.query(MccTerminalLogModel)
+    from sqlalchemy import func as _sa_func
+
+    total = (
+        db.query(_sa_func.count(_sa_func.coalesce(MccTerminalLogModel.log_id, 0)))
         .filter(MccTerminalLogModel.instance_id == instance_id)
-        .order_by(MccTerminalLogModel.seq.asc())
-        .all()
+        .scalar()
+        or 0
     )
+    query = db.query(MccTerminalLogModel).filter(
+        MccTerminalLogModel.instance_id == instance_id
+    )
+    if before_seq is not None:
+        query = query.filter(MccTerminalLogModel.seq < before_seq)
+    rows = (
+        query.order_by(MccTerminalLogModel.seq.desc()).limit(limit).all()
+    )
+    rows.reverse()
     audit.log(db, user=user, action="terminal.export", resource_type="terminal", instance_id=instance_id)
     db.commit()
     content = "".join(
         f"[{row.created_at.isoformat()}] [{row.stream}] {row.content_masked or row.content}\n"
         for row in rows
     )
-    return Response(content=content, media_type="text/plain; charset=utf-8")
+    return Response(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "X-Log-Total": str(total),
+            "X-Log-Count": str(len(rows)),
+            "X-Log-Limit": str(limit),
+        },
+    )
 
 
 @router.get("/{instance_id}/events", response_model=list[MccProcessEventResponse])

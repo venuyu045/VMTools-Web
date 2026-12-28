@@ -58,7 +58,11 @@ async def test_printer_end_to_end_over_websocket():
 
         r = await client.printer_load_job(
             targets=targets, name="e2e-wall", begin=True, commit=True,
-            config={"range": 6, "blocksPerTick": 16, "verify": True, "verifyDelayMs": 20},
+            config={"range": 6, "blocksPerTick": 16, "verify": True, "verifyDelayMs": 20,
+                    # 2026-12-28：referenceAware（2026-12-20 加）默认 true：假世界四周全 air、
+                    # 邻居全是待放目标 → 全部等「参考就绪」永不开始（假世界没有地面）。
+                    # 旧测试夹具没有这个世界前提 → 显式关掉。
+                    "referenceAware": False},
         )
         assert r and r.get("success"), f"load_job 失败: {r}"
         assert r["status"]["total"] == total

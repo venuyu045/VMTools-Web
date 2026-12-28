@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="warehouse-detail">
     <div class="page-header">
       <h2>仓库详情</h2>
       <div>
@@ -495,12 +495,14 @@ onBeforeUnmount(() => {
   .scan-control .el-select { width: 100% !important; margin-right: 0 !important; }
   .scan-control .el-button { margin-left: 0; }
   .scan-hint { font-size: 12px; line-height: 1.6; }
-  /* 表格横向滚动（el-table 自带，确保不挤压列） */
-  :deep(.el-table) { min-width: 560px; }
+  /* 2026-12-28 R12-7：原 `min-width:560px` 会把表格撑出 el-card 被裁切 → 改 0，
+     由 el-table 自带横向滚动 + 外层 overflow-x:auto 兜底（窄屏不裁切）。 */
+  :deep(.el-table) { min-width: 0; width: 100%; }
+  .warehouse-detail :deep(.el-card__body) { overflow-x: auto; }
 }
 @media (max-width: 480px) {
   .zone-form .el-input,
   .zone-form .el-input-number { width: 100% !important; }
-  :deep(.el-table) { min-width: 480px; }
+  :deep(.el-table) { min-width: 0; }
 }
 </style>

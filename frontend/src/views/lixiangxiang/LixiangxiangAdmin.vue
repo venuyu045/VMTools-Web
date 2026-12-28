@@ -869,30 +869,30 @@ html[data-theme="dark"] .lx-admin {
 }
 
 /* ---- Dialog ---- */
-.lx-dialog :deep(.el-dialog) {
+:global(.lx-dialog.el-dialog) {
   border-radius: 14px;
   background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
   border: 1px solid var(--border-subtle);
 }
 
-.lx-dialog :deep(.el-dialog__header) {
+:global(.lx-dialog .el-dialog__header) {
   padding: 22px 24px 12px;
   border-bottom: 1px dashed var(--border-default);
 }
 
-.lx-dialog :deep(.el-dialog__title) {
+:global(.lx-dialog .el-dialog__title) {
   font-family: var(--font-display);
   font-size: 18px;
   letter-spacing: 0.5px;
   color: var(--text-primary);
 }
 
-.lx-dialog :deep(.el-dialog__body) {
+:global(.lx-dialog .el-dialog__body) {
   padding: 22px 24px;
 }
 
-.lx-dialog :deep(.el-dialog__footer) {
+:global(.lx-dialog .el-dialog__footer) {
   padding: 12px 24px 20px;
   border-top: 1px solid var(--border-subtle);
 }

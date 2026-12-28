@@ -56,7 +56,11 @@
         <el-form-item label="MC 用户名"><el-input v-model="createForm.mc_username" placeholder="离线名/账号名" /></el-form-item>
         <el-form-item label="服务器地址"><el-input v-model="createForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
         <el-form-item label="服务器端口"><el-input-number v-model="createForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-        <el-form-item label="游戏版本"><el-input v-model="createForm.mc_version" placeholder="1.21.1" /></el-form-item>
+        <el-form-item label="游戏版本">
+          <el-select v-model="createForm.mc_version" filterable placeholder="选择游戏版本">
+            <el-option v-for="v in MCC_MC_VERSIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="程序模式">
           <el-select v-model="createForm.binary_mode">
             <el-option label="符号链接（推荐）" value="symlink" />
@@ -117,7 +121,11 @@
               <el-form-item label="Authlib Injector"><el-input v-model="accountForm.authlib_injector_path" placeholder="authlib-injector.jar 路径" /></el-form-item>
               <el-form-item label="MC 服务器"><el-input v-model="accountForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
               <el-form-item label="服务器端口"><el-input-number v-model="accountForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-              <el-form-item label="游戏版本"><el-input v-model="accountForm.mc_version" /></el-form-item>
+              <el-form-item label="游戏版本">
+                <el-select v-model="accountForm.mc_version" filterable placeholder="选择游戏版本">
+                  <el-option v-for="v in MCC_MC_VERSIONS" :key="v" :label="v" :value="v" />
+                </el-select>
+              </el-form-item>
               <el-form-item label="MCP 端口"><el-input :model-value="accountForm.mcp_port" disabled /></el-form-item>
               <el-form-item>
                 <button class="pixel-btn" type="button" @click="saveAccountConfig">保存 MinecraftClient.ini</button>
@@ -156,7 +164,11 @@
         <el-form-item label="API Path"><el-input v-model="profileForm.auth_api_path" /></el-form-item>
         <el-form-item label="MC 服务器"><el-input v-model="profileForm.mc_server_host" /></el-form-item>
         <el-form-item label="服务器端口"><el-input-number v-model="profileForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-        <el-form-item label="游戏版本"><el-input v-model="profileForm.mc_version" /></el-form-item>
+        <el-form-item label="游戏版本">
+                <el-select v-model="profileForm.mc_version" filterable placeholder="选择游戏版本">
+                  <el-option v-for="v in MCC_MC_VERSIONS" :key="v" :label="v" :value="v" />
+                </el-select>
+              </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showProfileCreate = false">取消</el-button>
@@ -175,6 +187,7 @@ import { useMccInstanceStore } from '@/stores/mccInstance'
 import type { MccAccountConfig, MccAuthType, MccInstance } from '@/api/mccInstance'
 import { mccInstanceApi } from '@/api/mccInstance'
 import { errMsg } from '@/utils/error'
+import { MCC_MC_VERSIONS } from '@/utils/mcVersions'
 
 const mccStore = useMccInstanceStore()
 const showCreate = ref(false)
@@ -207,7 +220,7 @@ const createForm = reactive({
   mc_username: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.2',
 })
 
 const accountForm = reactive<MccAccountConfig>({
@@ -220,7 +233,7 @@ const accountForm = reactive<MccAccountConfig>({
   authlib_injector_path: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.2',
   mcp_port: 0,
   mcp_auth_token_env: 'MCC_MCP_AUTH_TOKEN',
 })
@@ -235,7 +248,7 @@ const profileForm = reactive({
   authlib_injector_path: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.2',
 })
 
 const drawerTitle = computed(() => selectedInstance.value ? `MCC · ${selectedInstance.value.display_name || selectedInstance.value.slug}` : 'MCC')
@@ -267,7 +280,7 @@ async function handleCreate() {
   }
   await mccStore.createInstance({ ...createForm })
   showCreate.value = false
-  Object.assign(createForm, { slug: '', display_name: '', account_profile_id: null, binary_mode: 'symlink', mc_username: '', mc_server_host: '', mc_server_port: 25565, mc_version: '1.21.1' })
+  Object.assign(createForm, { slug: '', display_name: '', account_profile_id: null, binary_mode: 'symlink', mc_username: '', mc_server_host: '', mc_server_port: 25565, mc_version: '26.2' })
   ElMessage.success('MCC 实例已创建')
 }
 
@@ -357,7 +370,7 @@ async function createProfile() {
   const profile = await mccStore.createProfile({ ...profileForm })
   selectedProfileId.value = profile.profile_id
   showProfileCreate.value = false
-  Object.assign(profileForm, { name: '', auth_type: 'offline', username: '', password: '', auth_server_url: '', auth_api_path: '', authlib_injector_path: '', mc_server_host: '', mc_server_port: 25565, mc_version: '1.21.1' })
+  Object.assign(profileForm, { name: '', auth_type: 'offline', username: '', password: '', auth_server_url: '', auth_api_path: '', authlib_injector_path: '', mc_server_host: '', mc_server_port: 25565, mc_version: '26.2' })
   ElMessage.success('账号模板已创建')
 }
 

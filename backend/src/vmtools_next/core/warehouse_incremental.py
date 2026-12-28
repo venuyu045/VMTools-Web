@@ -194,105 +194,106 @@ def report_container_snapshot(
                 ContainerItemDetailModel.container_x == px,
                 ContainerItemDetailModel.container_y == py,
                 ContainerItemDetailModel.container_z == pz,
-            ).delete(synchronize_session=False)
+            ).delete(synchronize_session="fetch")
 
-        # Insert new aggregated detail rows at canonical anchor (slot=-1 prevents row bloat)
-        new_total = 0
-        primary_item_id = ""
-        primary_display_name = ""
-        primary_count = -1
-        for item_id, (display_name, count) in new_agg.items():
-            new_total += count
-            if count > primary_count:
-                primary_count = count
-                primary_item_id = item_id
-                primary_display_name = display_name or item_id
-            db.add(ContainerItemDetailModel(
-                warehouse_fk=warehouse_id,
-                container_x=anchor_x,
-                container_y=anchor_y,
-                container_z=anchor_z,
-                item_id=item_id,
-                item_name_zh=get_item_zh(item_id, display_name or item_id),
-                count=count,
-                slot=-1,
-                updated_at=ts,
-                source="player",
-            ))
-
-        # Update container summary row at canonical anchor
-        anchor_cont = db.query(ContainerItemModel).filter(
-            ContainerItemModel.warehouse_fk == warehouse_id,
-            ContainerItemModel.container_x == anchor_x,
-            ContainerItemModel.container_y == anchor_y,
-            ContainerItemModel.container_z == anchor_z,
-        ).first()
-        added_container = 0
-        if new_total > 0:
-            if anchor_cont is None:
-                anchor_cont = ContainerItemModel(
+        with db.no_autoflush:
+            # Insert new aggregated detail rows at canonical anchor (slot=-1 prevents row bloat)
+            new_total = 0
+            primary_item_id = ""
+            primary_display_name = ""
+            primary_count = -1
+            for item_id, (display_name, count) in new_agg.items():
+                new_total += count
+                if count > primary_count:
+                    primary_count = count
+                    primary_item_id = item_id
+                    primary_display_name = display_name or item_id
+                db.add(ContainerItemDetailModel(
                     warehouse_fk=warehouse_id,
                     container_x=anchor_x,
                     container_y=anchor_y,
                     container_z=anchor_z,
-                )
-                db.add(anchor_cont)
-                added_container = 1
-            anchor_cont.item_id = primary_item_id
-            anchor_cont.item_name_zh = get_item_zh(primary_item_id, primary_display_name)
-            anchor_cont.count = new_total
-            anchor_cont.updated_at = ts
-            anchor_cont.source = "player"
-        elif anchor_cont is not None:
-            db.delete(anchor_cont)
-            removed_containers += 1
-
-        # Apply item-level diffs to material_items
-        all_item_ids = set(old_counts.keys()) | set(new_agg.keys())
-        net_delta = 0
-        changed_items = 0
-        for item_id in all_item_ids:
-            old_c = int(old_counts.get(item_id, 0))
-            new_name, new_c = new_agg.get(item_id, ("", 0))
-            delta = int(new_c) - old_c
-            if delta == 0:
-                continue
-            changed_items += 1
-            net_delta += delta
-
-            mat_rows = db.query(MaterialItemModel).filter(
-                MaterialItemModel.warehouse_fk == warehouse_id,
-                MaterialItemModel.item_id == item_id,
-            ).all()
-            if mat_rows:
-                first = mat_rows[0]
-                current_sum = sum(int(r.count or 0) for r in mat_rows)
-                # Collapse rare duplicate rows if present
-                for dup in mat_rows[1:]:
-                    db.delete(dup)
-                updated_sum = current_sum + delta
-                if updated_sum <= 0:
-                    db.delete(first)
-                else:
-                    first.count = updated_sum
-                    if new_name and not first.display_name:
-                        first.display_name = new_name
-            elif delta > 0:
-                db.add(MaterialItemModel(
-                    warehouse_fk=warehouse_id,
                     item_id=item_id,
-                    display_name=new_name or item_id,
-                    count=delta,
+                    item_name_zh=get_item_zh(item_id, display_name or item_id),
+                    count=count,
+                    slot=-1,
+                    updated_at=ts,
+                    source="player",
                 ))
 
-        # Update warehouse aggregate stats
-        wh.total_items = max(0, int(wh.total_items or 0) + net_delta)
-        if added_container or removed_containers:
-            wh.container_count = max(
-                0,
-                int(wh.container_count or 0) + added_container - removed_containers,
-            )
-        db.commit()
+            # Update container summary row at canonical anchor
+            anchor_cont = db.query(ContainerItemModel).filter(
+                ContainerItemModel.warehouse_fk == warehouse_id,
+                ContainerItemModel.container_x == anchor_x,
+                ContainerItemModel.container_y == anchor_y,
+                ContainerItemModel.container_z == anchor_z,
+            ).first()
+            added_container = 0
+            if new_total > 0:
+                if anchor_cont is None:
+                    anchor_cont = ContainerItemModel(
+                        warehouse_fk=warehouse_id,
+                        container_x=anchor_x,
+                        container_y=anchor_y,
+                        container_z=anchor_z,
+                    )
+                    db.add(anchor_cont)
+                    added_container = 1
+                anchor_cont.item_id = primary_item_id
+                anchor_cont.item_name_zh = get_item_zh(primary_item_id, primary_display_name)
+                anchor_cont.count = new_total
+                anchor_cont.updated_at = ts
+                anchor_cont.source = "player"
+            elif anchor_cont is not None:
+                db.delete(anchor_cont)
+                removed_containers += 1
+
+            # Apply item-level diffs to material_items
+            all_item_ids = set(old_counts.keys()) | set(new_agg.keys())
+            net_delta = 0
+            changed_items = 0
+            for item_id in all_item_ids:
+                old_c = int(old_counts.get(item_id, 0))
+                new_name, new_c = new_agg.get(item_id, ("", 0))
+                delta = int(new_c) - old_c
+                if delta == 0:
+                    continue
+                changed_items += 1
+                net_delta += delta
+
+                mat_rows = db.query(MaterialItemModel).filter(
+                    MaterialItemModel.warehouse_fk == warehouse_id,
+                    MaterialItemModel.item_id == item_id,
+                ).all()
+                if mat_rows:
+                    first = mat_rows[0]
+                    current_sum = sum(int(r.count or 0) for r in mat_rows)
+                    # Collapse rare duplicate rows if present
+                    for dup in mat_rows[1:]:
+                        db.delete(dup)
+                    updated_sum = current_sum + delta
+                    if updated_sum <= 0:
+                        db.delete(first)
+                    else:
+                        first.count = updated_sum
+                        if new_name and not first.display_name:
+                            first.display_name = new_name
+                elif delta > 0:
+                    db.add(MaterialItemModel(
+                        warehouse_fk=warehouse_id,
+                        item_id=item_id,
+                        display_name=new_name or item_id,
+                        count=delta,
+                    ))
+
+            # Update warehouse aggregate stats
+            wh.total_items = max(0, int(wh.total_items or 0) + net_delta)
+            if added_container or removed_containers:
+                wh.container_count = max(
+                    0,
+                    int(wh.container_count or 0) + added_container - removed_containers,
+                )
+            db.commit()
 
     logger.debug(
         "Incremental container report applied wh=%s pos=(%d,%d,%d) changed=%d net_delta=%d by=%s",
