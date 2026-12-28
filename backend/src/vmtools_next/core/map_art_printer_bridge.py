@@ -848,6 +848,20 @@ class MapArtSweeperCoordinator:
                 item = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
                 if item:
                     counts[item] = counts.get(item, 0) + 1
+        # 2026-12-28 R12-6：「剩余需求」口径 —— 扣掉已 placed 的方块（原 `_region_materials`
+        # 是全场原始需求，把已完工颜色也算缺料 → 全量补货永远凑不齐）。查询失败回退旧口径，
+        # 不阻断 runtime 构造。
+        try:
+            from vmtools_next.core.map_art.stream_targets import count_unplaced_need
+            from vmtools_next.data.db import get_session_factory
+            _sess = get_session_factory()()
+            try:
+                _rem = count_unplaced_need(_sess, self.task_id)
+            finally:
+                _sess.close()
+            counts = _rem
+        except Exception as _rem_err:
+            logger.debug("[%s] count_unplaced_need 失败，回退原始需求: %s", self.task_id, _rem_err)
         rt._region_materials = counts
         self._runtime = rt
         return rt

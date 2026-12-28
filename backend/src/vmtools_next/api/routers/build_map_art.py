@@ -2095,21 +2095,52 @@ def put_food_boxes(task_id: str, data: SupplyBoxesRequest, db: Session = Depends
     return {"status": "ok", "boxes": boxes, "global": True}
 
 
+def _sleep_distance_extra(task) -> dict:
+    """睡觉点↔建造区距离校验（2026-12-28 R12-5）：只提示不硬拦截。"""
+    try:
+        from vmtools_next.core.map_art.sleep_distance import evaluate_sleep_point_distance
+        from vmtools_next.core.map_art.settings import MapArtSettings
+
+        st = MapArtSettings.load()
+        sp = None
+        if (task.sleep_x is not None and task.sleep_y is not None
+                and task.sleep_z is not None):
+            sp = (int(task.sleep_x), int(task.sleep_y), int(task.sleep_z))
+        return evaluate_sleep_point_distance(
+            sleep_point=sp,
+            origin=(task.origin_x or 0, task.origin_y or 0, task.origin_z or 0),
+            size=(task.projection_size_x or 0, task.projection_size_z or 0),
+            max_distance=int(getattr(st, "sleep_max_distance", 128) or 0),
+            sleep_go_command=str(getattr(st, "sleep_go_command", "") or ""),
+        )
+    except Exception:
+        return {"configured": False, "distance": None, "too_far": False,
+                "warning": "", "sleep_go_command_warning": ""}
+
+
 @router.get("/tasks/{task_id}/sleep-point")
 def get_sleep_point(task_id: str, db: Session = Depends(get_db), user=Depends(require_admin)):
-    """读取任务睡觉点（2026-08-16）：床的方块坐标；未配置返回 None。"""
+    """读取任务睡觉点（2026-08-16）：床的方块坐标；未配置返回 None。
+
+    2026-12-28 R12-5：附 ``distance`` / ``too_far`` / ``warning`` /
+    ``sleep_go_command_warning``（睡觉点↔建造区距离校验，只提示不拦截）。
+    """
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.sleep_x is None or task.sleep_y is None or task.sleep_z is None:
-        return {"x": None, "y": None, "z": None}
-    return {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z}
+        return {"x": None, "y": None, "z": None, **_sleep_distance_extra(task)}
+    return {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z, **_sleep_distance_extra(task)}
 
 
 @router.put("/tasks/{task_id}/sleep-point")
 def put_sleep_point(task_id: str, data: SleepPointRequest, db: Session = Depends(get_db),
                     user=Depends(require_admin)):
-    """保存任务睡觉点（床的方块坐标，世界坐标）；全 0 → 清空（跳过自动睡觉）。"""
+    """保存任务睡觉点（床的方块坐标，世界坐标）；全 0 → 清空（跳过自动睡觉）。
+
+    2026-12-28 R12-5：保存后立刻返回距离告警（``warning``/``too_far``）——只是提示，
+    不拒绝保存（阈值 ``map_art_sleep_max_distance`` 默认 128，0=关闭）。
+    """
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -2119,7 +2150,8 @@ def put_sleep_point(task_id: str, data: SleepPointRequest, db: Session = Depends
         task.sleep_x, task.sleep_y, task.sleep_z = int(data.x), int(data.y), int(data.z)
     db.commit()
     return {"status": "ok",
-            "sleep_point": {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z}}
+            "sleep_point": {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z},
+            **_sleep_distance_extra(task)}
 
 
 @router.get("/tasks/{task_id}/logs")

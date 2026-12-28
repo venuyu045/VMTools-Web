@@ -364,3 +364,29 @@ def test_row_conversion_exact(tmp_path):
     finally:
         db.close()
         engine.dispose()
+
+
+# ───────────────────── 9) 剩余需求：count_unplaced_need 扣 placed（R12-6） ─────────────────────
+def test_count_unplaced_need_deducts_placed(tmp_path):
+    engine, Session = _new_db(tmp_path / "rem.db")
+    db = Session()
+    rows = [
+        {"task_id": "rem", "x": 0, "y": 64, "z": 0,
+         "expected_block": "minecraft:white_wool", "placed": True},
+        {"task_id": "rem", "x": 1, "y": 64, "z": 0,
+         "expected_block": "minecraft:white_wool", "placed": False},
+        {"task_id": "rem", "x": 2, "y": 64, "z": 0,
+         "expected_block": "minecraft:black_wool", "placed": False},
+        {"task_id": "rem", "x": 3, "y": 64, "z": 0,
+         "expected_block": "minecraft:air", "placed": False},
+    ]
+    _insert(db, rows)
+    rem = st.count_unplaced_need(db, "rem")
+    assert sum(rem.values()) == 2
+    assert rem.get("white_wool", 0) == 1
+    assert rem.get("black_wool", 0) == 1
+    # 原始 plan_global_need（未扣 placed）是 3 个非空 —— 证明确实扣了 placed
+    total = sum(1 for r in rows if r["expected_block"] != "minecraft:air")
+    assert total == 3 and sum(rem.values()) == total - 1
+    db.close()
+    engine.dispose()

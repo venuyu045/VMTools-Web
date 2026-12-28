@@ -250,6 +250,38 @@ def count_targets(db, task_id: str, batch_size: Optional[int] = None) -> int:
     return n
 
 
+def count_unplaced_need(db, task_id: str) -> dict:
+    """剩余需求口径：只统计 ``placed`` 不为 True 的 ``expected_block``，按 item 归一汇总。
+
+    2026-12-28 R12-6 修复：``_region_materials`` 原来是全场【原始】需求（未扣 placed），
+    把已经完工的颜色（剩余 0）仍算「缺料」→ 全量补货永远凑不齐 8 色（同一问题在
+    2026-12-20 文档里被标为「放大项」）。本函数用 ``GROUP BY expected_block`` 聚合
+    （走 task_id 索引，不物化全表），供 ``_get_runtime`` 预置 ``_region_materials``
+    时替换原始 need。表/查询异常由调用方吞掉并回退旧口径。
+    """
+    from sqlalchemy import func as _sa_func
+
+    M = _model()
+    c: Counter = Counter()
+    rows = (
+        db.query(M.expected_block, _sa_func.count())
+        .filter(M.task_id == task_id, M.placed.isnot(True))
+        .group_by(M.expected_block)
+        .all()
+    )
+    for eb, n in rows:
+        if _is_air_expected(eb):
+            continue
+        try:
+            item = _item_fn()(eb)
+        except Exception:
+            item = eb
+        item = normalize_item(item or eb)
+        if item and item != "air":
+            c[item] += int(n or 0)
+    return dict(c)
+
+
 def bounds(db, task_id: str, batch_size: Optional[int] = None):
     """非空目标的三维包围盒 ``(minx,maxx,miny,maxy,minz,maxz)``；无目标返回 None。
 
