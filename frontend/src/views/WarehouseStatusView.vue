@@ -26,20 +26,36 @@
     <el-card shadow="never" class="wh-overview">
       <div class="overview-head">
         <h3>现有仓库（{{ warehouses.length }}）</h3>
+        <el-radio-group v-model="groupFilter" size="small" class="group-filter">
+          <el-radio-button label="all">全部</el-radio-button>
+          <el-radio-button label="none">未分组</el-radio-button>
+          <el-radio-button v-for="g in groups" :key="g.id" :label="g.id">
+            {{ g.name }}（{{ groupCount(g) }}）
+          </el-radio-button>
+        </el-radio-group>
       </div>
       <div v-if="warehouses.length === 0" class="empty mono">-- 暂无仓库 --</div>
-      <div v-else class="wh-cards">
-        <div v-for="w in warehouses" :key="w.warehouse_id" class="wh-card pixel-card" @click="gotoWarehouse(w.warehouse_id)">
-          <div class="wh-head">
-            <span class="wh-name pixel">{{ w.name }}</span>
-            <span class="wh-badge">{{ w.container_count }} 箱</span>
+      <div v-else class="wh-group-list">
+        <div v-for="sec in groupSections" :key="sec.key" class="wh-group-section">
+          <div class="wh-group-head">
+            <span class="wh-group-name">{{ sec.label }}</span>
+            <span class="mono wh-group-count">{{ sec.items.length }} 个仓库</span>
           </div>
-          <div class="wh-stats">
-            <div class="wh-stat"><span class="val" :title="fmtExact(w.total_items)">{{ fmtBigNum(w.total_items) }}</span><span class="lbl">物品总数</span></div>
-            <div class="wh-stat"><span class="val yellow">{{ fmtBigNum(w.container_count) }}</span><span class="lbl">容器数</span></div>
-            <div class="wh-stat"><span class="val small">{{ w.last_scan_time ? fmtTime(w.last_scan_time) : '--' }}</span><span class="lbl">上次扫描</span></div>
+          <div class="wh-cards">
+            <div v-for="w in sec.items" :key="w.warehouse_id" class="wh-card pixel-card" @click="gotoWarehouse(w.warehouse_id)">
+              <div class="wh-head">
+                <span class="wh-name pixel">{{ w.name }}</span>
+                <span class="wh-badge">{{ w.container_count }} 箱</span>
+              </div>
+              <div class="wh-stats">
+                <div class="wh-stat"><span class="val" :title="fmtExact(w.total_items)">{{ fmtBigNum(w.total_items) }}</span><span class="lbl">物品总数</span></div>
+                <div class="wh-stat"><span class="val yellow">{{ fmtBigNum(w.container_count) }}</span><span class="lbl">容器数</span></div>
+                <div class="wh-stat"><span class="val small">{{ w.last_scan_time ? fmtTime(w.last_scan_time) : '--' }}</span><span class="lbl">上次扫描</span></div>
+              </div>
+            </div>
           </div>
         </div>
+        <div v-if="groupSections.length === 0" class="empty mono">-- 当前分组暂无仓库 --</div>
       </div>
     </el-card>
 
@@ -97,7 +113,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import ItemIcon from '@/components/ItemIcon.vue'
@@ -121,6 +137,36 @@ const total = ref(0)
 const results = ref<ItemResult[]>([])
 const expanded = ref<Set<string>>(new Set())
 const warehouses = ref<any[]>([])
+const groups = ref<any[]>([])
+const groupFilter = ref('all')
+const NONE_KEY = '__none__'
+
+function groupCount(g: any): number {
+  return Number(g.warehouse_count ?? g.warehouseCount ?? 0)
+}
+
+const groupSections = computed(() => {
+  const all = warehouses.value
+  if (groupFilter.value === 'all') {
+    const secs: { key: string; label: string; items: any[] }[] = []
+    for (const g of groups.value) {
+      const items = all.filter(w => w.group_id === g.id)
+      if (items.length) secs.push({ key: g.id, label: g.name, items })
+    }
+    const ungrouped = all.filter(w => !w.group_id)
+    if (ungrouped.length) secs.push({ key: NONE_KEY, label: '未分组', items: ungrouped })
+    return secs
+  }
+  if (groupFilter.value === 'none') {
+    return [{ key: NONE_KEY, label: '未分组', items: all.filter(w => !w.group_id) }]
+  }
+  const g = groups.value.find(x => x.id === groupFilter.value)
+  return [{
+    key: groupFilter.value,
+    label: g?.name || '分组',
+    items: all.filter(w => w.group_id === groupFilter.value),
+  }]
+})
 
 function fmtNum(v: any): string {
   if (v == null || isNaN(Number(v))) return '0'
@@ -164,8 +210,9 @@ function clearResults() {
 
 onMounted(async () => {
   try {
-    const { data } = await warehouseApi.list()
-    warehouses.value = data || []
+    const [whRes, groupRes] = await Promise.all([warehouseApi.list(), warehouseApi.listGroups()])
+    warehouses.value = whRes.data || []
+    groups.value = groupRes.data || []
   } catch { /* ignore */ }
 })
 </script>
@@ -178,7 +225,13 @@ onMounted(async () => {
 .search-box { flex: 1; max-width: 560px; min-width: 260px; }
 
 .wh-overview :deep(.el-card__body) { padding-bottom: 8px; }
-.overview-head h3 { font-size: 14px; margin-bottom: 12px; color: var(--text-primary); }
+.overview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.overview-head h3 { font-size: 14px; margin-bottom: 0; color: var(--text-primary); }
+.group-filter { flex-wrap: wrap; }
+.wh-group-list { display: flex; flex-direction: column; gap: 14px; }
+.wh-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.wh-group-name { font-size: 13px; color: var(--text-primary); font-weight: bold; }
+.wh-group-count { font-size: 12px; color: var(--text-muted); }
 .wh-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
 .wh-card { cursor: pointer; padding: 14px; }
 .wh-card:hover { border-color: var(--border-active); }

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { warehouseApi } from '@/api/warehouse'
+import { warehouseApi, type WarehouseGroup } from '@/api/warehouse'
 
 export interface Warehouse {
   warehouse_id: string
@@ -37,6 +37,7 @@ export interface MaterialItem {
 export const useWarehouseStore = defineStore('warehouse', {
   state: () => ({
     warehouses: [] as Warehouse[],
+    groups: [] as WarehouseGroup[],
     currentWarehouse: null as Warehouse | null,
     materials: [] as MaterialItem[],
     materialTotal: 0,
@@ -67,8 +68,17 @@ export const useWarehouseStore = defineStore('warehouse', {
       this.currentWarehouse = data
       return data
     },
-    async createWarehouse(name: string, teleportCmd?: string) {
-      const { data } = await warehouseApi.create({ name, teleport_cmd: teleportCmd || undefined })
+    async fetchGroups() {
+      const { data } = await warehouseApi.listGroups()
+      this.groups = data || []
+      return data
+    },
+    async createWarehouse(name: string, teleportCmd?: string, groupId?: string | null) {
+      const { data } = await warehouseApi.create({
+        name,
+        teleport_cmd: teleportCmd || undefined,
+        group_id: groupId || null,
+      })
       this.warehouses.push(data)
       return data
     },
