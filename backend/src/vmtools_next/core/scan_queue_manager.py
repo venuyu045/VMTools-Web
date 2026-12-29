@@ -45,6 +45,27 @@ _SERVUX_LONG_WAIT = float(os.getenv("VMT_SCAN_SERVUX_LONG_WAIT", "180") or 180)
 _SCAN_MF_RECONNECT = (os.getenv("VMT_SCAN_MF_RECONNECT", "1") or "1") not in ("0", "false", "False")
 
 
+def _scheduler_bot_busy(bot_id: str, db) -> bool:
+    """统一占用判定（与 TaskScheduler._bot_busy 同口径，2026-12-29 统一调度优化）。
+
+    优先用全局 TaskScheduler（它带有 config 的 dispatch_queue_enabled 开关）；没有则
+    用临时 TaskScheduler 的纯模型查询（地图画 assignment / 物流 run / 扫描队列）。
+    任何异常都吞掉按「不忙」处理，绝不阻断扫描主流程。
+    """
+    try:
+        from vmtools_next.core.task_scheduler import get_task_scheduler
+        sched = get_task_scheduler()
+        if sched is not None:
+            return bool(sched._bot_busy(bot_id, db))
+    except Exception:
+        pass
+    try:
+        from vmtools_next.core.task_scheduler import TaskScheduler
+        return bool(TaskScheduler()._bot_busy(bot_id, db))
+    except Exception:
+        return False
+
+
 def _iter_sub_boxes(box: dict, max_cells: int) -> list[dict]:
     """把一个 box 拆成若干子盒（每个 ≤ max_cells 格，按 16 格 section 对齐切片）。
 
@@ -311,6 +332,10 @@ class ScanQueueManager:
                     return {"ok": False, "error": "该仓库已有扫描任务在排队/进行中"}
                 if q.bot_id == bot_id and q.status in ("running", "paused"):
                     return {"ok": False, "error": f"Bot {bot_id} 已有进行中的扫描任务"}
+            # 统一 Bot 占用（2026-12-29）：地图画 / 物流 / 调度队列 running 占用都算。
+            # 只查本表（running/paused）会漏掉别路占用 → 扫描会反向抢走正在建造或运货的 Bot。
+            if _scheduler_bot_busy(bot_id, db):
+                return {"ok": False, "error": f"Bot {bot_id} 正被其它任务占用（地图画/物流/调度队列），仓库扫描不能派活给它"}
             # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
             from vmtools_next.core.bot_work import get_manual_work
             mw = get_manual_work(db, bot_id)
@@ -530,6 +555,21 @@ class ScanQueueManager:
                 if running >= self._max_concurrent:
                     return items
                 slot = self._max_concurrent - running
+                # 统一调度队列（2026-12-29）：dispatch_queue_enabled 时先按
+                # dispatch_task_queue 的 priority DESC, seq ASC, created_at ASC 消费 scan。
+                try:
+                    from vmtools_next.core.task_scheduler import get_task_scheduler
+                    _sched = get_task_scheduler()
+                except Exception:
+                    _sched = None
+                if _sched is not None and getattr(_sched, "_dispatch_queue_enabled", False):
+                    try:
+                        items.extend(_sched._pop_dispatch_queue_scan_sync(db, slot))
+                    except Exception:
+                        pass
+                    slot = self._max_concurrent - running - len(items)
+                    if slot <= 0:
+                        return items
                 pending = db.query(ScanQueueModel).filter(
                     ScanQueueModel.status == "pending").order_by(
                     ScanQueueModel.priority.desc(),
@@ -540,6 +580,9 @@ class ScanQueueManager:
                 # 注意：commit 会 expire 所有 ORM 对象，session 关闭后不能再用这些对象，
                 # 因此只把 queue_id 传给 _start_scan，由它在新 session 内重新查询。
                 for q in pending:
+                    # 派发时也要看统一占用：正在地图画/物流/调度队列里的 Bot 不派扫描
+                    if _scheduler_bot_busy(q.bot_id, db):
+                        continue
                     q.status = "running"
                     q.started_at = datetime.now(timezone.utc)
                     db.commit()

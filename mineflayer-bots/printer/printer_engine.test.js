@@ -895,6 +895,83 @@ async function testCase(name, fn) {
     }
   });
 
+  // ── T-V3：轻松放置协议 V3 开关（accuratePlacementV3）──
+  await testCase('T-V3 accuratePlacementV3 开关：关=原行为，开=传 cursorX 位打包编码', async () => {
+    const { positionKey } = require('./schematic');
+    const mk = () => {
+      const world = new Map();
+      const captured = [];
+      let held = null;
+      const io = {
+        readBlock: (x, y, z) => world.get(positionKey(x, y, z)) || { name: 'air', props: {} },
+        getHeldItemName: () => held,
+        selectItem: async (it) => { held = String(it).replace(/^minecraft:/, ''); return { success: true, item: held }; },
+        placeBlock: async (p) => {
+          captured.push(p);
+          // 假放置：按目标 state 设置方块属性，让校验通过
+          world.set(positionKey(p.x, p.y, p.z), { name: held, props: { facing: 'east', half: 'bottom', shape: 'straight' } });
+          return { success: true, block: { x: p.x, y: p.y, z: p.z }, placed_with: held, face: p.face };
+        },
+        digBlock: async () => ({ success: true }),
+        moveTo: async () => ({ success: true }),
+        emit: () => {},
+      };
+      return { captured, io };
+    };
+    const state = { facing: 'east', half: 'bottom', shape: 'straight' };
+    // 开关关（默认）：不传 V3 的 cursorX 字段，行为与原实现完全一致
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TV3-off');
+      job.addTargets([[0, 64, 0, 'minecraft:oak_stairs', state]]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 1, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5, placeInAir: false,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine, 2000);
+      assert.ok(captured.length >= 1, '开关关应有放置调用');
+      assert.ok(captured.every((p) => p.cursorX === undefined), '开关关不得带 V3 cursorX 字段');
+      assert.ok(captured.every((p) => p.accuratePlacementV3 === undefined), '开关关不得带 accuratePlacementV3 字段');
+    }
+    // 开关开：楼梯 facing=east/half=bottom/shape=straight → protocolValue=26，cursorX=28.5
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TV3-on');
+      job.addTargets([[0, 64, 0, 'minecraft:oak_stairs', state]]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 1, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5, placeInAir: false,
+        accuratePlacementV3: true,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine, 2000);
+      assert.ok(captured.length >= 1, '开关开应有放置调用');
+      const p = captured[0];
+      assert.strictEqual(p.accuratePlacementV3, true, '应标记 accuratePlacementV3');
+      assert.strictEqual(p.protocolValue, 26, 'V3 位打包 protocolValue 应为 26');
+      assert.strictEqual(p.cursorX, 28.5, 'cursorX 应为 2.5 + 26 = 28.5');
+    }
+    // 开关开 + 无可编码状态（普通石头）：安全回退，不传 cursorX 字段
+    {
+      const { captured, io } = mk();
+      const job = new PrinterJob('TV3-fallback');
+      job.addTargets([[0, 64, 0, 'minecraft:stone']]);
+      job.finalize();
+      const engine = new PrinterEngine(makeBot({ x: 0, y: 64, z: 0 }), io, {
+        range: 8, blocksPerTick: 1, verify: true, verifyPollMs: 1, verifyTimeoutMs: 20,
+        reconcileOnStart: false, referenceAware: false, tickIntervalMs: 5, placeInAir: true,
+        accuratePlacementV3: true,
+      });
+      engine.loadJob(job);
+      await runUntilComplete(engine, 2000);
+      assert.ok(captured.length >= 1, '应有放置调用');
+      assert.ok(captured.every((p) => p.cursorX === undefined), '无可编码状态应回退（不传 cursorX）');
+    }
+  });
+
   // ── T29：2026-12-20 性能优化回归（placeInAir 跳过批前 lookAt / 手持粘性 / 显式条带方向 / 批量校验提前收敛）──
   await testCase('T29 placeInAir 跳过 lookAt + 手持粘性 + 显式条带方向 + 批量校验提前收敛', async () => {
     // 1) placeInAir=true + 简单整块：跳过批前 lookAt

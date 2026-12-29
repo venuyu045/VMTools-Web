@@ -212,12 +212,18 @@ class WardrobeMeResponse(FashionSchema):
     """``GET /wardrobe/me`` 的响应。
 
     ``linked=False`` 表示这个 MC 身份还没绑定网站账号 —— 此时 ``items`` 一定是空，
-    **但客户端不能把它当成"衣柜是空的"**：mod 会退回「显示本地已装全部时装」，
-    否则没绑定的玩家打开衣柜会看到一片空白（还以为模组坏了）。
+    **客户端也不能把它当成"衣柜是空的"**：应显示「未绑定网站账号，请先到时装中心
+    选择/收藏时装」的空态 + 绑定入口，**绝不能退回显示本地已装全部时装**（本地
+    ``packs/`` 里有别人穿戴触发下载的包，那不等于"我可选"）。
+
+    ``boundUserId`` 是这份衣柜所属的网站账号 id（未绑定时空串）。mod 用
+    ``<mcUuid>|<apiBaseUrl>|<boundUserId>`` 做本地 wardrobe.json 的归属键：
+    解绑 / 换绑后 boundUserId 变化 → 旧缓存立刻作废，不会串号。
     """
 
     linked: bool = False
     items: list[WardrobeMeItemOut] = Field(default_factory=list)
+    bound_user_id: str = Field(default="", alias="boundUserId")
 
 
 class ResolvedItem(FashionSchema):

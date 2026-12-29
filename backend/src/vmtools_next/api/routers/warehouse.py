@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from vmtools_next.api.deps import get_db, get_current_user, get_optional_user, require_admin
 from vmtools_next.core.item_names_zh import get_item_zh, search_zh_keywords
-from vmtools_next.data.models.auth import UserModel
+from vmtools_next.data.models.auth import UserModel, WarehouseGroupModel
 from vmtools_next.data.models.warehouse import (
     ContainerItemDetailModel,
     MaterialItemModel,
@@ -40,6 +40,7 @@ class WarehouseCreate(BaseModel):
     logistics_enabled: bool = False
     logistics_teleport_cmd: Optional[str] = None
     aisle_lines: list = Field(default_factory=list)
+    group_id: Optional[str] = None
 
 
 class WarehouseUpdate(BaseModel):
@@ -47,6 +48,7 @@ class WarehouseUpdate(BaseModel):
     teleport_cmd: Optional[str] = None
     logistics_enabled: Optional[bool] = None
     aisle_lines: Optional[list] = None
+    group_id: Optional[str] = None
 
 
 class WarehouseResponse(BaseModel):
@@ -62,6 +64,30 @@ class WarehouseResponse(BaseModel):
     logistics_enabled: bool = False
     logistics_teleport_cmd: Optional[str] = None
     teleport_cmd: Optional[str] = None  # 前往仓库的传送指令（与 logistics_teleport_cmd 同值）
+
+
+class WarehouseGroupCreate(BaseModel):
+    name: str
+    description: Optional[str] = ""
+    sort_order: int = 0
+    organization_id: Optional[str] = None
+
+
+class WarehouseGroupUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class WarehouseGroupResponse(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    sort_order: int = 0
+    organization_id: Optional[str] = None
+    warehouse_count: int = 0
+    warehouseCount: int = 0  # 兼容 camelCase 约定（与 warehouse_count 同值）
+    created_at: Optional[str] = None
 
 
 class MaterialResponse(BaseModel):
@@ -275,6 +301,124 @@ def _to_response(wh: WarehouseModel, material_count: int | None = None,
     )
 
 
+# ── Warehouse groups（R7）─────────────────────────────────────────────────
+# ⚠️ 路由顺序：/groups 系列必须定义在 /{warehouse_id} 之前；否则 "/api/warehouses/groups"
+#    会被 /{warehouse_id} 动态路由当作 warehouse_id 吃掉（404 Warehouse not found）。
+
+def _group_response(g: WarehouseGroupModel, warehouse_count: int = 0) -> WarehouseGroupResponse:
+    return WarehouseGroupResponse(
+        id=g.id,
+        name=g.name,
+        description=g.description or "",
+        sort_order=g.sort_order or 0,
+        organization_id=g.organization_id,
+        warehouse_count=warehouse_count,
+        warehouseCount=warehouse_count,
+        created_at=g.created_at.isoformat() if g.created_at else None,
+    )
+
+
+def _validate_group_id(db: Session, value: Optional[str]) -> Optional[str]:
+    """group_id 校验：空/null → 未分组（None）；非空但不存在 → 400。"""
+    if value is None:
+        return None
+    gid = str(value).strip()
+    if not gid:
+        return None
+    if not db.query(WarehouseGroupModel).filter(WarehouseGroupModel.id == gid).first():
+        raise HTTPException(400, "仓库分组不存在")
+    return gid
+
+
+def _group_counts(db: Session) -> dict[str, int]:
+    rows = (
+        db.query(WarehouseModel.group_id, func.count(WarehouseModel.warehouse_id))
+        .filter(WarehouseModel.group_id.isnot(None))
+        .group_by(WarehouseModel.group_id)
+        .all()
+    )
+    return {row[0]: int(row[1]) for row in rows}
+
+
+@router.get("/groups", response_model=list[WarehouseGroupResponse])
+def list_warehouse_groups(db: Session = Depends(get_db), user=Depends(get_optional_user)):
+    """仓库分组列表（访客/登录可读），按 sort_order, name 排序，带仓库数量。"""
+    groups = (
+        db.query(WarehouseGroupModel)
+        .order_by(WarehouseGroupModel.sort_order.asc(), WarehouseGroupModel.name.asc())
+        .all()
+    )
+    counts = _group_counts(db)
+    return [_group_response(g, counts.get(g.id, 0)) for g in groups]
+
+
+@router.post("/groups", response_model=WarehouseGroupResponse)
+def create_warehouse_group(
+    data: WarehouseGroupCreate,
+    db: Session = Depends(get_db),
+    user=Depends(require_admin),
+):
+    name = (data.name or "").strip()
+    if not name:
+        raise HTTPException(400, "分组名称不能为空")
+    group = WarehouseGroupModel(
+        id=str(uuid.uuid4()),
+        name=name,
+        description=data.description or "",
+        sort_order=data.sort_order if data.sort_order is not None else 0,
+        organization_id=data.organization_id or None,
+    )
+    db.add(group)
+    db.commit()
+    db.refresh(group)
+    return _group_response(group, 0)
+
+
+@router.put("/groups/{group_id}", response_model=WarehouseGroupResponse)
+def update_warehouse_group(
+    group_id: str,
+    data: WarehouseGroupUpdate,
+    db: Session = Depends(get_db),
+    user=Depends(require_admin),
+):
+    group = db.query(WarehouseGroupModel).filter(WarehouseGroupModel.id == group_id).first()
+    if not group:
+        raise HTTPException(404, "Warehouse group not found")
+    fields = data.model_fields_set
+    if "name" in fields and data.name is not None:
+        name = data.name.strip()
+        if not name:
+            raise HTTPException(400, "分组名称不能为空")
+        group.name = name
+    if "description" in fields:
+        group.description = data.description or ""
+    if "sort_order" in fields and data.sort_order is not None:
+        group.sort_order = data.sort_order
+    db.commit()
+    db.refresh(group)
+    return _group_response(group, _group_counts(db).get(group.id, 0))
+
+
+@router.delete("/groups/{group_id}")
+def delete_warehouse_group(
+    group_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(require_admin),
+):
+    """删除分组：该组下仓库 group_id 置 NULL（归入「未分组」），绝不删仓库。"""
+    group = db.query(WarehouseGroupModel).filter(WarehouseGroupModel.id == group_id).first()
+    if not group:
+        raise HTTPException(404, "Warehouse group not found")
+    affected = (
+        db.query(WarehouseModel)
+        .filter(WarehouseModel.group_id == group_id)
+        .update({WarehouseModel.group_id: None}, synchronize_session=False)
+    )
+    db.delete(group)
+    db.commit()
+    return {"ok": True, "id": group_id, "affected_warehouses": affected}
+
+
 # ── CRUD ────────────────────────────────────────────────────────────────
 
 @router.get("", response_model=list[WarehouseResponse])
@@ -289,11 +433,13 @@ def list_warehouses(db: Session = Depends(get_db), user=Depends(get_optional_use
 @router.post("", response_model=WarehouseResponse)
 def create_warehouse(data: WarehouseCreate, db: Session = Depends(get_db),
                      user=Depends(get_current_user)):
+    group_id = _validate_group_id(db, data.group_id)
     wh = WarehouseModel(
         warehouse_id=str(uuid.uuid4()),
         name=data.name,
         aisle_lines=json.dumps(data.aisle_lines or [], ensure_ascii=False),
         organization_id=user.organization_id,
+        group_id=group_id,
         logistics_enabled=data.logistics_enabled,
         logistics_teleport_cmd=data.teleport_cmd or data.logistics_teleport_cmd,
     )
@@ -316,6 +462,8 @@ def update_warehouse(warehouse_id: str, data: WarehouseUpdate,
         wh.logistics_enabled = data.logistics_enabled
     if data.aisle_lines is not None:
         wh.aisle_lines = json.dumps(data.aisle_lines, ensure_ascii=False)
+    if "group_id" in data.model_fields_set:
+        wh.group_id = _validate_group_id(db, data.group_id)
     db.commit()
     db.refresh(wh)
     counts = _material_counts(db, [wh.warehouse_id])

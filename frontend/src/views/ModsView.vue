@@ -8,7 +8,13 @@
       <div>
         <h2 class="page-title">我的 Mod</h2>
         <p class="page-subtitle">
-          模组下载入口与版本更新公告（站内直链需登录后下载，单 IP 限流：每小时 3 次 / 每 24 小时 6 次）
+          模组下载与版本更新公告
+          <el-tooltip
+            content="站内直链需登录后下载；单 IP 限流：每小时 3 次 / 每 24 小时 6 次"
+            placement="top"
+          >
+            <span class="subtitle-tip" tabindex="0">下载说明</span>
+          </el-tooltip>
         </p>
       </div>
       <div v-if="isAdmin" class="header-actions">
@@ -30,7 +36,7 @@
       <div v-else-if="mods.length === 0" class="state-box">
         <p class="empty-title">暂未发布任何 Mod</p>
         <p v-if="isAdmin" class="empty-hint">
-          点击「新增 Mod」填写版本信息、下载链接或直接上传 .jar 安装包。
+          点击「新增 Mod」添加。
         </p>
       </div>
 
@@ -135,7 +141,7 @@
       <div v-else-if="filteredAnnouncements.length === 0" class="state-box">
         <p class="empty-title">{{ announcements.length === 0 ? '暂无更新公告' : '该筛选下暂无公告' }}</p>
         <p v-if="isAdmin && announcements.length === 0" class="empty-hint">
-          点击「发布公告」编写版本更新内容。
+          点击「发布公告」添加。
         </p>
       </div>
 
@@ -710,7 +716,7 @@ onMounted(fetchAll)
 .mods-page {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 16px;
   max-width: 1120px;
   margin: 0 auto;
 }
@@ -727,7 +733,7 @@ onMounted(fetchAll)
   color: var(--text-primary);
   font-family: var(--font-display);
   letter-spacing: -0.6px;
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   font-size: 24px;
   font-weight: 400;
 }
@@ -736,6 +742,14 @@ onMounted(fetchAll)
   color: var(--text-secondary);
   margin: 0;
   font-size: 13px;
+}
+
+.subtitle-tip {
+  margin-left: 6px;
+  color: var(--text-muted);
+  border-bottom: 1px dashed var(--border-strong);
+  font-size: 12px;
+  cursor: help;
 }
 
 .header-actions {
@@ -747,7 +761,7 @@ onMounted(fetchAll)
 .section-block {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .section-header {
@@ -773,11 +787,8 @@ onMounted(fetchAll)
 
 .section-count {
   color: var(--text-muted);
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 1px 8px;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .state-box {
@@ -786,7 +797,7 @@ onMounted(fetchAll)
   border-radius: var(--radius-md);
   text-align: center;
   color: var(--text-secondary);
-  padding: 32px 20px;
+  padding: 24px 16px;
 }
 
 .empty-title {
@@ -803,8 +814,8 @@ onMounted(fetchAll)
 
 .mods-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
 }
 
 .mod-card {
@@ -820,7 +831,7 @@ onMounted(fetchAll)
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 16px 0;
+  padding: 12px 14px 0;
 }
 
 .mod-title-row {
@@ -851,9 +862,10 @@ onMounted(fetchAll)
 .mod-summary {
   color: var(--text-secondary);
   flex: 1;
-  margin: 10px 16px 0;
+  margin: 8px 14px 0;
   font-size: 13px;
   line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .mod-actions {
@@ -861,7 +873,7 @@ onMounted(fetchAll)
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 14px 16px;
+  padding: 10px 14px 12px;
 }
 
 .dl-link {
@@ -894,8 +906,8 @@ onMounted(fetchAll)
   border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
+  gap: 8px;
+  padding: 12px 14px;
 }
 
 .ann-card.pinned {
@@ -951,5 +963,42 @@ onMounted(fetchAll)
   display: flex;
   gap: 8px;
   width: 100%;
+}
+
+@media (max-width: 768px) {
+  .mods-page {
+    gap: 14px;
+  }
+  .page-title {
+    font-size: 22px;
+  }
+  .mods-grid {
+    grid-template-columns: 1fr;
+  }
+  .ann-filter {
+    width: 100%;
+  }
+  .ann-filter :deep(.el-select) {
+    width: 100% !important;
+  }
+  .upload-row {
+    flex-wrap: wrap;
+  }
+  .upload-row :deep(.el-input) {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+  .mod-head {
+    padding: 12px 12px 0;
+  }
+  .mod-summary {
+    margin: 8px 12px 0;
+  }
+  .mod-actions {
+    padding: 10px 12px 12px;
+  }
+  .ann-card {
+    padding: 12px;
+  }
 }
 </style>

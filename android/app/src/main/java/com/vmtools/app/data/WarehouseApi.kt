@@ -1,5 +1,6 @@
 package com.vmtools.app.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -44,6 +45,9 @@ data class WarehouseInfo(
     val materialCount: Int = 0,
     val teleportCmd: String = "",
     val logisticsEnabled: Boolean = false,
+    // v0.9.0：仓库分组（group_id，可空）与物流传送指令
+    val groupId: String = "",
+    val logisticsTeleportCmd: String = "",
 )
 
 /** GET /api/warehouses/{id}/scan-status。progress 为 0-100 的百分数。 */
@@ -166,6 +170,33 @@ data class WarehouseScanControlResult(
     val queueId: String? = null,
 )
 
+/* ───────────────────────── v0.9.0：仓库 CRUD / 分组 / StorageZone ───────────────────────── */
+
+/** GET /api/warehouses/groups 的仓库分组（后端 WarehouseGroupResponse 原字段）。 */
+data class WarehouseGroup(
+    val id: String = "",
+    val name: String = "",
+    val description: String = "",
+    val sortOrder: Int = 0,
+    val organizationId: String? = null,
+    val warehouseCount: Int = 0,
+    val createdAt: String? = null,
+)
+
+/** GET /api/warehouses/{warehouse_id}/zones 的 StorageZone（后端 ZoneResponse 原字段）。 */
+data class WarehouseZone(
+    val zoneId: String = "",
+    val warehouseFk: String = "",
+    val name: String = "",
+    val rangeMinX: Int = 0,
+    val rangeMinY: Int = 0,
+    val rangeMinZ: Int = 0,
+    val rangeMaxX: Int = 0,
+    val rangeMaxY: Int = 0,
+    val rangeMaxZ: Int = 0,
+    val createdAt: String? = null,
+)
+
 /* ───────────────────────── JSON 解析小工具（对缺字段宽容） ───────────────────────── */
 
 private fun JSONObject.arrObjects(key: String): List<JSONObject> {
@@ -209,6 +240,8 @@ fun parseWarehouseInfo(o: JSONObject): WarehouseInfo = WarehouseInfo(
     materialCount = o.int("material_count"),
     teleportCmd = o.str("teleport_cmd").ifBlank { o.str("logistics_teleport_cmd") },
     logisticsEnabled = o.bool("logistics_enabled"),
+    groupId = o.str("group_id"),
+    logisticsTeleportCmd = o.str("logistics_teleport_cmd"),
 )
 
 fun parseWarehouseScanStatus(o: JSONObject): WarehouseScanStatus = WarehouseScanStatus(
@@ -329,6 +362,47 @@ fun parseWarehouseScanControl(o: JSONObject): WarehouseScanControlResult = Wareh
     queueId = o.strOrNull("queue_id")?.takeIf { it.isNotBlank() },
 )
 
+fun parseWarehouseGroups(arr: JSONArray): List<WarehouseGroup> {
+    val out = ArrayList<WarehouseGroup>(arr.length())
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        out.add(
+            WarehouseGroup(
+                id = o.str("id"),
+                name = o.str("name"),
+                description = o.str("description"),
+                sortOrder = o.int("sort_order"),
+                organizationId = o.strOrNull("organization_id")?.takeIf { it.isNotBlank() },
+                warehouseCount = o.int("warehouse_count", o.int("warehouseCount", 0)),
+                createdAt = o.strOrNull("created_at")?.takeIf { it.isNotBlank() },
+            )
+        )
+    }
+    return out
+}
+
+fun parseWarehouseZones(arr: JSONArray): List<WarehouseZone> {
+    val out = ArrayList<WarehouseZone>(arr.length())
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        out.add(
+            WarehouseZone(
+                zoneId = o.str("zone_id"),
+                warehouseFk = o.str("warehouse_fk"),
+                name = o.str("name"),
+                rangeMinX = o.int("range_min_x"),
+                rangeMinY = o.int("range_min_y"),
+                rangeMinZ = o.int("range_min_z"),
+                rangeMaxX = o.int("range_max_x"),
+                rangeMaxY = o.int("range_max_y"),
+                rangeMaxZ = o.int("range_max_z"),
+                createdAt = o.strOrNull("created_at")?.takeIf { it.isNotBlank() },
+            )
+        )
+    }
+    return out
+}
+
 /* ───────────────────────── API 入口 ───────────────────────── */
 
 object WarehouseApi {
@@ -422,4 +496,212 @@ object WarehouseApi {
             ),
             ::parseWarehouseItemSearch,
         )
+
+    /* ───────────────────────── v0.9.0：仓库 CRUD / 分组 / StorageZone ───────────────────────── */
+
+    private fun mapUnit(r: ApiResult<JSONObject>): ApiResult<Unit> = when (r) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> ApiResult.Ok(Unit)
+    }
+
+    /** GET /api/warehouses/groups → 仓库分组列表。 */
+    fun groups(baseUrl: String, token: String): ApiResult<List<WarehouseGroup>> = when (
+        val r = ApiClient.requestArray("GET", baseUrl, "/api/warehouses/groups", token = token)
+    ) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> try {
+            ApiResult.Ok(parseWarehouseGroups(r.data))
+        } catch (e: Exception) {
+            ApiResult.Err("数据解析失败：${e.message ?: "返回格式不对"}")
+        }
+    }
+
+    /** POST /api/warehouses/groups → 新建仓库分组（管理员）。 */
+    fun createGroup(
+        baseUrl: String,
+        token: String,
+        name: String,
+        description: String = "",
+        sortOrder: Int = 0,
+    ): ApiResult<WarehouseGroup> {
+        val body = JSONObject().put("name", name).put("description", description).put("sort_order", sortOrder)
+        return map(
+            ApiClient.request("POST", baseUrl, "/api/warehouses/groups", body, token),
+        ) { o ->
+            WarehouseGroup(
+                id = o.str("id"),
+                name = o.str("name"),
+                description = o.str("description"),
+                sortOrder = o.int("sort_order"),
+                organizationId = o.strOrNull("organization_id")?.takeIf { it.isNotBlank() },
+                warehouseCount = o.int("warehouse_count", o.int("warehouseCount", 0)),
+                createdAt = o.strOrNull("created_at")?.takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    /** PUT /api/warehouses/groups/{group_id} → 改名/改描述/改排序（管理员）。 */
+    fun updateGroup(
+        baseUrl: String,
+        token: String,
+        groupId: String,
+        name: String,
+        description: String = "",
+        sortOrder: Int = 0,
+    ): ApiResult<WarehouseGroup> {
+        val body = JSONObject().put("name", name).put("description", description).put("sort_order", sortOrder)
+        return map(
+            ApiClient.request("PUT", baseUrl, "/api/warehouses/groups/${enc(groupId)}", body, token),
+        ) { o ->
+            WarehouseGroup(
+                id = o.str("id").ifBlank { groupId },
+                name = o.str("name"),
+                description = o.str("description"),
+                sortOrder = o.int("sort_order"),
+                warehouseCount = o.int("warehouse_count", o.int("warehouseCount", 0)),
+            )
+        }
+    }
+
+    /** DELETE /api/warehouses/groups/{group_id}（组内仓库归「未分组」，不会删仓库）。 */
+    fun deleteGroup(baseUrl: String, token: String, groupId: String): ApiResult<Unit> =
+        mapUnit(ApiClient.request("DELETE", baseUrl, "/api/warehouses/groups/${enc(groupId)}", token = token))
+
+    /** POST /api/warehouses → 新建仓库。 */
+    fun createWarehouse(
+        baseUrl: String,
+        token: String,
+        name: String,
+        teleportCmd: String = "",
+        groupId: String? = null,
+        logisticsEnabled: Boolean = false,
+    ): ApiResult<WarehouseInfo> {
+        val body = JSONObject()
+            .put("name", name)
+            .put("teleport_cmd", teleportCmd.ifBlank { JSONObject.NULL })
+            .put("logistics_enabled", logisticsEnabled)
+            .put("group_id", if (groupId.isNullOrBlank()) JSONObject.NULL else groupId)
+        return map(ApiClient.request("POST", baseUrl, "/api/warehouses", body, token), ::parseWarehouseInfo)
+    }
+
+    /** PUT /api/warehouses/{warehouse_id} → 编辑仓库（可改 name/teleport_cmd/group_id/logistics_enabled）。 */
+    fun updateWarehouse(
+        baseUrl: String,
+        token: String,
+        warehouseId: String,
+        name: String,
+        teleportCmd: String = "",
+        groupId: String? = null,
+        logisticsEnabled: Boolean = false,
+    ): ApiResult<WarehouseInfo> {
+        val body = JSONObject()
+            .put("name", name)
+            .put("teleport_cmd", teleportCmd)
+            .put("logistics_enabled", logisticsEnabled)
+            .put("group_id", if (groupId.isNullOrBlank()) JSONObject.NULL else groupId)
+        return map(
+            ApiClient.request("PUT", baseUrl, "/api/warehouses/${enc(warehouseId)}", body, token),
+            ::parseWarehouseInfo,
+        )
+    }
+
+    /** DELETE /api/warehouses/{warehouse_id} → 删除仓库。 */
+    fun deleteWarehouse(baseUrl: String, token: String, warehouseId: String): ApiResult<Unit> =
+        mapUnit(ApiClient.request("DELETE", baseUrl, "/api/warehouses/${enc(warehouseId)}", token = token))
+
+    /** GET /api/warehouses/{warehouse_id}/zones → StorageZone 列表。 */
+    fun zones(baseUrl: String, token: String, warehouseId: String): ApiResult<List<WarehouseZone>> = when (
+        val r = ApiClient.requestArray("GET", baseUrl, "/api/warehouses/${enc(warehouseId)}/zones", token = token)
+    ) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> try {
+            ApiResult.Ok(parseWarehouseZones(r.data))
+        } catch (e: Exception) {
+            ApiResult.Err("数据解析失败：${e.message ?: "返回格式不对"}")
+        }
+    }
+
+    private fun zoneBody(
+        name: String,
+        minX: Int,
+        minY: Int,
+        minZ: Int,
+        maxX: Int,
+        maxY: Int,
+        maxZ: Int,
+    ): JSONObject = JSONObject()
+        .put("name", name)
+        .put("range_min_x", minX)
+        .put("range_min_y", minY)
+        .put("range_min_z", minZ)
+        .put("range_max_x", maxX)
+        .put("range_max_y", maxY)
+        .put("range_max_z", maxZ)
+
+    /** POST /api/warehouses/{warehouse_id}/zones → 新建 StorageZone（三维范围）。 */
+    fun createZone(
+        baseUrl: String,
+        token: String,
+        warehouseId: String,
+        name: String,
+        minX: Int,
+        minY: Int,
+        minZ: Int,
+        maxX: Int,
+        maxY: Int,
+        maxZ: Int,
+    ): ApiResult<WarehouseZone> = map(
+        ApiClient.request(
+            "POST", baseUrl, "/api/warehouses/${enc(warehouseId)}/zones",
+            zoneBody(name, minX, minY, minZ, maxX, maxY, maxZ), token,
+        ),
+    ) { o ->
+        WarehouseZone(
+            zoneId = o.str("zone_id"),
+            warehouseFk = o.str("warehouse_fk"),
+            name = o.str("name"),
+            rangeMinX = o.int("range_min_x"), rangeMinY = o.int("range_min_y"), rangeMinZ = o.int("range_min_z"),
+            rangeMaxX = o.int("range_max_x"), rangeMaxY = o.int("range_max_y"), rangeMaxZ = o.int("range_max_z"),
+            createdAt = o.strOrNull("created_at")?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    /** PUT /api/warehouses/{warehouse_id}/zones/{zone_id} → 编辑 StorageZone。 */
+    fun updateZone(
+        baseUrl: String,
+        token: String,
+        warehouseId: String,
+        zoneId: String,
+        name: String,
+        minX: Int,
+        minY: Int,
+        minZ: Int,
+        maxX: Int,
+        maxY: Int,
+        maxZ: Int,
+    ): ApiResult<WarehouseZone> = map(
+        ApiClient.request(
+            "PUT", baseUrl,
+            "/api/warehouses/${enc(warehouseId)}/zones/${enc(zoneId)}",
+            zoneBody(name, minX, minY, minZ, maxX, maxY, maxZ), token,
+        ),
+    ) { o ->
+        WarehouseZone(
+            zoneId = o.str("zone_id").ifBlank { zoneId },
+            warehouseFk = o.str("warehouse_fk").ifBlank { warehouseId },
+            name = o.str("name"),
+            rangeMinX = o.int("range_min_x"), rangeMinY = o.int("range_min_y"), rangeMinZ = o.int("range_min_z"),
+            rangeMaxX = o.int("range_max_x"), rangeMaxY = o.int("range_max_y"), rangeMaxZ = o.int("range_max_z"),
+            createdAt = o.strOrNull("created_at")?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    /** DELETE /api/warehouses/{warehouse_id}/zones/{zone_id} → 删除 StorageZone。 */
+    fun deleteZone(baseUrl: String, token: String, warehouseId: String, zoneId: String): ApiResult<Unit> =
+        mapUnit(
+            ApiClient.request(
+                "DELETE", baseUrl, "/api/warehouses/${enc(warehouseId)}/zones/${enc(zoneId)}", token = token,
+            )
+        )
+
 }

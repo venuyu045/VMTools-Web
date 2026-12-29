@@ -134,7 +134,25 @@ function createBlockHandlers(bot) {
   //   打印机批量高速档用：每批先统一 force look 一次到区域中心，再对本批非朝向类方块用 ignore 发包 →
   //   单块耗时从 ~80ms 降到 ~1ms，服务器仍按覆盖范围/光标接受（实机 bench 验证接受率 100%）。
   //   默认 false，完全保持其它调用方既有行为（朝向类/楼梯 绝不能用 ignore）。
-  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true, lookYaw = null, lookPitch = null, ref_self = false } = {}) {
+  // 构造 _genericPlace 选项：当启用轻松放置协议 V3（accuratePlacementV3=true 且 cursorX 有效）时，
+  // 通过 options.delta 将 V3 位打包的 cursorX（如 2.5 + protocolValue）直接写入 block_place 包，
+  // 并强制 forceLook='ignore'，防止 bot.lookAt 瞄向 28.5 格外的假坐标导致朝向被掰歪。
+  function _buildGenericPlaceOptions(faceVec, forceLookIgnore, cursorX, accuratePlacementV3) {
+    const useV3 = accuratePlacementV3 === true && typeof cursorX === 'number' && Number.isFinite(cursorX);
+    if (!useV3) {
+      return {
+        swingArm: 'right',
+        forceLook: forceLookIgnore ? 'ignore' : undefined,
+      };
+    }
+    return {
+      swingArm: 'right',
+      forceLook: 'ignore',
+      delta: new Vec3(cursorX, 0.5 + faceVec.y * 0.5, 0.5 + faceVec.z * 0.5),
+    };
+  }
+
+  async function place_block({ x, y, z, face = 'UP', trust_down = false, force_local = true, force_look_ignore = false, place_in_air = false, retry_wait_ms = 1500, allow_pad = true, lookYaw = null, lookPitch = null, ref_self = false, cursorX = null, accuratePlacementV3 = false } = {}) {
     try {
       const pos = new Vec3(x, y, z);
       const options = { trust_down };
@@ -283,12 +301,13 @@ function createBlockHandlers(bot) {
             if (bot.heldItem) {
               // 2026-08-15 P3：用 _genericPlace 直接发送放置请求（不等待 blockUpdate——
               // 经 Via 服务器放置成功但客户端可能收不到块更新，waitForUpdate 5s 必超时误判失败）
-              await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
+              const trustPlaceOpts = _buildGenericPlaceOptions(faceVec, force_look_ignore, cursorX, accuratePlacementV3);
+              await bot._genericPlace(refBlock, faceVec, trustPlaceOpts);
               if (force_local) await forceLocalBlock(pos, bot.heldItem);
               if (process.env.VMT_PLACE_DIAG === '1') {
-                console.log(`[place-diag] trust_down OK placed ${x},${y},${z}`);
+                console.log(`[place-diag] trust_down OK placed ${x},${y},${z}${trustPlaceOpts.delta ? ` v3CursorX=${trustPlaceOpts.delta.x}` : ''}`);
               }
-              return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face: 'DOWN' };
+              return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face: 'DOWN', ...(trustPlaceOpts.delta ? { v3_cursor_x: trustPlaceOpts.delta.x } : {}) };
             }
           } catch (e) { /* trust_down 放置失败 → 走垫块 */ }
           // 信任失败（服务器端下方确无方块）→ 真实垫块兜底
@@ -334,20 +353,21 @@ function createBlockHandlers(bot) {
       //    mineflayer 的 placeBlock 会 waitForUpdate 5s，经 Via 服务器放置成功但
       //    客户端收不到 blockUpdate → 必超时抛错误判失败。发出即成功（信任服务器），
       //    forceLocalBlock 本地标记供 verify/A* 读取。
+      const placeOpts = _buildGenericPlaceOptions(faceVec, force_look_ignore, cursorX, accuratePlacementV3);
       if (process.env.VMT_PLACE_DIAG === '1') {
         try {
           const bp = bot.entity?.position;
-          console.log(`[place-diag] target=(${x},${y},${z}) ref=${refBlock.name || '?'}@(${refPos.x},${refPos.y},${refPos.z}) face=${faceVec} held=${bot.heldItem.name}x${bot.heldItem.count} botPos=(${bp ? bp.x.toFixed(2) : '?'},${bp ? bp.y.toFixed(2) : '?'},${bp ? bp.z.toFixed(2) : '?'}) ground=${bot.entity?.onGround}`);
+          console.log(`[place-diag] target=(${x},${y},${z}) ref=${refBlock.name || '?'}@(${refPos.x},${refPos.y},${refPos.z}) face=${faceVec} held=${bot.heldItem.name}x${bot.heldItem.count} botPos=(${bp ? bp.x.toFixed(2) : '?'},${bp ? bp.y.toFixed(2) : '?'},${bp ? bp.z.toFixed(2) : '?'}) ground=${bot.entity?.onGround}${placeOpts.delta ? ` v3CursorX=${placeOpts.delta.x}` : ''}`);
         } catch (e) { /* 日志失败忽略 */ }
       }
-      await bot._genericPlace(refBlock, faceVec, { swingArm: 'right', forceLook: force_look_ignore ? 'ignore' : undefined });
+      await bot._genericPlace(refBlock, faceVec, placeOpts);
       // 本地强制同步（服务器已放置，客户端 blockAt 可能未更新）
       // ⚠️ 打印机（force_local=false）不做本地伪造，交给引擎读真实同步状态校验。
       if (force_local) { try { await forceLocalBlock(pos, bot.heldItem); } catch (e) { /* 忽略 */ } }
       if (process.env.VMT_PLACE_DIAG === '1') {
         console.log(`[place-diag] OK placed ${x},${y},${z}`);
       }
-      return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face };
+      return { success: true, block: { x, y, z }, placed_with: bot.heldItem.name, face, ...(placeOpts.delta ? { v3_cursor_x: placeOpts.delta.x } : {}) };
     } catch (err) {
       return { success: false, error: err.message };
     }

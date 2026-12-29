@@ -62,7 +62,14 @@ def _run_poll(monitor, players_by_world):
          patch.object(bm.sio, "emit", new=AsyncMock()) as emit, \
          patch.object(monitor, "_notify_tracked", new=AsyncMock()) as nt, \
          patch.object(monitor, "_notify_bot_player", new=AsyncMock()) as nb:
-        asyncio.get_event_loop().run_until_complete(monitor._poll_players_once())
+        # 2026-12-28: pytest-asyncio 的 event loop 在 3.11 会被清掉 → get_event_loop()
+        # 抛 "There is no current event loop in thread MainThread"（4 个用例全挂）。
+        # 这里每次新建独立 loop 跑一次（不打全局 event loop 状态）。
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(monitor._poll_players_once())
+        finally:
+            loop.close()
         return nb
 
 

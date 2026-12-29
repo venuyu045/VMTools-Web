@@ -236,6 +236,8 @@ const navGroups: NavGroup[] = [
       { path: '/warehouse-status', label: '仓库状态', minRole: 1 },
       { path: '/mango-links', label: '芒果链接', minRole: 1 },
       { path: '/mods', label: '我的 Mod', minRole: 1 },
+      { path: '/coop-rooms', label: '合作房间', minRole: 1, guestHidden: true },
+      { path: '/mod-settings', label: 'Mod 设置同步', minRole: 1, guestHidden: true },
     ],
   },
   {
@@ -264,6 +266,7 @@ const navGroups: NavGroup[] = [
           { path: '/auto-trade', label: '自动交易', minRole: 2 },
           { path: '/printer', label: '打印任务', minRole: 2 },
           { path: '/logistics/waypoints', label: '物流管理', minRole: 2 },
+          { path: '/material-center', label: '物资中心', minRole: 2 },
         ],
       },
     ],

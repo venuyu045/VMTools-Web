@@ -3,16 +3,13 @@
     <div class="page-header">
       <div>
         <h2 class="pixel page-title">任务管理</h2>
-        <div class="mono page-subtitle">
-          自定义 MF 正在干什么（工作名称 + 是否工作中）。手动标记的工作<strong>跨上下线保持</strong>；
-          被标记「工作中」的 bot <strong>不会被自动调度派活</strong>（地图画 / 物流 / 仓库扫描都会跳过它）。
-        </div>
+        <div class="mono page-subtitle">手动标记工作状态；标记「工作中」的 Bot 不参与自动调度。</div>
       </div>
       <button class="pixel-btn outline" :disabled="loading" @click="load">刷新</button>
     </div>
 
     <div v-loading="loading" class="bot-table-wrap">
-      <div v-if="bots.length === 0 && !loading" class="empty-text mono">-- 暂无 MF bot（需先在 MF 管理页创建实例并分配 bot_id）--</div>
+      <div v-if="bots.length === 0 && !loading" class="empty-text mono">暂无 MF bot</div>
       <table v-else class="bot-table">
         <thead>
           <tr>
@@ -80,10 +77,7 @@
       <div class="sched-head">
         <div>
           <h3 class="pixel sched-title">定时任务</h3>
-          <div class="mono sched-sub">
-            自定义<b>何时</b>、哪些 <b>bot</b> 去完成什么<b>任务</b>，到点自动调度执行；
-            被标记「工作中」的 bot 会自动跳过（不派活）。记录只保留 7 天。
-          </div>
+          <div class="mono sched-sub">到点自动调度；被标记「工作中」的 bot 自动跳过，记录保留 7 天。</div>
         </div>
         <button class="pixel-btn" @click="openCreate">+ 新建定时任务</button>
       </div>
@@ -121,7 +115,7 @@
               </td>
             </tr>
             <tr v-if="!scheduled.length && !schedLoading">
-              <td colspan="9" class="empty-text">-- 暂无定时任务，点击右上角「+ 新建定时任务」创建 --</td>
+              <td colspan="9" class="empty-text">暂无定时任务</td>
             </tr>
           </tbody>
         </table>
@@ -184,7 +178,7 @@
         </el-form-item>
         <el-form-item label="自动上下线">
           <el-switch v-model="form.auto_manage" />
-          <span class="auto-manage-tip">开启后：到点自动启动离线 bot 上线执行，任务全部完成且空闲后自动下线（bot 另有任务/被标记「工作中」则保持在线）</span>
+          <span class="auto-manage-tip">开启后到点自动上下线；bot 另有任务或标记「工作中」则保持在线。</span>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -490,11 +484,10 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.task-manage { display: flex; flex-direction: column; gap: 16px; }
+.task-manage { display: flex; flex-direction: column; gap: 14px; }
 .page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.page-title { color: var(--green-primary); font-size: 16px; margin-bottom: 4px; }
+.page-title { color: var(--accent); font-family: var(--font-display); font-size: 22px; font-weight: 400; letter-spacing: -0.5px; margin: 0 0 2px; }
 .page-subtitle { color: var(--text-muted); font-size: 13px; line-height: 1.6; }
-.page-subtitle strong { color: var(--accent); }
 
 .bot-table-wrap { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-card); }
 .bot-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -503,23 +496,22 @@ onMounted(() => {
 .bot-table tr:last-child td { border-bottom: none; }
 .bot-id { font-weight: 600; color: var(--text-primary); }
 .bot-name { font-size: 11px; color: var(--text-muted); }
-.status-badge { font-size: 11px; padding: 1px 8px; border-radius: 999px; }
-/* 状态/类型徽标统一走主题语义 Token：原 #67c23a/#909399/#e6a23c/#f56c6c/#409eff 为
-   Element Plus 冷色，落在暖墨深色底上发青、与全站暖橙体系割裂，且亮色下对比不足。 */
+.status-badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; }
+/* 状态/类型徽标统一走主题语义 Token：原 Element Plus 冷色与全站暖橙体系割裂，且亮色下对比不足。 */
 .status-badge.online { background: var(--success-bg); color: var(--success); }
 .status-badge.offline { background: var(--info-bg); color: var(--info); }
 .status-badge.connecting { background: var(--warning-bg); color: var(--warning); }
 .status-badge.error { background: var(--danger-bg); color: var(--danger); }
-.sys-task { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--info-bg); color: var(--info); }
+.sys-task { font-size: 12px; padding: 1px 6px; border-radius: 3px; background: var(--info-bg); color: var(--info); }
 .sys-task.projection { background: var(--warning-bg); color: var(--warning); }
-.sys-task.mapart { background: rgba(217, 119, 87, 0.15); color: var(--accent); }
+.sys-task.mapart { background: var(--accent-soft); color: var(--accent); }
 .sys-task.manual { background: var(--success-bg); color: var(--success); }
 .sys-task-name { margin-left: 4px; }
-/* 深色下 --text-disabled(#6A675F) 在卡片底仅 2.9:1，辅助文字提一级到 --text-muted */
+/* 深色下辅助文字提一级到 --text-muted，保证对比度 */
 .muted-text { color: var(--text-muted); font-size: 12px; }
 .empty-text { text-align: center; padding: 24px; color: var(--text-muted); font-size: 14px; }
 .pixel-btn.mini { padding: 3px 10px; font-size: 12px; }
-.pixel-btn.danger { color: var(--danger); border-color: var(--danger-bg); }
+.pixel-btn.danger { color: var(--danger); border: 1px solid var(--danger); background: transparent; box-shadow: none; }
 .pixel-btn.danger:hover { background: var(--danger-bg); }
 
 /* 定时任务（2026-08-13） */
@@ -530,10 +522,10 @@ onMounted(() => {
 .sched-sub b { color: var(--text-primary); }
 .sched-wrap { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-card); }
 .sched-table td { font-size: 12px; }
-.sched-type { font-size: 10px; font-weight: 700; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.sched-type { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 3px; white-space: nowrap; }
 .sched-type.scan { background: var(--info-bg); color: var(--info); }
 .sched-type.logistics { background: var(--bg-active); color: var(--text-secondary); }
-.sched-type.map_art { background: rgba(217, 119, 87, 0.15); color: var(--accent); }
+.sched-type.map_art { background: var(--accent-soft); color: var(--accent); }
 .sched-bots { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sched-actions { display: flex; align-items: center; gap: 6px; }
 .auto-manage-tip { margin-left: 10px; font-size: 11px; color: var(--text-muted); line-height: 1.5; }
@@ -544,6 +536,7 @@ onMounted(() => {
   .sched-head { flex-direction: column; align-items: stretch; gap: 10px; }
   .page-header .pixel-btn,
   .sched-head .pixel-btn { align-self: flex-start; }
+  .page-title { font-size: 20px; }
   .bot-table-wrap,
   .sched-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   /* 降低强制最小宽度：640/900px 在 390px 屏上要横滑近两屏才能看到操作列。

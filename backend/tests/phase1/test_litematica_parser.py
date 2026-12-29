@@ -78,7 +78,13 @@ class TestLitematicaParsing:
         assert info.size_x == 128
         assert info.size_y == 1
         assert info.size_z == 128
-        assert info.total_blocks == 16384
+        # 2026-12-28：get_projection_info 的 total_blocks 自 2026-08-18 起按
+        # 「实际可放置方块（非 air）数」= sum(layers)，不再是 metadata 的
+        # TotalBlocks（含 air 的 16384）。同文件 test_parse_128x128_mapart 的
+        # parsed.total_blocks 仍是 metadata 值 —— 两者口径不同，不能直接相等。
+        parsed = await LitematicaParser.parse_file(str(temp_litematic_128x128))
+        assert info.total_blocks == sum(len(v) for v in parsed.layers.values())
+        assert 0 < info.total_blocks < 16384
         assert info.origin_x == 100
         assert info.origin_y == 64
         assert info.origin_z == 200

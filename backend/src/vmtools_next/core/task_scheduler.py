@@ -12,12 +12,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
+
+from sqlalchemy import update
 
 from vmtools_next.data.db import get_session_factory, sio
 from vmtools_next.infra.logging import get_logger
 
 logger = get_logger("task_scheduler")
+
+_TRUTHY_ENV = {"1", "true", "yes", "on"}
+_TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled")
+
+
+def _read_dispatch_queue_env() -> bool:
+    """读取 VMT_DISPATCH_QUEUE_ENABLED 环境变量（默认关闭）。"""
+    raw = os.environ.get("VMT_DISPATCH_QUEUE_ENABLED", "").strip().lower()
+    return raw in _TRUTHY_ENV
 
 
 DEFAULT_LOGISTICS_ITEM_COUNT = 64
@@ -56,10 +68,17 @@ class TaskScheduler:
     """Manages the auto-scheduling queue for build / logistics tasks."""
 
     def __init__(self, max_concurrent_build: int = 1, poll_interval: float = 2.0,
-                 max_concurrent_logistics: int = 1):
+                 max_concurrent_logistics: int = 1,
+                 dispatch_queue_enabled: bool | None = None):
         self._max_concurrent_build = max_concurrent_build
         self._max_concurrent_logistics = max_concurrent_logistics
         self._poll_interval = poll_interval
+        # 默认关闭，保持与现行调度语义 100% 兼容；可通过参数或 VMT_DISPATCH_QUEUE_ENABLED=1 开启
+        self._dispatch_queue_enabled = (
+            _read_dispatch_queue_env()
+            if dispatch_queue_enabled is None
+            else bool(dispatch_queue_enabled)
+        )
         self._scheduler_task: asyncio.Task | None = None
         self._running = False
         self._logistics_runners: dict[str, object] = {}  # run_id -> MfLogisticsRunner
@@ -141,7 +160,10 @@ class TaskScheduler:
             logger.warning("Orphan logistics run cleanup failed: {}", e)
 
         self._scheduler_task = asyncio.create_task(self._scheduler_loop())
-        logger.info("TaskScheduler started (max_concurrent_build={})", self._max_concurrent_build)
+        logger.info(
+            "TaskScheduler started (max_concurrent_build={}, dispatch_queue_enabled={})",
+            self._max_concurrent_build, self._dispatch_queue_enabled,
+        )
 
     async def stop(self) -> None:
         self._running = False
@@ -166,6 +188,10 @@ class TaskScheduler:
 
     async def schedule_once(self) -> None:
         """启动排队中的地图画/物流任务，直到达到各自并发上限。"""
+        # ── 调度队列状态回写（仅当 VMT_DISPATCH_QUEUE_ENABLED 开启）──
+        if self._dispatch_queue_enabled:
+            await asyncio.to_thread(self._sync_dispatch_queue_status_sync)
+
         # ── 地图画调度 ──
         map_art_candidates = await self._pick_map_art_candidates()
         for task_id in map_art_candidates:
@@ -201,6 +227,286 @@ class TaskScheduler:
         """
         return await asyncio.to_thread(self._pick_map_art_candidates_sync)
 
+    def _sync_dispatch_queue_status_sync(self) -> int:
+        """同步 dispatch_task_queue 中 running 行的终态（收口为 done）。"""
+        from vmtools_next.data.models.dispatch import DispatchTaskQueue
+        from vmtools_next.data.models.build_map_art import MapArtTask
+        from vmtools_next.data.models.logistics import LogisticsTaskRunModel
+        from vmtools_next.data.models.warehouse import ScanQueueModel
+
+        Session = get_session_factory()
+        db = Session()
+        updated = 0
+        try:
+            running_rows = db.query(DispatchTaskQueue).filter(
+                DispatchTaskQueue.status == "running",
+            ).all()
+            if not running_rows:
+                return 0
+            for q in running_rows:
+                terminal = False
+                if q.task_type == "map_art":
+                    t = db.query(MapArtTask.status).filter(MapArtTask.task_id == q.task_id).first()
+                    terminal = (t is None) or (t[0] in _TERMINAL_TASK_STATUSES)
+                elif q.task_type == "logistics":
+                    r = db.query(LogisticsTaskRunModel.status).filter(
+                        LogisticsTaskRunModel.run_id == q.task_id
+                    ).first()
+                    terminal = (r is None) or (r[0] in _TERMINAL_TASK_STATUSES)
+                elif q.task_type == "scan":
+                    s = db.query(ScanQueueModel.status).filter(
+                        ScanQueueModel.queue_id == q.task_id
+                    ).first()
+                    terminal = (s is None) or (s[0] in _TERMINAL_TASK_STATUSES)
+                if terminal:
+                    q.status = "done"
+                    updated += 1
+            if updated:
+                db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.warning("同步 dispatch_task_queue 状态失败: {}", e)
+        finally:
+            db.close()
+        return updated
+
+    def _pop_dispatch_queue_map_art_sync(self, db, slot: int) -> list[str]:
+        """按 priority DESC, seq ASC, created_at ASC 消费 dispatch_task_queue 中的地图画任务。
+
+        使用条件 UPDATE 原子抢占（WHERE id=? AND status='queued'），避免多调度器双认领。
+        """
+        from vmtools_next.data.models.dispatch import DispatchTaskQueue
+        from vmtools_next.data.models.build_map_art import MapArtTask, MapArtBotAssignment
+
+        claimed: list[str] = []
+        if slot <= 0:
+            return claimed
+
+        rows = db.query(DispatchTaskQueue).filter(
+            DispatchTaskQueue.task_type == "map_art",
+            DispatchTaskQueue.status == "queued",
+        ).order_by(
+            DispatchTaskQueue.priority.desc(),
+            DispatchTaskQueue.seq.asc(),
+            DispatchTaskQueue.created_at.asc(),
+        ).limit(max(slot * 4, 8)).all()
+
+        for q in rows:
+            if len(claimed) >= slot:
+                break
+            task = db.query(MapArtTask).filter(MapArtTask.task_id == q.task_id).first()
+            if task is None or task.status in _TERMINAL_TASK_STATUSES:
+                # 对应任务不存在或已终态：收口 queue 行避免队头阻塞
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="done")
+                )
+                db.commit()
+                continue
+            if task.status == "running":
+                # 任务已被外部启动：同步队列行状态为 running，避免重复拉起
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="running")
+                )
+                db.commit()
+                continue
+            if task.status != "pending":
+                # paused / draft 等非 pending 状态暂不消费，留待后续轮询
+                continue
+            if q.bot_id and self._bot_busy(q.bot_id, db):
+                # 指定 Bot 正忙，跳过等待空闲
+                continue
+
+            # 原子抢占队列行
+            res_q = db.execute(
+                update(DispatchTaskQueue)
+                .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                .values(status="running")
+            )
+            if res_q.rowcount != 1:
+                db.rollback()
+                continue
+
+            # 原子抢占地图画任务本身
+            now = datetime.now(timezone.utc)
+            res_t = db.execute(
+                update(MapArtTask)
+                .where(MapArtTask.task_id == task.task_id, MapArtTask.status == "pending")
+                .values(status="running", started_at=now)
+            )
+            if res_t.rowcount != 1:
+                # 抢占任务失败（可能已被另一调度器启动）：回滚本轮抢占
+                db.rollback()
+                continue
+
+            # 如队列指定了 Bot，确保该任务存在活跃的 Bot 分配记录
+            if q.bot_id:
+                existing = db.query(MapArtBotAssignment).filter(
+                    MapArtBotAssignment.task_id == task.task_id,
+                    MapArtBotAssignment.bot_id == q.bot_id,
+                ).first()
+                if existing is None:
+                    db.add(MapArtBotAssignment(
+                        task_id=task.task_id,
+                        bot_id=q.bot_id,
+                        state="idle",
+                    ))
+                elif existing.state == "released":
+                    existing.state = "idle"
+
+            db.commit()
+            claimed.append(task.task_id)
+        return claimed
+
+    def _pop_dispatch_queue_logistics_sync(self, db, slot: int) -> list[str]:
+        """按 priority DESC, seq ASC, created_at ASC 消费 dispatch_task_queue 中的物流任务（R9 统一调度）。
+
+        与地图画版同口径：条件 UPDATE 原子抢占，避免多调度器双认领。
+        """
+        from vmtools_next.data.models.dispatch import DispatchTaskQueue
+        from vmtools_next.data.models.logistics import LogisticsTaskRunModel
+
+        claimed: list[str] = []
+        if slot <= 0:
+            return claimed
+
+        rows = db.query(DispatchTaskQueue).filter(
+            DispatchTaskQueue.task_type == "logistics",
+            DispatchTaskQueue.status == "queued",
+        ).order_by(
+            DispatchTaskQueue.priority.desc(),
+            DispatchTaskQueue.seq.asc(),
+            DispatchTaskQueue.created_at.asc(),
+        ).limit(max(slot * 4, 8)).all()
+
+        for q in rows:
+            if len(claimed) >= slot:
+                break
+            run = db.query(LogisticsTaskRunModel).filter(
+                LogisticsTaskRunModel.run_id == q.task_id).first()
+            if run is None or run.status in _TERMINAL_TASK_STATUSES:
+                # 对应任务不存在或已终态：收口 queue 行避免队头阻塞
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="done")
+                )
+                db.commit()
+                continue
+            if run.status == "running":
+                # 任务已被外部启动：同步队列行状态为 running，避免重复拉起
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="running")
+                )
+                db.commit()
+                continue
+            if run.status != "pending":
+                # paused 等非 pending 状态暂不消费，留待后续轮询
+                continue
+            if (q.bot_id or run.bot_id) and self._bot_busy(q.bot_id or run.bot_id, db):
+                continue
+
+            # 原子抢占队列行
+            res_q = db.execute(
+                update(DispatchTaskQueue)
+                .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                .values(status="running")
+            )
+            if res_q.rowcount != 1:
+                db.rollback()
+                continue
+
+            # 原子抢占物流 run 本身
+            res_t = db.execute(
+                update(LogisticsTaskRunModel)
+                .where(LogisticsTaskRunModel.run_id == run.run_id,
+                       LogisticsTaskRunModel.status == "pending")
+                .values(status="running")
+            )
+            if res_t.rowcount != 1:
+                db.rollback()
+                continue
+
+            db.commit()
+            claimed.append(run.run_id)
+        return claimed
+
+    def _pop_dispatch_queue_scan_sync(self, db, slot: int) -> list[str]:
+        """按 priority DESC, seq ASC, created_at ASC 消费 dispatch_task_queue 中的扫描任务（R9 统一调度）。
+
+        扫描队列（ScanQueueManager）在 dispatch_queue_enabled 时先来这里按调度队列顺序取；
+        原子 UPDATE 抢占，避免与 ScanQueueManager 自己的 pending 查询重复认领。
+        """
+        from vmtools_next.data.models.dispatch import DispatchTaskQueue
+        from vmtools_next.data.models.warehouse import ScanQueueModel
+
+        claimed: list[str] = []
+        if slot <= 0:
+            return claimed
+
+        rows = db.query(DispatchTaskQueue).filter(
+            DispatchTaskQueue.task_type == "scan",
+            DispatchTaskQueue.status == "queued",
+        ).order_by(
+            DispatchTaskQueue.priority.desc(),
+            DispatchTaskQueue.seq.asc(),
+            DispatchTaskQueue.created_at.asc(),
+        ).limit(max(slot * 4, 8)).all()
+
+        for q in rows:
+            if len(claimed) >= slot:
+                break
+            scan = db.query(ScanQueueModel).filter(
+                ScanQueueModel.queue_id == q.task_id).first()
+            if scan is None or scan.status in _TERMINAL_TASK_STATUSES:
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="done")
+                )
+                db.commit()
+                continue
+            if scan.status == "running":
+                db.execute(
+                    update(DispatchTaskQueue)
+                    .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                    .values(status="running")
+                )
+                db.commit()
+                continue
+            if scan.status != "pending":
+                continue
+            if (q.bot_id or scan.bot_id) and self._bot_busy(q.bot_id or scan.bot_id, db):
+                continue
+
+            res_q = db.execute(
+                update(DispatchTaskQueue)
+                .where(DispatchTaskQueue.id == q.id, DispatchTaskQueue.status == "queued")
+                .values(status="running")
+            )
+            if res_q.rowcount != 1:
+                db.rollback()
+                continue
+
+            res_t = db.execute(
+                update(ScanQueueModel)
+                .where(ScanQueueModel.queue_id == scan.queue_id,
+                       ScanQueueModel.status == "pending")
+                .values(status="running", started_at=datetime.now(timezone.utc))
+            )
+            if res_t.rowcount != 1:
+                db.rollback()
+                continue
+
+            db.commit()
+            claimed.append(scan.queue_id)
+        return claimed
+
     def _pick_map_art_candidates_sync(self) -> list[str]:
         """同步实现体（由 _pick_map_art_candidates 在 worker 线程中调用）。"""
         from vmtools_next.data.models.build_map_art import MapArtTask
@@ -215,16 +521,31 @@ class TaskScheduler:
             if running >= self._max_concurrent_build:
                 return candidates
             slot = self._max_concurrent_build - running
-            pending = db.query(MapArtTask).filter(
-                MapArtTask.status == "pending",
-            ).order_by(
+
+            # 开启开关时优先按 dispatch_task_queue 顺序消费
+            if self._dispatch_queue_enabled:
+                candidates.extend(self._pop_dispatch_queue_map_art_sync(db, slot))
+                slot = self._max_concurrent_build - running - len(candidates)
+                if slot <= 0:
+                    return candidates
+
+            query = db.query(MapArtTask).filter(MapArtTask.status == "pending")
+            if candidates:
+                query = query.filter(~MapArtTask.task_id.in_(candidates))
+            pending = query.order_by(
                 MapArtTask.created_at.asc(),
             ).limit(slot).all()
             for t in pending:
-                t.status = "running"
-                t.started_at = datetime.now(timezone.utc)
-                db.commit()
-                candidates.append(t.task_id)
+                res = db.execute(
+                    update(MapArtTask)
+                    .where(MapArtTask.task_id == t.task_id, MapArtTask.status == "pending")
+                    .values(status="running", started_at=datetime.now(timezone.utc))
+                )
+                if res.rowcount == 1:
+                    db.commit()
+                    candidates.append(t.task_id)
+                else:
+                    db.rollback()
         finally:
             db.close()
         return candidates
@@ -250,6 +571,17 @@ class TaskScheduler:
                     t.status = "failed"
                     t.error_message = msg
                     t.completed_at = datetime.now(timezone.utc)
+                    if self._dispatch_queue_enabled:
+                        from vmtools_next.data.models.dispatch import DispatchTaskQueue
+                        db.execute(
+                            update(DispatchTaskQueue)
+                            .where(
+                                DispatchTaskQueue.task_type == "map_art",
+                                DispatchTaskQueue.task_id == task_id,
+                                DispatchTaskQueue.status == "running",
+                            )
+                            .values(status="done")
+                        )
                     db.commit()
                     logger.warning("Task {} auto-start failed: {}", task_id, msg)
         finally:
@@ -287,9 +619,18 @@ class TaskScheduler:
             if running >= self._max_concurrent_logistics:
                 return candidates
             slot = self._max_concurrent_logistics - running
-            pending = db.query(LogisticsTaskRunModel).filter(
+            # 统一调度队列：开关开启时优先按 dispatch_task_queue 的 priority/seq 顺序消费
+            if self._dispatch_queue_enabled:
+                candidates.extend(self._pop_dispatch_queue_logistics_sync(db, slot))
+                slot = self._max_concurrent_logistics - running - len(candidates)
+                if slot <= 0:
+                    return candidates
+            pending_query = db.query(LogisticsTaskRunModel).filter(
                 LogisticsTaskRunModel.status == "pending",
-            ).order_by(
+            )
+            if candidates:
+                pending_query = pending_query.filter(~LogisticsTaskRunModel.run_id.in_(candidates))
+            pending = pending_query.order_by(
                 LogisticsTaskRunModel.started_at.asc(),
             ).limit(slot * 3).all()  # 多取几个，过滤掉 bot 被占用的
             for r in pending:
@@ -336,7 +677,26 @@ class TaskScheduler:
                 LogisticsTaskRunModel.bot_id == bot_id,
                 LogisticsTaskRunModel.status.in_(["running", "paused"]),
             ).first()
-            return hit2 is not None
+            if hit2 is not None:
+                return True
+            # 2026-12-29 统一占用：扫描任务（running/paused）同样占用 Bot。
+            # 此前漏了这一路 → 扫描与地图画/物流可抢同一 Bot；与 scan_queue_manager 双向互斥。
+            from vmtools_next.data.models.warehouse import ScanQueueModel
+            hit_scan = db.query(ScanQueueModel.queue_id).filter(
+                ScanQueueModel.bot_id == bot_id,
+                ScanQueueModel.status.in_(["running", "paused"]),
+            ).first()
+            if hit_scan is not None:
+                return True
+            if self._dispatch_queue_enabled:
+                from vmtools_next.data.models.dispatch import DispatchTaskQueue
+                hit3 = db.query(DispatchTaskQueue.id).filter(
+                    DispatchTaskQueue.bot_id == bot_id,
+                    DispatchTaskQueue.status == "running",
+                ).first()
+                if hit3 is not None:
+                    return True
+            return False
         except Exception:
             return False
 

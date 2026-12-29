@@ -15,8 +15,9 @@ mod（``Authorization: Bearer <token>``，token ``aud`` ∈ ``{ping, fashion}``�
 鉴权
 ----
 复用 ``core/fashion_auth.py`` 的 serverId 挑战表与 hasJoined 校验（**不复制**那套
-逻辑）。token 的 ``sub`` 就是 ``mcUuid``：中继是纯内存的，不需要身份表，因此本路由
-**不依赖 SQLAlchemy Session / 数据库**。
+逻辑）。token 的 ``sub`` 就是 ``mcUuid``：中继本身是纯内存的，不需要身份表。
+（2026-12-28 起为「同前缀合作房间」成员守卫加了 ``Depends(get_db)``：room_id 在
+``coop_rooms`` 表里时必须校验成员身份；不在表里的旧公开房仍按原行为放行。）
 
 受众（``aud``）策略（v1.2，2026-11-03）
 ---------------------------------------
@@ -56,7 +57,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from loguru import logger
+from sqlalchemy.orm import Session
 
+from vmtools_next.api.deps import get_db
 from vmtools_next.api.schemas.ping import (
     ChallengeRequest,
     ChallengeResponse,
@@ -74,6 +77,7 @@ from vmtools_next.api.schemas.ping import (
 )
 from vmtools_next.core import emote_relay as emote_core
 from vmtools_next.core import ping_relay as relay_core
+from vmtools_next.core.coop_room_access import ensure_coop_room_access
 from vmtools_next.core.fashion_auth import (
     AUDIENCE_FASHION,
     AUDIENCE_PING,
@@ -358,6 +362,7 @@ async def send_ping(
     body: PingSendRequest,
     principal: PingPrincipal = Depends(get_ping_principal),
     version: Optional[str] = Header(default=None, alias="X-VMPing-Version"),
+    db: Session = Depends(get_db),
 ) -> PingSendResponse:
     """发送一条标点（201）。
 
@@ -365,6 +370,8 @@ async def send_ping(
     ``dimension`` ≤128 字符；``targetName`` ≤64 字符；``targetUuid`` 合法 UUID。
     限流（每玩家 5 条 / 3s）与房间容量（200）由中继核心判定。
     """
+    # 同前缀边界：已存在的 coop_room（密码房）必须校验成员身份；旧公开房原行为
+    ensure_coop_room_access(db, room_id, principal.mc_uuid)
     try:
         ping = get_relay().publish(
             room_id=room_id,
@@ -403,6 +410,7 @@ async def fetch_pings(
     timeout: Optional[float] = Query(default=None, alias="timeout"),
     dimension: Optional[str] = Query(default=None, alias="dimension"),
     principal: PingPrincipal = Depends(get_ping_principal),
+    db: Session = Depends(get_db),
 ) -> PingBatchResponse:
     """长轮询拉取标点（200）。
 
@@ -411,6 +419,7 @@ async def fetch_pings(
     - ``dimension``：可选，按维度过滤（不同维度共用房间）
     - 返回的 ``seq`` 是房间当前最大序号，客户端下次用它做 ``since``
     """
+    ensure_coop_room_access(db, room_id, principal.mc_uuid)
     try:
         batch = await get_relay().wait_for_pings(
             room_id,
@@ -447,8 +456,10 @@ async def send_emote(
     room_id: str,
     body: EmoteSendRequest,
     principal: PingPrincipal = Depends(get_ping_principal),
+    db: Session = Depends(get_db),
 ) -> EmoteSendResponse:
     """发送一条头顶表情（201），复用标点房间与 token 鉴权（aud ∈ {ping, fashion}）。"""
+    ensure_coop_room_access(db, room_id, principal.mc_uuid)
     try:
         emote = get_emote_relay().publish(
             room_id=room_id,
@@ -476,8 +487,10 @@ async def fetch_emotes(
     timeout: Optional[float] = Query(default=None, alias="timeout"),
     dimension: Optional[str] = Query(default=None, alias="dimension"),
     principal: PingPrincipal = Depends(get_ping_principal),
+    db: Session = Depends(get_db),
 ) -> EmoteBatchResponse:
     """长轮询拉取同房间头顶表情（200）。"""
+    ensure_coop_room_access(db, room_id, principal.mc_uuid)
     try:
         batch = await get_emote_relay().wait_for_emotes(
             room_id,

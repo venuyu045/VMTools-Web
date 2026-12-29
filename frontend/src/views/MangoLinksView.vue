@@ -7,7 +7,7 @@
     <div class="page-header">
       <div>
         <h2 class="page-title">芒果方块链接导航</h2>
-        <p class="page-subtitle">汇总与芒果方块服务器相关的官网、地图、百科、工具与社区入口</p>
+        <p class="page-subtitle">服务器相关站点入口</p>
       </div>
       <div class="header-actions">
         <el-button v-if="isAdmin" type="primary" @click="openCreate">
@@ -23,10 +23,10 @@
         clearable
         class="search-input"
       />
-      <div class="category-chips">
+      <div class="category-filter">
         <button
           type="button"
-          class="chip-btn"
+          class="category-filter-btn"
           :class="{ active: activeCategory === '' }"
           @click="activeCategory = ''"
         >
@@ -36,7 +36,7 @@
           v-for="cat in categories"
           :key="cat"
           type="button"
-          class="chip-btn"
+          class="category-filter-btn"
           :class="{ active: activeCategory === cat }"
           @click="activeCategory = cat"
         >
@@ -52,7 +52,7 @@
         {{ links.length === 0 ? '暂未添加任何芒果方块链接' : '没有匹配的链接' }}
       </p>
       <p v-if="links.length === 0 && isAdmin" class="empty-hint">
-        点击右上角「新增链接」添加官网、BlueMap、Wiki、Mod 仓库等常用地址。
+        点击「新增链接」添加。
       </p>
       <el-button v-if="links.length === 0 && isAdmin" type="primary" @click="openCreate">
         立即添加
@@ -63,7 +63,7 @@
       <section v-for="group in groupedLinks" :key="group.category" class="link-group">
         <div class="group-header">
           <h3 class="group-title">{{ group.category }}</h3>
-          <span class="group-count">{{ group.items.length }}</span>
+          <span class="group-count">{{ group.items.length }} 条</span>
         </div>
         <div class="cards-grid">
           <div v-for="item in group.items" :key="item.id" class="link-card">
@@ -353,7 +353,7 @@ onMounted(fetchLinks)
 .mango-links-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
   max-width: 1120px;
   margin: 0 auto;
 }
@@ -370,7 +370,7 @@ onMounted(fetchLinks)
   color: var(--text-primary);
   font-family: var(--font-display);
   letter-spacing: -0.6px;
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   font-size: 24px;
   font-weight: 400;
 }
@@ -385,39 +385,48 @@ onMounted(fetchLinks)
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .search-input {
   max-width: 300px;
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
-.category-chips {
+.category-filter {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
 }
 
-.chip-btn {
-  border: 1px solid var(--border-default);
-  background: var(--bg-card);
+.category-filter-btn {
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.15s var(--ease-out);
-  border-radius: 999px;
-  padding: 5px 12px;
+  transition: background-color 0.15s var(--ease-out), border-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out);
+  border-radius: 4px;
+  padding: 4px 10px;
   font-size: 12px;
+  line-height: 1.4;
 }
 
-.chip-btn:hover {
-  border-color: var(--accent);
+.category-filter-btn:hover {
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
-.chip-btn.active {
+.category-filter-btn.active {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+  font-weight: 600;
 }
 
 .state-box {
@@ -426,7 +435,7 @@ onMounted(fetchLinks)
   border-radius: var(--radius-md);
   text-align: center;
   color: var(--text-secondary);
-  padding: 40px 20px;
+  padding: 28px 16px;
 }
 
 .empty-title {
@@ -444,7 +453,7 @@ onMounted(fetchLinks)
 .groups-wrap {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .link-group {
@@ -468,24 +477,21 @@ onMounted(fetchLinks)
 
 .group-count {
   color: var(--text-muted);
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 1px 8px;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
 }
 
 .link-card {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  transition: border-color 0.15s var(--ease-out), transform 0.15s var(--ease-out);
+  transition: border-color 0.15s var(--ease-out);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -493,7 +499,6 @@ onMounted(fetchLinks)
 
 .link-card:hover {
   border-color: var(--accent);
-  transform: translateY(-1px);
 }
 
 .card-main {
@@ -501,9 +506,10 @@ onMounted(fetchLinks)
   display: flex;
   flex-direction: column;
   flex: 1;
-  gap: 8px;
-  padding: 14px 16px;
+  gap: 6px;
+  padding: 12px 14px;
   text-decoration: none;
+  min-width: 0;
 }
 
 .card-top {
@@ -517,6 +523,7 @@ onMounted(fetchLinks)
   color: var(--text-primary);
   font-size: 15px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .card-desc {
@@ -525,6 +532,7 @@ onMounted(fetchLinks)
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .card-url {
@@ -533,7 +541,7 @@ onMounted(fetchLinks)
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  padding-top: 4px;
+  padding-top: 2px;
   font-size: 12px;
 }
 
@@ -541,6 +549,7 @@ onMounted(fetchLinks)
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
+  min-width: 0;
 }
 
 .url-arrow {
@@ -572,5 +581,33 @@ onMounted(fetchLinks)
   color: var(--text-muted);
   margin-left: 10px;
   font-size: 12px;
+}
+
+@media (max-width: 768px) {
+  .mango-links-page {
+    gap: 12px;
+  }
+  .page-title {
+    font-size: 22px;
+  }
+  .filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .search-input {
+    max-width: none;
+    width: 100%;
+    flex: none;
+  }
+  .category-filter {
+    width: 100%;
+  }
+  .category-filter-btn {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+  .cards-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

@@ -19,6 +19,7 @@ mod 在玩家进服时按 UUID 批量拉取穿戴配置，所以：
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -268,6 +269,26 @@ def invalidate_caches() -> None:
         _RESOLVE_CACHE.clear()
         _PACK_CACHE.clear()
         _STORAGE_PATH_EXISTS_CACHE.clear()
+
+
+def invalidate_resolve_cache_for_identity(identity_or_uuid: Any) -> None:
+    """只清某个 MC 身份（UUID）的 resolve 缓存。
+
+    绑定 / 解绑 / 重绑这类「身份归属」变化不改变 fashion_loadout 的内容，但
+    resolve 结果里带着「按 UUID 批量解析」的快照；身份归属切换的同一瞬间
+    还在 TTL 内的旧快照绝不能再被拿去当新归属的结果（「A 绑定了时装，B 的
+    Mod 里也能选到」的缓存根因之一）。这里按规范 UUID 精确清掉那一条；
+    传空 / 非法时保守地清整个 resolve 缓存。
+    """
+    try:
+        key = normalize_uuid(str(identity_or_uuid))
+    except Exception:
+        key = str(identity_or_uuid or "").strip().lower()
+    with _CACHE_LOCK:
+        if not key:
+            _RESOLVE_CACHE.clear()
+        else:
+            _RESOLVE_CACHE.pop(key, None)
 
 
 def _catalog_cache_ttl(settings: Any = None) -> float:
@@ -778,6 +799,8 @@ def bind_identity_to_user(db: Any, identity: Any, user_id: str) -> Any:
         raise FashionServiceError("identity_not_found", "身份不存在", status_code=404)
     identity.user_id = str(user_id)
     db.commit()
+    # 归属变了：该身份的 resolve 缓存必须立刻失效（不能等 5s TTL 自愈）。
+    invalidate_resolve_cache_for_identity(getattr(identity, "mc_uuid", ""))
     logger.info("fashion identity bound identity={} user={}", getattr(identity, "id", ""), user_id)
     return identity
 
@@ -787,6 +810,8 @@ def unbind_identity(db: Any, identity: Any) -> Any:
         raise FashionServiceError("identity_not_found", "身份不存在", status_code=404)
     identity.user_id = None
     db.commit()
+    # 解绑同理会改变身份归属（以及「已绑定→未绑定」的付费校验口径），立刻清缓存。
+    invalidate_resolve_cache_for_identity(getattr(identity, "mc_uuid", ""))
     return identity
 
 
@@ -975,6 +1000,19 @@ def put_loadout(
                 {"slot": slot, "cosmeticId": cosmetic_id, "code": "not_owned"}
             )
             continue
+        # 未绑定网站账号的 mod token（user_id 为空）没有钱包可查 —— 旧逻辑直接
+        # 跳过付费校验，等于未绑定者可以白嫖/误穿付费时装。保留旧兼容的同时
+        # 必须给明确 warning，并可经配置 VMT_FASHION__UNBOUND_PAID_POLICY=block
+        # 收紧为「未绑定不许写付费时装」。
+        if not user_id and _price_of_meta(cosmetic) > 0:
+            if str(getattr(cfg, "unbound_paid_policy", "warn") or "warn").lower() == "block":
+                warnings.append(
+                    {"slot": slot, "cosmeticId": cosmetic_id, "code": "unbound_paid_blocked"}
+                )
+                continue
+            warnings.append(
+                {"slot": slot, "cosmeticId": cosmetic_id, "code": "unbound_paid_skipped"}
+            )
         raw_scale = (raw or {}).get("scale") if isinstance(raw, dict) else None
         if raw_scale is None:
             previous = existing.get(slot)
@@ -1343,7 +1381,10 @@ def resolve_loadouts(
             for uuid_str in ordered:
                 hit = _RESOLVE_CACHE.get(uuid_str)
                 if hit and hit[0] > now:
-                    result[uuid_str] = dict(hit[1])
+                    # 深拷贝：dict(payload) 只是浅拷贝，items 列表与缓存共享同一个
+                    # list —— 任一调用方改一个元素就把全局缓存（全站所有人共享）改坏
+                    # → 下一个 UUID 的解析结果串到别人身上。必须 deepcopy。
+                    result[uuid_str] = copy.deepcopy(hit[1])
                 else:
                     pending.append(uuid_str)
     else:
@@ -1403,7 +1444,7 @@ def resolve_loadouts(
                             _RESOLVE_CACHE.pop(key, None)
                         if len(_RESOLVE_CACHE) > _RESOLVE_CACHE_MAX:
                             _RESOLVE_CACHE.clear()
-                    _RESOLVE_CACHE[uuid_str] = (now + ttl, dict(payload))
+                    _RESOLVE_CACHE[uuid_str] = (now + ttl, copy.deepcopy(payload))
 
     missing = [uuid_str for uuid_str in ordered if uuid_str not in result]
     missing.extend(invalid)
@@ -3162,4 +3203,3 @@ def admin_grant_cosmetic(
         uid, canonical_id, operator_user_id,
     )
     return _result(True)
-

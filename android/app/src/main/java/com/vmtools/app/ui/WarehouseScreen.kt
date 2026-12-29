@@ -234,6 +234,9 @@ private fun WarehouseListPage(
     var searchError by remember { mutableStateOf<String?>(null) }
     var searchedKeyword by remember { mutableStateOf("") }
     var expandedItems by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // v0.9.0：仓库新建 / 分组管理弹窗
+    var showCreateWarehouse by remember { mutableStateOf(false) }
+    var showGroupManager by remember { mutableStateOf(false) }
 
     // 仓库总览：进页拉一次 + reload（手动刷新 / 版本驱动）。
     LaunchedEffect(reload) {
@@ -406,6 +409,20 @@ private fun WarehouseListPage(
 
         Spacer(Modifier.height(10.dp))
         SectionTitle("仓库总览")
+        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedPillButton(
+                text = "＋ 新建仓库",
+                onClick = { showCreateWarehouse = true },
+                fontSize = 12,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedPillButton(
+                text = "分组管理",
+                onClick = { showGroupManager = true },
+                fontSize = 12,
+                modifier = Modifier.weight(1f),
+            )
+        }
 
         when (val s = state) {
             is UiState.Loading -> LoadingView()
@@ -420,6 +437,24 @@ private fun WarehouseListPage(
                 }
             }
         }
+    }
+
+    if (showCreateWarehouse) {
+        WarehouseEditorDialog(
+            session = session,
+            editing = null,
+            onDismiss = { showCreateWarehouse = false },
+            onSaved = { showCreateWarehouse = false; reload += 1 },
+            onUnauthorized = onUnauthorized,
+        )
+    }
+    if (showGroupManager) {
+        WarehouseGroupManagerDialog(
+            session = session,
+            onDismiss = { showGroupManager = false },
+            onChanged = { reload += 1 },
+            onUnauthorized = onUnauthorized,
+        )
     }
 }
 
@@ -682,6 +717,9 @@ private fun WarehouseDetailPage(
     var showBotPicker by remember { mutableStateOf(false) }
     var toastText by remember { mutableStateOf<String?>(null) }
     var toastTone by remember { mutableStateOf(NoticeTone.Info) }
+    // v0.9.0：仓库编辑 / 删除
+    var showWarehouseEditor by remember(warehouseId) { mutableStateOf(false) }
+    var showWarehouseDelete by remember(warehouseId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     // 五块数据各自独立加载：一块失败不拖垮整页（整页级错误只看 detailState）。
@@ -857,6 +895,29 @@ private fun WarehouseDetailPage(
                 is UiState.Success -> {
                     WarehouseInfoCard(ds.data)
                     Spacer(Modifier.height(4.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedPillButton(
+                            text = "编辑仓库",
+                            onClick = { showWarehouseEditor = true },
+                            fontSize = 12,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedPillButton(
+                            text = "删除仓库",
+                            onClick = { showWarehouseDelete = true },
+                            fontSize = 12,
+                            fg = VmColors.Danger,
+                            borderColor = VmColors.Danger.copy(alpha = 0.4f),
+                            bg = VmColors.DangerBg,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    WarehouseZonesSection(
+                        session = session,
+                        warehouseId = warehouseId,
+                        onUnauthorized = onUnauthorized,
+                    )
 
                     SectionTitle("扫描状态")
                     when (val ss = scanState) {
@@ -914,6 +975,25 @@ private fun WarehouseDetailPage(
                 showBotPicker = false
             },
             onDismiss = { showBotPicker = false },
+        )
+    }
+
+    if (showWarehouseEditor && detailData != null) {
+        WarehouseEditorDialog(
+            session = session,
+            editing = detailData,
+            onDismiss = { showWarehouseEditor = false },
+            onSaved = { showWarehouseEditor = false; reload += 1 },
+            onUnauthorized = onUnauthorized,
+        )
+    }
+    if (showWarehouseDelete) {
+        WarehouseDeleteConfirmDialog(
+            session = session,
+            warehouseId = warehouseId,
+            onDismiss = { showWarehouseDelete = false },
+            onDeleted = { showWarehouseDelete = false; onBack() },
+            onUnauthorized = onUnauthorized,
         )
     }
 }

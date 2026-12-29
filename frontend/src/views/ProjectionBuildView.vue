@@ -2,8 +2,8 @@
   <div class="projection-build-page">
     <div class="page-header">
       <div>
-        <h2>投影建造</h2>
-        <div class="page-subtitle">Litematica 投影 3D 分层自动建造（投影建造 2.0）</div>
+        <h2 class="page-title">投影建造</h2>
+        <div class="page-subtitle">Litematica 投影 3D 分层自动建造</div>
       </div>
       <el-button type="primary" @click="openCreate">+ 新建任务</el-button>
     </div>
@@ -86,7 +86,7 @@
         </el-form-item>
         <el-form-item label="允许脚手架">
           <el-switch v-model="form.allow_scaffold" />
-          <span class="tip">默认关闭；开启后对无立足点层调用 scaffold_to 搭路（临时方块用完不要求拆）</span>
+          <span class="tip">默认关闭；开启后对无立足点层自动搭脚手架</span>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -328,17 +328,24 @@ onUnmounted(() => {
 
 <style scoped>
 .projection-build-page {
-  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .page-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 16px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.page-header h2 {
+.page-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 22px;
+  font-weight: 400;
+  font-family: var(--font-display);
+  letter-spacing: -0.5px;
+  color: var(--text-primary);
 }
 .page-subtitle {
   margin-top: 4px;
@@ -369,20 +376,36 @@ onUnmounted(() => {
   display: flex;
   gap: 8px;
 }
+.origin-row :deep(.el-input-number) {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
 .tip {
   margin-left: 10px;
-  color: var(--el-text-color-secondary);
+  color: var(--text-secondary);
   font-size: 12px;
 }
 
 @media (max-width: 768px) {
-  .projection-build-page {
-    padding: 12px;
-  }
   .page-header {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
+  }
+  .page-title {
+    font-size: 20px;
+  }
+  .origin-row {
+    flex-wrap: wrap;
+  }
+  .origin-row :deep(.el-input-number) {
+    flex: 1 1 90px;
+  }
+  .tip {
+    display: block;
+    margin-left: 0;
+    margin-top: 4px;
   }
 }
 </style>

@@ -35,6 +35,21 @@ def pytest_configure(config):
     )
 
 
+def pytest_collection_modifyitems(config, items):
+    """未给 --run-integration 时自动跳过 integration 用例（2026-12-28 R12-9）。
+
+    这些用例要连已部署的 127.0.0.1:8080 真服务（登录账号/上传投影），本机没起服务
+    必然 Connection refused → 全量 pytest 3 个固定红。原来只定义了 --run-integration
+    选项却没有任何跳过钩子 = 空转。现在按选项自动 skip，`--run-integration` 时照常跑。
+    """
+    if config.getoption("--run-integration"):
+        return
+    skip = pytest.mark.skip(reason="需要 --run-integration（已部署服务），默认跳过")
+    for item in items:
+        if "integration" in item.keywords:
+            item.add_marker(skip)
+
+
 # ---- Wool colors for map art simulation ----
 WOOL_COLORS = [
     "minecraft:white_wool",
@@ -60,23 +75,33 @@ def _encode_block_states(indices: list[int], palette_size: int) -> list[int]:
     """Encode block indices into bit-packed longs (reverse of _decode_block_states).
 
     bits_per_entry = max(2, ceil(log2(palette_size)))
+
+    ⚠️ 2026-12-28 修复：原实现按 `64 // bits` 每 long 对齐（旧解码器的错误假设）。
+    Minecraft 1.16+ 的 BlockStates 是**跨 long 连续 bit 流**（_decode_block_states
+    已于 2026-08-14 按此修正）；夹具不一起改 → roundtrip 必然在第 12 个值起错位、
+    test_projection_info total_blocks 也只数到 9634。现按同一 bit 流编码。
     """
     import math
     bits = max(2, math.ceil(math.log2(max(palette_size, 1))))
-    entries_per_long = 64 // bits
     mask = (1 << bits) - 1
-
-    longs = []
-    for chunk_start in range(0, len(indices), entries_per_long):
-        chunk = indices[chunk_start:chunk_start + entries_per_long]
-        long_val = 0
-        for i, idx in enumerate(chunk):
-            long_val |= (idx & mask) << (i * bits)
-        # Handle sign for unsigned 64-bit
-        if long_val >= 2**63:
-            long_val -= 2**64
-        longs.append(long_val)
-    return longs
+    n = len(indices)
+    total_bits = n * bits
+    n_longs = (total_bits + 63) // 64
+    longs = [0] * n_longs
+    for i, idx in enumerate(indices):
+        v = int(idx) & mask
+        bit = i * bits
+        li = bit >> 6
+        off = bit & 63
+        longs[li] |= (v << off) & ((1 << 64) - 1)
+        if off + bits > 64 and li + 1 < n_longs:
+            longs[li + 1] |= v >> (64 - off)
+    out = []
+    for x in longs:
+        if x >= 2**63:
+            x -= 2**64
+        out.append(x)
+    return out
 
 
 def generate_synthetic_litematic(
