@@ -153,6 +153,7 @@ def init_db() -> None:
     from vmtools_next.data.models import (  # noqa: F401
         warehouse, auth, logistics, build, build_map_art, mcc_session, mcc_remote, plugin, monitor, player_tracking,
         lixiangxiang, scheduled_task, fashion, dispatch, community, container_debug, coop_room, mod_settings,
+        material_center,
     )
 
     Base.metadata.create_all(bind=engine)

@@ -66,6 +66,14 @@ from vmtools_next.data.models.coop_room import (  # noqa: F401
 )
 # Mod 设置多设备同步（R10）
 from vmtools_next.data.models.mod_settings import ModUserSettingsModel  # noqa: F401
+# 综合物资中心（ACE-C）：物流点/容器/库存流水/低库存规则/运输任务
+from vmtools_next.data.models.material_center import (  # noqa: F401
+    MaterialPointModel,
+    MaterialPointContainerModel,
+    StockMovementModel,
+    MaterialTransportRuleModel,
+    MaterialTransportJobModel,
+)
 
 __all__ = [
     # warehouse
@@ -115,4 +123,7 @@ __all__ = [
     "CoopRoomModel", "CoopRoomMemberModel", "CoopRoomZoneModel", "CoopRoomCompletedModel",
     # mod_settings（Mod 设置多设备同步）
     "ModUserSettingsModel",
+    # material_center（综合物资中心 ACE-C）
+    "MaterialPointModel", "MaterialPointContainerModel", "StockMovementModel",
+    "MaterialTransportRuleModel", "MaterialTransportJobModel",
 ]
