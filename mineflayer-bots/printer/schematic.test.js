@@ -4,7 +4,7 @@
  * 运行：node printer/schematic.test.js
  */
 const assert = require('assert');
-const { PrinterJob, normId, positionKey, isFallingBlockName, isSlabBlock, isStairBlock, isTrapdoorBlock, isFenceGateBlock, directionYaw, resolvePlacement } = require('./schematic');
+const { PrinterJob, normId, positionKey, isFallingBlockName, isSlabBlock, isStairBlock, isTrapdoorBlock, isFenceGateBlock, directionYaw, resolvePlacement, encodeAccuratePlacementV3 } = require('./schematic');
 
 const results = [];
 function t(name, fn) {
@@ -165,6 +165,40 @@ t('resolvePlacement 门类不误判为 trapdoor/fence_gate（保持旧行为）'
   assert.strictEqual(r.face, 'AUTO');
   assert.strictEqual(r.lookYaw, null);
   assert.strictEqual(r.experimental, true);
+});
+
+
+// ── 轻松放置协议 V3（Accurate Block Placement）编码 ──
+t('V3 楼梯 facing=east half=bottom shape=straight → protocolValue=26, cursorX=28.5', () => {
+  const v = encodeAccuratePlacementV3('minecraft:oak_stairs', { facing: 'east', half: 'bottom', shape: 'straight' });
+  assert.ok(v && v.eligible);
+  assert.strictEqual(v.protocolValue, 26);
+  assert.strictEqual(v.cursorX, 28.5);
+  assert.strictEqual(v.cursorXOffset, 28);
+});
+t('V3 观察者 facing=east 按 Direction 3D data value 位打包 → 10', () => {
+  const v = encodeAccuratePlacementV3('observer', { facing: 'east' });
+  assert.strictEqual(v.protocolValue, 10); // east=5, 5<<1
+  assert.strictEqual(v.cursorX, 12.5);
+});
+t('V3 中继器 delay=3 + facing=north → 位打包 36', () => {
+  const v = encodeAccuratePlacementV3('repeater', { facing: 'north', delay: '3' });
+  assert.strictEqual(v.protocolValue, 36); // north=2<<1 | 2<<4
+});
+t('V3 活板门 open=true 也编码（白名单 bool）→ 38', () => {
+  const v = encodeAccuratePlacementV3('oak_trapdoor', { facing: 'south', half: 'top', open: 'true' });
+  assert.strictEqual(v.protocolValue, 38);
+});
+t('V3 无状态 / 无属性 / 非法方向 → null 安全回退（不抛异常）', () => {
+  assert.strictEqual(encodeAccuratePlacementV3('stone', null), null);
+  assert.strictEqual(encodeAccuratePlacementV3('stone', {}), null);
+  assert.strictEqual(encodeAccuratePlacementV3(null, null), null);
+  assert.strictEqual(encodeAccuratePlacementV3('oak_stairs', { facing: 'diagonal' }), null);
+});
+t('V3 黑名单 waterlogged/powered 不参与位打包', () => {
+  const a = encodeAccuratePlacementV3('oak_stairs', { facing: 'east', half: 'bottom', shape: 'straight' });
+  const b = encodeAccuratePlacementV3('oak_stairs', { facing: 'east', half: 'bottom', shape: 'straight', waterlogged: 'true', powered: 'true' });
+  assert.strictEqual(a.protocolValue, b.protocolValue);
 });
 
 const failed = results.filter((x) => !x).length;
