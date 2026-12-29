@@ -45,6 +45,7 @@ fun FeatureHubScreen(
     onOpenMapArt: () -> Unit,
     onOpenTaskManage: () -> Unit = {},
     onOpenDispatch: () -> Unit = {},
+    onOpenMonitor: () -> Unit = {},
 ) {
     Column(
         Modifier
@@ -118,6 +119,17 @@ fun FeatureHubScreen(
             title = "调度中心",
             subtitle = "服务器维护状态探活 · Bot 排布 · 队列与 AFK",
             onClick = onOpenDispatch,
+        )
+
+        Spacer(Modifier.height(10.dp))
+        SectionTitle("服务器与运维", modifier = Modifier.padding(top = 4.dp, bottom = 4.dp))
+        FeatureEntryCard(
+            iconRes = R.drawable.ic_warning,
+            iconBg = VmColors.WarningBg,
+            iconFg = VmColors.Warning,
+            title = "系统监控",
+            subtitle = "CPU / 内存 / 磁盘 / 网络 · 进程资源 · 告警规则与事件",
+            onClick = onOpenMonitor,
         )
 
         Spacer(Modifier.height(14.dp))

@@ -139,6 +139,8 @@ fun ProfileScreen(
             ThinDivider()
             InfoRow("应用版本", "v${BuildConfig.VERSION_NAME}（build ${BuildConfig.VERSION_CODE}）")
             ThinDivider()
+            AppUpdateEntry(session = session, onUnauthorized = onUnauthorized)
+            ThinDivider()
             InfoRow("实时机制", "终端 1.5s · 扫描进度 0.5s 实时直读 · 页面 1.8s 版本驱动")
             ThinDivider()
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vmtools.app.R
 import com.vmtools.app.data.Session
+import com.vmtools.app.ui.screens.MonitorScreen
 import com.vmtools.app.ui.theme.VmColors
 
 /** 底部 4 Tab：主页 / 任务 / 管理 / 我的。 */
@@ -197,6 +198,7 @@ fun MainScreen(
                             tasksSection = 2
                             tab = MainTab.Tasks
                         },
+                        onOpenMonitor = { openOverlay("monitor", true, null) },
                     )
                     "projection" -> ProjectionBuildScreen(
                         session = session,
@@ -211,6 +213,11 @@ fun MainScreen(
                     "warehouse" -> WarehouseScreen(
                         session = session,
                         initialWarehouseId = overlayWarehouseId,
+                        onBack = { closeOverlay() },
+                        onUnauthorized = onUnauthorized,
+                    )
+                    "monitor" -> MonitorScreen(
+                        session = session,
                         onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
                     )
