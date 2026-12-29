@@ -50,6 +50,7 @@ from vmtools_next.api.routers.coop_room import router as coop_room_router
 from vmtools_next.api.routers.mod_settings import router as mod_settings_router
 # 综合物资中心（ACE-C）：/api/material-center
 from vmtools_next.api.routers.material_center import router as material_center_router
+from vmtools_next.api.routers.app_update import router as app_update_router
 # 2026-12-08 打印机（投影自动建造）控制面
 from vmtools_next.api.routers.printer import router as printer_router
 # 2026-12-16 投影建造 2.0（3D 多层 + blockstate）控制面
@@ -659,6 +660,7 @@ def create_app() -> FastAPI:
     app.include_router(mod_settings_router)
     # 综合物资中心（ACE-C）
     app.include_router(material_center_router)
+    app.include_router(app_update_router)
 
     # Static files (Web UI — will be populated in phase 6)
     static_dir = BASE_DIR.parent.parent / "static"
