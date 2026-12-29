@@ -48,6 +48,8 @@ from vmtools_next.api.routers.container_debug import router as container_debug_r
 from vmtools_next.api.routers.coop_room import router as coop_room_router
 # Mod 设置多设备同步（R10）：/api/mod/settings
 from vmtools_next.api.routers.mod_settings import router as mod_settings_router
+# 综合物资中心（ACE-C）：/api/material-center
+from vmtools_next.api.routers.material_center import router as material_center_router
 # 2026-12-08 打印机（投影自动建造）控制面
 from vmtools_next.api.routers.printer import router as printer_router
 # 2026-12-16 投影建造 2.0（3D 多层 + blockstate）控制面
@@ -655,6 +657,8 @@ def create_app() -> FastAPI:
         app.include_router(coop_room_router)
     # Mod 设置多设备同步（R10）
     app.include_router(mod_settings_router)
+    # 综合物资中心（ACE-C）
+    app.include_router(material_center_router)
 
     # Static files (Web UI — will be populated in phase 6)
     static_dir = BASE_DIR.parent.parent / "static"
