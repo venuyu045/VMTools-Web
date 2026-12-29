@@ -576,6 +576,21 @@ class ModSettingsConfig(BaseModel):
     max_depth: int = 8
 
 
+class AppUpdateConfig(BaseModel):
+    """APP 自更新检查（v0.9.0）元数据配置。
+
+    支持在 config.yaml 的 ``app_update:`` 段配置，也可被
+    ``VMT_APP_UPDATE_*`` 环境变量覆盖（见 api/routers/app_update.py）。
+    """
+
+    latest_version: str = ""
+    latest_version_code: int = 0
+    download_url: str = ""
+    sha256: str = ""
+    release_notes: str = ""
+    force: bool = False
+
+
 class AppConfig(BaseSettings):
     """Top-level application configuration."""
 
@@ -604,6 +619,7 @@ class AppConfig(BaseSettings):
     ping: PingSettings = Field(default_factory=PingSettings)
     coop_room: CoopRoomSettings = Field(default_factory=CoopRoomSettings)
     mod_settings: ModSettingsConfig = Field(default_factory=ModSettingsConfig)
+    app_update: AppUpdateConfig = Field(default_factory=AppUpdateConfig)
 
 
 # ── Loader ──────────────────────────────────────────────────────────────
