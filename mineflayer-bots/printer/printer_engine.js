@@ -23,7 +23,7 @@
  * 该作者：VMTools 打印机插件模块。全程 in-process，避免每格一次 WS 往返。
  */
 
-const { positionKey, normId, isFallingBlockName, isStairBlock, resolvePlacement } = require('./schematic');
+const { positionKey, normId, isFallingBlockName, isStairBlock, resolvePlacement, encodeAccuratePlacementV3 } = require('./schematic');
 
 // 安全 Vec3 构造：测试/无 node_modules 环境下优雅退化为普通 {x, y, z}，避免热路径反复 require('vec3')
 let _Vec3 = null;
@@ -139,6 +139,11 @@ const DEFAULT_OPTIONS = {
   stateMismatchMax: 4,
   // 是否用玩家朝向(yaw)控制楼梯等方块的朝向；关闭则 face=AUTO、朝向不保证（更快但准确率低，作对照用）
   controlFacing: true,
+  // 轻松放置协议 V3（Accurate Block Placement / Litemoretica，2026-12-29）：
+  //   true 时对楼梯/半砖/活板门/观察者/中继器/比较器/活塞等朝向类方块，把状态用 V3 位打包
+  //   成 cursorX 偏移传给 placeBlock（见 schematic.encodeAccuratePlacementV3）。
+  //   默认 false = 完全保持现有行为，可随时回退。
+  accuratePlacementV3: false,
   // 楼梯朝向策略：'none'（默认，保持旧行为）| 'stand'（站位策略：移到目标朝向的背面同高，
   // 再 lookAt 放置，使放置瞬间 yaw=目标朝向 → stairs facing 正确）。不改旧行为，需显式开启。
   stairFacingMode: 'none',
@@ -1544,11 +1549,26 @@ class PrinterEngine {
 
     // 高速档：非朝向类方块（无 lookYaw 且非楼梯）跳过逐块 lookAt，改由批前列队 look（见 _tickPipelined）
     const ignoreLook = !!this.opts.fastLook && (plan.lookYaw === null || plan.lookYaw === undefined) && !isStairBlock(t.block);
+    // 4.2) 轻松放置协议 V3（可选，默认 false）：把状态编码成 cursorX 偏移（Litemoretica V3 位打包）。
+    //      只在开关开且该方块有可编码属性时启用；encode 返回 null → 自动回退原行为。
+    let accurateV3 = null;
+    if (this.opts.accuratePlacementV3) {
+      try { accurateV3 = encodeAccuratePlacementV3(t.block, t.state); } catch (e) { accurateV3 = null; }
+    }
     for (let pass = 0; pass < passes; pass++) {
       // 安全限速：真实服按每秒包数节流（safeMode 关闭时不生效，跑高速档）
       await this._awaitPacketSlot();
+      const placeArgs = { x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook, place_in_air: !!this.opts.placeInAir, ref_self: (plan.passes === 2 && pass > 0) };
+      if (accurateV3 && accurateV3.eligible) {
+        // V3 的 cursorX 是「相对方块坐标」的绝对偏移（2.5 + protocolValue），不是原版 0~1 的光标位置；
+        // 上层 placeBlock 适配层把它写进 use_item_on 包的 cursorX 字段即可（不改原行为时默认不传）。
+        placeArgs.cursorX = accurateV3.cursorX;
+        placeArgs.cursorXOffset = accurateV3.cursorXOffset;
+        placeArgs.protocolValue = accurateV3.protocolValue;
+        placeArgs.accuratePlacementV3 = true;
+      }
       const res = this.io.placeBlock
-        ? await this.io.placeBlock({ x: t.x, y: t.y, z: t.z, face: plan.face, lookYaw: plan.lookYaw, lookPitch: plan.lookPitch, trust_down: !!this.opts.trustDown, force_look_ignore: ignoreLook, place_in_air: !!this.opts.placeInAir, ref_self: (plan.passes === 2 && pass > 0) })
+        ? await this.io.placeBlock(placeArgs)
         : { success: false, error: 'no placeBlock' };
       this._stats.packetsSent++;
 

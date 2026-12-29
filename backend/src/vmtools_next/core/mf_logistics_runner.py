@@ -100,31 +100,40 @@ class MfLogisticsRunner:
     # ── 状态推进 ──
 
     async def _set_state(self, state: str, progress: float, message: str = "") -> None:
-        """更新 current_state + 落库 + socket 推送。"""
+        """更新 current_state + 落库 + socket 推送。
+
+        2026-12-29 热路径审查：本函数是 async def，原实现直接在事件循环线程里
+        Session()/query()/commit() 同步 DB → 阻塞事件循环。现把落库段放进
+        asyncio.to_thread，并在 worker 线程内独立创建 Session（不跨线程共享）。
+        """
         self._current_state = state
         try:
             from vmtools_next.data.db import get_session_factory, sio
-            Session = get_session_factory()
-            db = Session()
-            try:
-                from vmtools_next.data.models.logistics import LogisticsTaskRunModel
-                r = db.query(LogisticsTaskRunModel).filter(
-                    LogisticsTaskRunModel.run_id == self.run_id).first()
-                if r:
-                    r.current_state = state
-                    r.progress = round(progress, 4)
-                    # ⚠️ 2026-10-20 审查修复（严重·暂停/停止被覆写）：
-                    #   原实现每次状态推进都无条件 `r.status = "running"`。
-                    #   于是用户在页面上点「暂停」（DB 写 paused）后，runner 几秒内
-                    #   就把 status 改回 running → 暂停形同虚设、按钮状态来回闪；
-                    #   点「停止」（DB 写 cancelled）后跑完本趟又被 _complete 覆盖。
-                    #   修复：只在当前状态**不是**终态/暂停态时才提升为 running。
-                    if r.status not in ("paused", "cancelled", "failed", "completed"):
-                        r.status = "running"
-                    r.error_message = self._error_message or None
-                    db.commit()
-            finally:
-                db.close()
+
+            def _persist_state_sync() -> None:
+                Session = get_session_factory()
+                db = Session()
+                try:
+                    from vmtools_next.data.models.logistics import LogisticsTaskRunModel
+                    r = db.query(LogisticsTaskRunModel).filter(
+                        LogisticsTaskRunModel.run_id == self.run_id).first()
+                    if r:
+                        r.current_state = state
+                        r.progress = round(progress, 4)
+                        # ⚠️ 2026-10-20 审查修复（严重·暂停/停止被覆写）：
+                        #   原实现每次状态推进都无条件 `r.status = "running"`。
+                        #   于是用户在页面上点「暂停」（DB 写 paused）后，runner 几秒内
+                        #   就把 status 改回 running → 暂停形同虚设、按钮状态来回闪；
+                        #   点「停止」（DB 写 cancelled）后跑完本趟又被 _complete 覆盖。
+                        #   修复：只在当前状态**不是**终态/暂停态时才提升为 running。
+                        if r.status not in ("paused", "cancelled", "failed", "completed"):
+                            r.status = "running"
+                        r.error_message = self._error_message or None
+                        db.commit()
+                finally:
+                    db.close()
+
+            await asyncio.to_thread(_persist_state_sync)
             await sio.emit("task_progress", {
                 "run_id": self.run_id,
                 "bot_id": self.bot_id,
@@ -136,6 +145,7 @@ class MfLogisticsRunner:
             })
         except Exception as e:
             logger.warning("[{}] state persist failed: {}", self.run_id[:8], e)
+
 
     async def _complete(self, status: str, message: str = "") -> None:
         """任务结束（completed/failed/cancelled）：落库终态 + socket 广播。"""

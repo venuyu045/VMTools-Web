@@ -247,23 +247,36 @@ async def mcc_terminal_input(sid, data):
     from vmtools_next.core.mcc_audit_log_service import MccAuditLogService
     audit = MccAuditLogService()
     user = await _user_from_session(sid)
-    db = get_session_factory()()
+
+    def _write_audit(success: bool, error_message: str | None = None) -> None:
+        """同步 DB 段：写 terminal.input 审计（2026-12-29 热路径修复）。
+
+        原实现在 async handler 里直接 get_session_factory()() + commit（同步阻塞
+        事件循环）。现放到 asyncio.to_thread，Session 在 worker 线程内独立创建。
+        """
+        db = get_session_factory()()
+        try:
+            audit.log(db, user=user, action="terminal.input", resource_type="terminal",
+                      instance_id=instance_id, success=success,
+                      error_message=error_message)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     try:
         manager = await _terminal_manager_for(instance_id)
         if not manager:
             await sio.emit("mcc_terminal_error", {"instance_id": instance_id, "message": "Process manager not initialized"}, to=sid)
             return
         await manager.write_stdin(instance_id, input_text, append_newline=append_newline, source_sid=sid)
-        audit.log(db, user=user, action="terminal.input", resource_type="terminal", instance_id=instance_id)
-        db.commit()
+        await asyncio.to_thread(_write_audit, True)
     except Exception as e:
-        db.rollback()
         logger.error("MCC terminal input error: {}", e)
-        audit.log(db, user=user, action="terminal.input", resource_type="terminal", instance_id=instance_id, success=False, error_message=str(e))
-        db.commit()
+        await asyncio.to_thread(_write_audit, False, str(e))
         await sio.emit("mcc_terminal_error", {"instance_id": instance_id, "message": str(e)}, to=sid)
-    finally:
-        db.close()
 
 
 @sio.on("mcc_terminal_resize")
