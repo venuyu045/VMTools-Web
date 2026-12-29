@@ -404,40 +404,48 @@ def _run_lightweight_migrations(engine) -> None:
                         wg_cols = {row[1]: row for row in wg_rows}
                         org_notnull = int(wg_cols.get("organization_id")[3] or 0) if "organization_id" in wg_cols else 0
                         if org_notnull or "sort_order" not in wg_cols or "description" not in wg_cols:
-                            _sp = conn.begin_nested()
+                            fk_row = conn.execute(text("PRAGMA foreign_keys")).fetchone()
+                            fk_was_on = bool(fk_row[0]) if fk_row else False
+                            if fk_was_on:
+                                conn.execute(text("PRAGMA foreign_keys = OFF"))
                             try:
-                                conn.execute(text("DROP TABLE IF EXISTS warehouse_groups__new"))
-                                conn.execute(text(
-                                    "CREATE TABLE warehouse_groups__new ("
-                                    " id VARCHAR NOT NULL,"
-                                    " name VARCHAR NOT NULL,"
-                                    " organization_id VARCHAR,"
-                                    " created_at DATETIME,"
-                                    " sort_order INTEGER NOT NULL DEFAULT 0,"
-                                    " description TEXT,"
-                                    " PRIMARY KEY (id),"
-                                    " FOREIGN KEY(organization_id) REFERENCES organizations (id)"
-                                    ")"
-                                ))
-                                _sort_expr = "COALESCE(sort_order, 0)" if "sort_order" in wg_cols else "0"
-                                _desc_expr = "description" if "description" in wg_cols else "NULL"
-                                _created_expr = "created_at" if "created_at" in wg_cols else "NULL"
-                                conn.execute(text(
-                                    "INSERT INTO warehouse_groups__new "
-                                    "(id, name, organization_id, created_at, sort_order, description) "
-                                    f"SELECT id, name, organization_id, {_created_expr}, {_sort_expr}, {_desc_expr} "
-                                    "FROM warehouse_groups"
-                                ))
-                                conn.execute(text("DROP TABLE warehouse_groups"))
-                                conn.execute(text("ALTER TABLE warehouse_groups__new RENAME TO warehouse_groups"))
-                                conn.execute(text(
-                                    "CREATE INDEX IF NOT EXISTS ix_warehouse_groups_organization_id "
-                                    "ON warehouse_groups (organization_id)"
-                                ))
-                                _sp.commit()
-                            except Exception:
-                                _sp.rollback()
-                                raise
+                                _sp = conn.begin_nested()
+                                try:
+                                    conn.execute(text("DROP TABLE IF EXISTS warehouse_groups__new"))
+                                    conn.execute(text(
+                                        "CREATE TABLE warehouse_groups__new ("
+                                        " id VARCHAR NOT NULL,"
+                                        " name VARCHAR NOT NULL,"
+                                        " organization_id VARCHAR,"
+                                        " created_at DATETIME,"
+                                        " sort_order INTEGER NOT NULL DEFAULT 0,"
+                                        " description TEXT,"
+                                        " PRIMARY KEY (id),"
+                                        " FOREIGN KEY(organization_id) REFERENCES organizations (id)"
+                                        ")"
+                                    ))
+                                    _sort_expr = "COALESCE(sort_order, 0)" if "sort_order" in wg_cols else "0"
+                                    _desc_expr = "description" if "description" in wg_cols else "NULL"
+                                    _created_expr = "created_at" if "created_at" in wg_cols else "NULL"
+                                    conn.execute(text(
+                                        "INSERT INTO warehouse_groups__new "
+                                        "(id, name, organization_id, created_at, sort_order, description) "
+                                        f"SELECT id, name, organization_id, {_created_expr}, {_sort_expr}, {_desc_expr} "
+                                        "FROM warehouse_groups"
+                                    ))
+                                    conn.execute(text("DROP TABLE warehouse_groups"))
+                                    conn.execute(text("ALTER TABLE warehouse_groups__new RENAME TO warehouse_groups"))
+                                    conn.execute(text(
+                                        "CREATE INDEX IF NOT EXISTS ix_warehouse_groups_organization_id "
+                                        "ON warehouse_groups (organization_id)"
+                                    ))
+                                    _sp.commit()
+                                except Exception:
+                                    _sp.rollback()
+                                    raise
+                            finally:
+                                if fk_was_on:
+                                    conn.execute(text("PRAGMA foreign_keys = ON"))
                 except Exception as _e:
                     logger.warning("warehouse_groups nullable migration check: {}", _e)
 

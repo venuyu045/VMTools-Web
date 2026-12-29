@@ -322,9 +322,11 @@ async def lifespan(app: FastAPI):
 
     # 7.6 任务调度器（地图画自动排队执行，2026-08-12 实施计划阶段 2）
     from vmtools_next.core.task_scheduler import TaskScheduler, set_task_scheduler, get_task_scheduler
+    _dq_cfg = bool(getattr(config.mineflayer, "dispatch_queue_enabled", False))
     set_task_scheduler(TaskScheduler(
         max_concurrent_build=getattr(config.mineflayer, "task_max_concurrent_build", 1),
         poll_interval=getattr(config.mineflayer, "task_poll_interval", 2.0),
+        dispatch_queue_enabled=True if _dq_cfg else None,
     ))
     await get_task_scheduler().start()
     logger.info("Task Scheduler started")

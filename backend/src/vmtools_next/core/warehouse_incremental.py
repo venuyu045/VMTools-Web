@@ -92,12 +92,12 @@ def sanitize_reported_items(items: Iterable[dict]) -> dict[str, tuple[str, int]]
     """Aggregate & sanitize reported container items into ``{item_id: (display_name, count)}``."""
     agg: dict[str, tuple[str, int]] = {}
     for entry in items:
-        if len(agg) >= _MAX_ITEMS_PER_CONTAINER and entry.get("item_id") not in agg:
-            break
         raw_id = str(entry.get("item_id") or "")
         item_id = normalize_item_id(raw_id)
         if not item_id:
             continue
+        if len(agg) >= _MAX_ITEMS_PER_CONTAINER and item_id not in agg:
+            break
         try:
             count = int(entry.get("count") or 0)
         except (TypeError, ValueError):

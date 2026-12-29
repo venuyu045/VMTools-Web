@@ -284,6 +284,9 @@ class MineflayerConfig(BaseModel):
     dispatch_probe_login_wait_s: float = 20.0
     # 探测 Bot 未连接时是否尝试拉起其实例做真实登录验证（默认 True）
     dispatch_probe_auto_spawn: bool = True
+    # 调度队列 dispatch_task_queue 消费开关（默认关闭，不影响现行 pending 派发语义）
+    # 可通过 config.yaml 或环境变量 VMT_MINEFLAYER__DISPATCH_QUEUE_ENABLED / VMT_DISPATCH_QUEUE_ENABLED 开启
+    dispatch_queue_enabled: bool = False
 
 
 class MonitorConfig(BaseModel):
