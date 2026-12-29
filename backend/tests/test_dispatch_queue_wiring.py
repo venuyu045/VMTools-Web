@@ -124,7 +124,7 @@ def test_sync_dispatch_queue_marks_terminal_tasks_done(isolated_db):
     try:
         t0 = datetime.now(timezone.utc)
         _make_map_art_task(db, "ma_done", t0, status="completed")
-        db.add(LogisticsTaskRunModel(run_id="lg_fail", bot_id="bot-l", status="failed"))
+        db.add(LogisticsTaskRunModel(run_id="lg_fail", template_id="tpl-1", bot_id="bot-l", status="failed"))
         db.add(ScanQueueModel(queue_id="sc_done", warehouse_id="wh1", bot_id="bot-s", status="completed"))
         db.add_all([
             DispatchTaskQueue(bot_id="bot-m", task_type="map_art", task_id="ma_done", status="running"),
