@@ -290,21 +290,3 @@ export const coopRoomsApi = {
     return client.delete(`/coop-rooms/${roomId}`)
   },
 }
-
-// ── Mod 设置多设备同步 API（对接 /api/mod/settings）──
-export interface ModSettingsPayload {
-  schemaVersion: number
-  version: number
-  settings: Record<string, any>
-  updatedAt?: string | null
-  updatedByMcUuid?: string
-}
-
-export const modSettingsApi = {
-  get() {
-    return client.get<ModSettingsPayload>('/mod/settings')
-  },
-  put(data: { baseVersion: number; schemaVersion: number; settings: Record<string, any> }) {
-    return client.put<ModSettingsPayload>('/mod/settings', data)
-  },
-}

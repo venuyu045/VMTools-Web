@@ -92,7 +92,6 @@ const routes = [
       { path: 'material-center', name: 'MaterialCenter', component: () => import('@/views/MaterialCenterView.vue'), meta: { title: '物资中心', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 合作房间与 Mod 设置同步（已绑定 MC 身份的登录用户可管理自己房间与云端设置）
       { path: 'coop-rooms', name: 'CoopRooms', component: () => import('@/views/CoopRoomsView.vue'), meta: { title: '合作房间', roles: ALL_LOGGED_IN } },
-      { path: 'mod-settings', name: 'ModSettings', component: () => import('@/views/ModSettingsView.vue'), meta: { title: 'Mod 设置同步', roles: ALL_LOGGED_IN } },
       { path: 'map-art/:taskId', name: 'MapArtBuild', component: () => import('@/views/MapArtBuildView.vue'), meta: { title: '地图画建造', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'map-art-tasks', name: 'MapArtTasks', component: () => import('@/views/MapArtTaskList.vue'), meta: { title: '地图画任务', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 投影建造 2.0（2026-12-16）：独立投影建造新页面

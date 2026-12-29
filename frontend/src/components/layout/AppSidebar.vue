@@ -237,7 +237,6 @@ const navGroups: NavGroup[] = [
       { path: '/mango-links', label: '芒果链接', minRole: 1 },
       { path: '/mods', label: '我的 Mod', minRole: 1 },
       { path: '/coop-rooms', label: '合作房间', minRole: 1, guestHidden: true },
-      { path: '/mod-settings', label: 'Mod 设置同步', minRole: 1, guestHidden: true },
     ],
   },
   {

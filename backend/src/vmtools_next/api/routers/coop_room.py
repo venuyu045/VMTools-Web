@@ -39,12 +39,13 @@ from typing import Literal, Optional
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from vmtools_next.api.deps import get_db
+from vmtools_next.api.deps import get_current_user, get_db, security as _web_bearer
 from vmtools_next.api.routers.ping import PingPrincipal, get_ping_principal
 from vmtools_next.core.coop_room_access import (
     ACCOUNT_NOT_LINKED_MESSAGE,
@@ -118,10 +119,46 @@ class CoopActor:
 
 
 def get_coop_actor(
-    principal: PingPrincipal = Depends(get_ping_principal),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_web_bearer),
     db: Session = Depends(get_db),
 ) -> CoopActor:
-    """把 token 的 mc_uuid 解析成绑定网站账号；未绑定一律 403 account_not_linked。"""
+    """双通道解析操作者身份：
+
+    1) Mod 客户端 PingAuth / Fashion Bearer token（保持原逻辑不变）；
+    2) 网站登录 JWT（避免网页端打开「合作房间」因只认 Mod token 返回 401 掉登录）。
+
+    两种通道均强制要求已绑定 ``fashion_identity``（``mc_uuid <-> user_id``），
+    未绑定一律返回 403 ``account_not_linked``，绝不放行未绑定账号或无效 token。
+    """
+    if not credentials or not (credentials.credentials or "").strip():
+        raise _error("missing_token", "请先登录后再使用合作房间", 401)
+
+    # 通道 1：优先按 Mod 的 Ping/Fashion token 校验
+    try:
+        principal = get_ping_principal(credentials)
+    except HTTPException as ping_exc:
+        if ping_exc.status_code != 401:
+            raise
+        # 通道 2：回退按网站登录 JWT 校验（无效/过期仍严格抛 401）
+        user = get_current_user(credentials=credentials, db=db)
+        user_id = str(user.id)
+        row = db.scalars(
+            select(FashionIdentityModel)
+            .where(FashionIdentityModel.user_id == user_id)
+            .order_by(FashionIdentityModel.mc_uuid.asc())
+        ).first()
+        if row is None:
+            raise _error(
+                "account_not_linked",
+                "当前网站账号尚未绑定 Minecraft 身份，请先绑定后再使用合作房间",
+                403,
+            )
+        return CoopActor(
+            user_id=user_id,
+            mc_uuid=str(row.mc_uuid or ""),
+            mc_name=str(getattr(row, "mc_name", "") or ""),
+        )
+
     row = db.scalars(
         select(FashionIdentityModel).where(FashionIdentityModel.mc_uuid == principal.mc_uuid)
     ).first()
