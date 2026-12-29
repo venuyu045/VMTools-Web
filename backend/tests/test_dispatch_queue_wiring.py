@@ -46,6 +46,7 @@ def _make_map_art_task(db, task_id: str, created_at: datetime, status: str = "pe
     task = MapArtTask(
         task_id=task_id,
         name=f"task-{task_id}",
+        projection_file_path=f"/tmp/{task_id}.litematic",
         status=status,
         created_at=created_at,
     )
