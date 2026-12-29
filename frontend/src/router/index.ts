@@ -88,6 +88,11 @@ const routes = [
     { path: 'mf-instances/:id/files', name: 'MfFiles', component: () => import('@/views/MccFileManagerView.vue'), meta: { title: 'MF 文件', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'warehouses', name: 'Warehouses', component: () => import('@/views/WarehouseListView.vue'), meta: { title: '仓库管理', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'warehouses/:id', name: 'WarehouseDetail', component: () => import('@/views/WarehouseDetailView.vue'), meta: { title: '仓库详情', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
+      // 综合物资中心（2026-12-29）：生产/物流点/运输/台账对账（不含自动合成）
+      { path: 'material-center', name: 'MaterialCenter', component: () => import('@/views/MaterialCenterView.vue'), meta: { title: '物资中心', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
+      // 合作房间与 Mod 设置同步（已绑定 MC 身份的登录用户可管理自己房间与云端设置）
+      { path: 'coop-rooms', name: 'CoopRooms', component: () => import('@/views/CoopRoomsView.vue'), meta: { title: '合作房间', roles: ALL_LOGGED_IN } },
+      { path: 'mod-settings', name: 'ModSettings', component: () => import('@/views/ModSettingsView.vue'), meta: { title: 'Mod 设置同步', roles: ALL_LOGGED_IN } },
       { path: 'map-art/:taskId', name: 'MapArtBuild', component: () => import('@/views/MapArtBuildView.vue'), meta: { title: '地图画建造', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'map-art-tasks', name: 'MapArtTasks', component: () => import('@/views/MapArtTaskList.vue'), meta: { title: '地图画任务', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 投影建造 2.0（2026-12-16）：独立投影建造新页面
