@@ -263,9 +263,18 @@ class MineflayerProcessManager:
                 finally:
                     db2.close()
 
-            # 构建启动命令
+            # 加载独立挂机/低内存配置（backend/config/afk.yaml，支持按 mtime 热重载）
+            from vmtools_next.core.afk_config import resolve_bot_runtime_config
+            rt_args = resolve_bot_runtime_config(
+                instance_id=instance.instance_id,
+                slug=instance.slug or "",
+                bot_id=instance.bot_id or "",
+            )
+
+            # 构建启动命令（先挂 V8 内存参数，再跟 bot_main.js 与业务参数）
             cmd = [
                 self._node_path,
+                *rt_args.node_flags,
                 self._script_path,
                 "--ws-port", str(ws_port),
                 "--mc-host", self._get_mc_host(instance),
@@ -275,7 +284,12 @@ class MineflayerProcessManager:
                 # MC 26.3（协议 777）；实例未显式填写 mc_version 时兜底用 26.3。
                 # （旧实例若仍写 26.1/26.2，经 Velocity Via 也能连，不必强改）
                 "--version", instance.mc_version or "26.3",
+                *rt_args.bot_args,
             ]
+            logger.info(
+                "Mineflayer runtime profile for %s: profile=%s node_flags=%s",
+                instance.slug or instance_id[:8], rt_args.profile_name, rt_args.node_flags,
+            )
 
             # 3D 查看器参数（viewer_port>0 才启用）
             if viewer_port > 0:
@@ -296,8 +310,11 @@ class MineflayerProcessManager:
                 cmd += ["--auth", "yggdrasil"]
 
                 # yggdrasil 登录使用账号的 username（邮箱），不是游戏内名字
-                if account_profile and account_profile.username:
-                    cmd[9] = account_profile.username  # 替换 --username 的值
+                # 修复历史硬编码 cmd[9]（插入 V8 参数后下标会偏移，改为动态定位 --username）
+                if account_profile and account_profile.username and "--username" in cmd:
+                    _u_idx = cmd.index("--username")
+                    if _u_idx + 1 < len(cmd):
+                        cmd[_u_idx + 1] = account_profile.username
 
                 # 从账号配置获取 auth server URL
                 auth_url = account_profile.auth_server_url if account_profile else ""
@@ -506,8 +523,15 @@ class MineflayerProcessManager:
                         MccInstanceModel.instance_id == instance_id,
                     ).first()
                     bot_id = inst.bot_id if inst else None
+                    mc_username = inst.mc_username if inst else None
                 finally:
                     db.close()
+                if mc_username:
+                    try:
+                        from vmtools_next.core.bluemap_monitor import unregister_bot_player
+                        unregister_bot_player(mc_username)
+                    except Exception:
+                        pass
                 if bot_id:
                     from vmtools_next.main import get_pool_for_engine
                     pool = get_pool_for_engine("mineflayer")

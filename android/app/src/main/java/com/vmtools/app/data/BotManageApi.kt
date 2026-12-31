@@ -333,6 +333,25 @@ object BotManageApi {
     fun interactBed(baseUrl: String, token: String, botId: String): ApiResult<JSONObject> =
         ApiClient.request("POST", baseUrl, "/api/mcc-bots/${enc(botId)}/sleep/interact-bed", JSONObject(), token)
 
+    /* ───────────────────────── 运行模式（普通 / 挂机 / 超级挂机，不影响登录账号） ───────────────────────── */
+
+    fun getRuntimeProfile(baseUrl: String, token: String, instanceId: String): ApiResult<JSONObject> =
+        ApiClient.request("GET", baseUrl, "/api/mcc/instances/${enc(instanceId)}/runtime-profile", null, token)
+
+    fun setRuntimeProfile(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        profile: String,
+        restart: Boolean,
+    ): ApiResult<JSONObject> = ApiClient.request(
+        "PUT",
+        baseUrl,
+        "/api/mcc/instances/${enc(instanceId)}/runtime-profile",
+        JSONObject().put("profile", profile).put("restart", restart),
+        token,
+    )
+
     /* ───────────────────────── 插件（per-bot 开关） ───────────────────────── */
 
     fun botPluginStatus(baseUrl: String, token: String, botId: String): ApiResult<JSONObject> =

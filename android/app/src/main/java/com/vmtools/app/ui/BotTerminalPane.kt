@@ -105,6 +105,16 @@ private val TermMuted = Color(0xFF8A877D)
 private val TermRed = Color(0xFFE0665A)
 private val TermCyan = Color(0xFF75FFFF)
 private val TermYellow = Color(0xFFC9A05C)
+private val REPLACEMENT_RUN_RE = Regex("\\uFFFD{3,}")
+
+/**
+ * 折叠终端展示层中连续出现 >=3 个的 Unicode 替换字符（），避免历史日志或服务端
+ * 已损毁字节刷屏；原始后端日志数据保持不变。
+ */
+internal fun foldReplacementChars(text: String): String {
+    if (!text.contains('\uFFFD')) return text
+    return REPLACEMENT_RUN_RE.replace(text) { m -> "[?×${m.value.length}]" }
+}
 
 private val ANSI16 = listOf(
     Color(0xFF141413), Color(0xFFE0665A), Color(0xFF7FB08A), Color(0xFFC9A05C),
@@ -638,24 +648,38 @@ private fun BotTerminalPaneBody(
     }
 }
 
+private val CHAT_BOT_PREFIX_REGEX = Regex("""^\[chat]\[[^]]+]\s*""")
+
+/** 剥离历史或 Swarm 模式留下的 `[chat][bot-id] ` 路由前缀，避免误以为非 Bot 消息是 Bot 发送。 */
+private fun cleanTerminalContent(content: String): String =
+    content.replaceFirst(CHAT_BOT_PREFIX_REGEX, "")
+
 @Composable
 private fun TerminalLineRow(d: TerminalDisplayLine, fontSize: Float, query: String) {
     val annotated = remember(d.content, d.stream, d.createdAt, d.localEcho, query) {
+        val streamLower = d.stream.lowercase()
+        val isStdout = streamLower == "stdout" || streamLower.isBlank()
+        val cleanContent = if (d.localEcho) d.content else cleanTerminalContent(d.content)
         val base = buildAnnotatedString {
             withStyle(SpanStyle(color = TermMuted)) {
                 append("[")
                 append(if (d.localEcho) "刚刚" else formatClockTime(d.createdAt))
                 append("] ")
             }
-            withStyle(SpanStyle(color = streamColor(d.stream))) {
-                append("[")
-                append(d.stream.ifBlank { "-" })
-                append("] ")
+            // 仅保留 stderr / stdin / system 等非 stdout 标签，隐藏冗余 [stdout] 节省手机端行宽
+            if (!isStdout) {
+                withStyle(SpanStyle(color = streamColor(d.stream))) {
+                    append("[")
+                    append(d.stream)
+                    append("] ")
+                }
             }
             if (d.localEcho) {
-                withStyle(SpanStyle(color = TermCyan)) { append(d.content) }
+                withStyle(SpanStyle(color = TermCyan)) { append(cleanContent) }
             } else {
-                append(buildTerminalAnnotatedString(d.content, streamColor(d.stream)))
+                // stdout 正文默认使用亮前景色，避免无颜色码的群聊/系统消息发灰难读
+                val bodyFg = if (isStdout) TermFg else streamColor(d.stream)
+                append(buildTerminalAnnotatedString(cleanContent, bodyFg))
             }
         }
         highlightQuery(base, query)
@@ -692,6 +716,7 @@ private fun highlightQuery(base: AnnotatedString, query: String): AnnotatedStrin
 }
 
 private fun buildTerminalAnnotatedString(text: String, defaultFg: Color = TermFg): AnnotatedString {
+    val safeText = foldReplacementChars(text)
     val out = AnnotatedString.Builder()
     var style = TermStyle()
     val chunk = StringBuilder()
@@ -715,24 +740,24 @@ private fun buildTerminalAnnotatedString(text: String, defaultFg: Color = TermFg
     }
 
     var i = 0
-    while (i < text.length) {
-        val c = text[i]
-        if (c == '\u00A7' && i + 1 < text.length) {
+    while (i < safeText.length) {
+        val c = safeText[i]
+        if (c == '\u00A7' && i + 1 < safeText.length) {
             flush()
-            style = applyMcFormat(style, text[i + 1])
+            style = applyMcFormat(style, safeText[i + 1])
             i += 2
             continue
         }
-        if (c == '\u001B' && i + 1 < text.length && text[i + 1] == '[') {
+        if (c == '\u001B' && i + 1 < safeText.length && safeText[i + 1] == '[') {
             var j = i + 2
-            while (j < text.length && text[j] !in '@'..'~') j++
-            if (j < text.length) {
+            while (j < safeText.length && safeText[j] !in '@'..'~') j++
+            if (j < safeText.length) {
                 flush()
-                if (text[j] == 'm') style = applyAnsiSgr(style, text.substring(i + 2, j))
+                if (safeText[j] == 'm') style = applyAnsiSgr(style, safeText.substring(i + 2, j))
                 i = j + 1
                 continue
             }
-            i = text.length
+            i = safeText.length
             continue
         }
         chunk.append(c)

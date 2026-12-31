@@ -89,10 +89,10 @@ fun BotDetailScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    val tabTitles = if (subTab == 0) {
-        listOf("终端", "概览", "账号", "文件", "背包", "攻击", "功能", "插件")
-    } else {
-        listOf("终端", "概览", "账号", "文件", "背包")
+    val tabTitles = when (subTab) {
+        0 -> listOf("终端", "概览", "账号", "文件", "背包", "攻击", "功能", "插件")
+        2 -> listOf("终端", "概览", "账号", "功能")
+        else -> listOf("终端", "概览", "账号", "文件", "背包")
     }
     var activeTab by remember(instanceId, initialTab) {
         mutableStateOf(initialTab.coerceIn(0, tabTitles.lastIndex))
@@ -109,8 +109,11 @@ fun BotDetailScreen(
     LaunchedEffect(instanceId, reload) {
         if (state !is UiState.Success) state = UiState.Loading
         val r = withContext(Dispatchers.IO) {
-            if (subTab == 0) ApiClient.mfBotDetail(session.baseUrl, session.token, instanceId)
-            else ApiClient.mccInstanceDetail(session.baseUrl, session.token, instanceId)
+            when (subTab) {
+                0 -> ApiClient.mfBotDetail(session.baseUrl, session.token, instanceId)
+                2 -> ApiClient.rustBotDetail(session.baseUrl, session.token, instanceId)
+                else -> ApiClient.mccInstanceDetail(session.baseUrl, session.token, instanceId)
+            }
         }
         when (r) {
             is ApiResult.Ok -> {
@@ -443,7 +446,11 @@ fun BotDetailScreen(
                                     onOpenTask = onOpenTask,
                                 )
                                 2 -> BotAccountTab(session = session, item = item, onUnauthorized = onUnauthorized)
-                                3 -> BotFilesTab(session = session, item = item, onUnauthorized = onUnauthorized)
+                                3 -> if (subTab == 2) {
+                                    BotFeatureTab(session = session, item = item, onUnauthorized = onUnauthorized)
+                                } else {
+                                    BotFilesTab(session = session, item = item, onUnauthorized = onUnauthorized)
+                                }
                                 4 -> BotInventoryTab(session = session, item = item, onUnauthorized = onUnauthorized)
                                 5 -> if (subTab == 0) BotCombatTab(session = session, item = item, onUnauthorized = onUnauthorized)
                                 6 -> if (subTab == 0) BotFeatureTab(session = session, item = item, onUnauthorized = onUnauthorized)

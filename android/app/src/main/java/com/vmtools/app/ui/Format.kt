@@ -258,6 +258,7 @@ fun binaryModeLabel(raw: String): String = when (raw.trim().lowercase()) {
 fun botEngineLabel(raw: String): String = when (raw.trim().lowercase()) {
     "mineflayer", "mf" -> "Mineflayer"
     "mcc" -> "MCC"
+    "rust_afk", "rust" -> "Rust 挂机"
     "" -> "未知引擎"
     else -> raw
 }

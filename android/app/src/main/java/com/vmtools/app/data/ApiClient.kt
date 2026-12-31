@@ -249,6 +249,43 @@ object ApiClient {
     fun mccInstances(baseUrl: String, token: String): ApiResult<MfBotsResponse> =
         mapResult(request("GET", baseUrl, "/api/app/mcc-instances", token = token), ::parseMfBots)
 
+    fun rustBots(baseUrl: String, token: String): ApiResult<MfBotsResponse> =
+        mapResult(request("GET", baseUrl, "/api/app/rust-bots", token = token), ::parseMfBots)
+
+    /**
+     * 全功能 Bot 聚合（`mineflayer` + `rust_afk`），供地图画/投影/仓库/自动交易/任务/调度统一选择。
+     * 若后端尚未升级无 `/api/app/full-bots`（404），自动回退并发拉取 `mf-bots` + `rust-bots` 并在本地合并去重。
+     */
+    fun fullBots(baseUrl: String, token: String): ApiResult<MfBotsResponse> {
+        val unified = mapResult(request("GET", baseUrl, "/api/app/full-bots", token = token), ::parseMfBots)
+        if (unified is ApiResult.Ok) return unified
+        if (unified is ApiResult.Err && unified.code != 404) return unified
+
+        val mf = mfBots(baseUrl, token)
+        val rust = rustBots(baseUrl, token)
+        val items = linkedMapOf<String, MfBotItem>()
+        if (mf is ApiResult.Ok) {
+            mf.data.items.forEach { items[it.instanceId.ifBlank { it.botId }] = it }
+        }
+        if (rust is ApiResult.Ok) {
+            rust.data.items.forEach { items[it.instanceId.ifBlank { it.botId }] = it }
+        }
+        if (items.isNotEmpty()) {
+            val merged = items.values.toList()
+            val summary = MfBotSummary(
+                total = merged.size,
+                online = merged.count { it.online },
+                offline = merged.count { !it.online && it.status != "error" && it.status != "crashed" },
+                error = merged.count { it.status == "error" || it.status == "crashed" },
+            )
+            return ApiResult.Ok(MfBotsResponse(summary = summary, items = merged))
+        }
+        return if (mf is ApiResult.Err) mf else rust
+    }
+
+    fun runningBots(baseUrl: String, token: String): ApiResult<MfBotsResponse> =
+        mapResult(request("GET", baseUrl, "/api/app/running-bots", token = token), ::parseMfBots)
+
     fun mapArtTasks(baseUrl: String, token: String): ApiResult<MapArtTasksResponse> =
         mapResult(request("GET", baseUrl, "/api/app/map-art/tasks", token = token), ::parseMapArtTasks)
 
@@ -344,6 +381,12 @@ object ApiClient {
     fun mccInstanceDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
         mapResult(
             request("GET", baseUrl, "/api/app/mcc-instances/${encPath(instanceId)}", token = token),
+            ::parseMfBotItem,
+        )
+
+    fun rustBotDetail(baseUrl: String, token: String, instanceId: String): ApiResult<MfBotItem> =
+        mapResult(
+            request("GET", baseUrl, "/api/app/rust-bots/${encPath(instanceId)}", token = token),
             ::parseMfBotItem,
         )
 

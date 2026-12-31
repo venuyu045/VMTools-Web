@@ -65,7 +65,7 @@
             />
           </div>
         </div>
-        <el-empty v-if="!botRows.length" :image-size="60" description="暂无 mineflayer bot（需先在 MF 管理页创建实例）" />
+        <el-empty v-if="!botRows.length" :image-size="60" description="暂无可用 Bot（需先在 MF 或 Rust 管理页创建实例）" />
       </div>
     </section>
 

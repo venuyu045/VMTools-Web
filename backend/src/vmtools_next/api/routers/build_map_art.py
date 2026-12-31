@@ -179,29 +179,34 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     #   API 手动启动 / TaskScheduler 队列 / 定时任务三路共用本函数 → 完全同源。
     build_mode = resolve_build_mode(task)
 
-    # 地图画建造仅支持 mineflayer 引擎：所有 bot 必须为 MF，且只从 mineflayer pool 取 client
+    # 地图画建造支持 mineflayer / rust_afk 全功能引擎
     from vmtools_next.main import get_pool_for_engine
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     bot_mcps = {}
     assignments = db.query(MapArtBotAssignment).filter(
         MapArtBotAssignment.task_id == task_id
     ).all()
     for ba in assignments:
         engine = resolve_bot_engine(ba.bot_id, db)
-        if engine != "mineflayer":
-            return False, f"地图画建造仅支持 Mineflayer Bot：{ba.bot_id} 的引擎为 {engine}"
+        if not is_full_feature_engine(engine):
+            return False, f"地图画建造仅支持 Mineflayer / Rust Bot：{ba.bot_id} 的引擎为 {engine}"
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
         err = ensure_available_for_work(db, ba.bot_id, "地图画")
         if err:
             return False, err
-        pool = get_pool_for_engine("mineflayer")
+        pool = get_pool_for_engine(engine)
         client = pool.get_client(ba.bot_id) if pool else None
         if client:
+            if engine == "rust_afk" and hasattr(client, "_send_request"):
+                try:
+                    await client._send_request("enable_world", {"enabled": True}, timeout=5.0)
+                except Exception as _ew_exc:
+                    logger.warning("[%s] rust_afk %s enable_world 失败: %s", task_id, ba.bot_id, _ew_exc)
             bot_mcps[ba.bot_id] = (ba.bot_name or ba.bot_id, client)
 
     if not bot_mcps:
-        return False, "没有可用的 Mineflayer Bot（未连接）"
+        return False, "没有可用的 Mineflayer / Rust Bot（未连接）"
 
     # ── 方案B：打印机引擎承接（build_mode="printer"）──
     if build_mode == "printer":
@@ -630,13 +635,13 @@ async def create_task(
         logger.warning("[map-art] printer 模式仅支持单 Bot，忽略其余 %d 个：%s",
                        len(data.bot_ids) - 1, data.bot_ids[1:])
         data.bot_ids = data.bot_ids[:1]
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     for bid in data.bot_ids:
         engine = resolve_bot_engine(bid, db)
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             raise HTTPException(
                 status_code=400,
-                detail=f"地图画建造仅支持 Mineflayer Bot：{bid} 的引擎为 {engine}",
+                detail=f"地图画建造仅支持 Mineflayer / Rust Bot：{bid} 的引擎为 {engine}",
             )
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
@@ -1385,14 +1390,14 @@ async def manage_task_bot(
     # 方案B：运行中的 printer 协调器不支持动态热增删；非运行状态允许自由调整 Bot 列表（切换单 bot 或配置多 bot strip_sweep）
     if resolve_build_mode(task) == "printer" and coordinator is not None:
         raise HTTPException(status_code=400, detail="运行中的 printer 任务不支持增删 Bot，请先停止后再调整")
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     from vmtools_next.main import get_pool_for_engine
 
     if data.action == "add":
         engine = resolve_bot_engine(data.bot_id, db)
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             raise HTTPException(status_code=400,
-                                detail=f"地图画建造仅支持 Mineflayer Bot：{data.bot_id} 的引擎为 {engine}")
+                                detail=f"地图画建造仅支持 Mineflayer / Rust Bot：{data.bot_id} 的引擎为 {engine}")
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
         err = ensure_available_for_work(db, data.bot_id, "地图画")

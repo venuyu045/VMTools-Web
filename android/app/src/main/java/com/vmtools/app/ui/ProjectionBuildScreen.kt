@@ -734,7 +734,7 @@ private fun ProjectionBotPickerDialog(
     LaunchedEffect(reload) {
         loading = true
         error = null
-        when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
+        when (val r = withContext(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }) {
             is ApiResult.Ok -> {
                 bots = r.data.items.filter { it.botId.isNotBlank() }
                 if (chosen.isBlank() && bots.isNotEmpty()) chosen = bots.first().botId
@@ -753,7 +753,7 @@ private fun ProjectionBotPickerDialog(
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 Text(
-                    "任务「${task.name.ifBlank { task.taskId }}」未指定 bot_id，开始前请选择一个 Mineflayer Bot：",
+                    "任务「${task.name.ifBlank { task.taskId }}」未指定 bot_id，开始前请选择一个 Mineflayer / Rust Bot：",
                     fontSize = 12.sp,
                     color = VmColors.Muted,
                 )
@@ -856,7 +856,7 @@ private fun ProjectionBuildCreatePanel(
     LaunchedEffect(botsReload) {
         botsLoading = true
         botsError = null
-        when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
+        when (val r = withContext(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }) {
             is ApiResult.Ok -> bots = r.data.items.filter { it.botId.isNotBlank() }
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")

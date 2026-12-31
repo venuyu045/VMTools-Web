@@ -62,6 +62,7 @@ from vmtools_next.adapters.mineflayer.mineflayer_session_pool import MineflayerS
 from vmtools_next.core.task_engine import TaskEngine
 from vmtools_next.core.mcc_process_manager import MccProcessManager
 from vmtools_next.core.mineflayer_process_manager import MineflayerProcessManager
+from vmtools_next.core.rust_afk_process_manager import RustAfkProcessManager
 from vmtools_next.plugins.base import PluginContext
 from vmtools_next.plugins.manager import PluginManager
 from vmtools_next.infra.monitor import MonitorCollector
@@ -82,6 +83,7 @@ _monitor: MonitorCollector = None
 _alert_engine: AlertEngine = None
 _mcc_process_manager: MccProcessManager = None
 _mineflayer_process_manager: MineflayerProcessManager = None
+_rust_afk_process_manager: RustAfkProcessManager = None
 _bluemap_monitor: "BlueMapMonitor" = None
 _scan_queue_manager: "ScanQueueManager" = None
 
@@ -138,8 +140,8 @@ def get_pool() -> MccSessionPool | MineflayerSessionPool:
 
 
 def get_pool_for_engine(engine: str) -> MccSessionPool | MineflayerSessionPool | None:
-    """Return the session pool matching the given bot engine ('mcc' | 'mineflayer')."""
-    if engine == "mineflayer":
+    """Return the session pool matching the given bot engine ('mcc' | 'mineflayer' | 'rust_afk')."""
+    if engine in ("mineflayer", "rust_afk"):
         return _mineflayer_pool if _mineflayer_pool is not None else _pool
     if engine == "mcc":
         return _mcc_pool if _mcc_pool is not None else _pool
@@ -195,6 +197,10 @@ def get_mineflayer_process_manager() -> MineflayerProcessManager:
     return _mineflayer_process_manager
 
 
+def get_rust_afk_process_manager() -> RustAfkProcessManager:
+    return _rust_afk_process_manager
+
+
 def get_bluemap_monitor() -> "BlueMapMonitor":
     return _bluemap_monitor
 
@@ -207,7 +213,7 @@ def get_scan_queue_manager() -> "ScanQueueManager":
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup & shutdown lifecycle."""
-    global _pool, _task_engine, _plugin_manager, _monitor, _alert_engine, _mcc_process_manager, _mineflayer_process_manager, _bluemap_monitor, _mcc_pool, _mineflayer_pool, _mcc_task_engine, _mineflayer_task_engine
+    global _pool, _task_engine, _plugin_manager, _monitor, _alert_engine, _mcc_process_manager, _mineflayer_process_manager, _rust_afk_process_manager, _bluemap_monitor, _mcc_pool, _mineflayer_pool, _mcc_task_engine, _mineflayer_task_engine
     config = get_config()
 
     # 1. Logging
@@ -255,6 +261,9 @@ async def lifespan(app: FastAPI):
     _mineflayer_process_manager = MineflayerProcessManager()
     await _mineflayer_process_manager.start()  # 恢复 desired_state=running 的 MF 实例
     logger.info("Mineflayer Process Manager started")
+    _rust_afk_process_manager = RustAfkProcessManager()
+    await _rust_afk_process_manager.start()  # 恢复 desired_state=running 的 Rust AFK 实例
+    logger.info("Rust AFK Process Manager started")
 
     # 4. Task Engine — one per engine; each TaskEngine's pool is fixed at
     #    construction, so it can only ever see clients of one engine.
@@ -394,6 +403,8 @@ async def lifespan(app: FastAPI):
         await _mcc_process_manager.stop()
     if _mineflayer_process_manager:
         await _mineflayer_process_manager.stop_all()
+    if _rust_afk_process_manager:
+        await _rust_afk_process_manager.stop_all()
     if _scan_queue_manager:
         await _scan_queue_manager.stop()
     from vmtools_next.core.warehouse_auto_rescan import get_warehouse_auto_rescan_scheduler
@@ -485,9 +496,13 @@ async def _mcp_reconcile_loop(interval: float = 30.0):
                         continue
                     logger.info("MCP reconcile: connecting running instance {} bot={} engine={}",
                                 instance_id[:8], bot_id, engine)
-                    if engine == "mineflayer":
-                        from vmtools_next.main import get_mineflayer_process_manager
-                        mgr = get_mineflayer_process_manager()
+                    if engine in ("mineflayer", "rust_afk"):
+                        if engine == "mineflayer":
+                            from vmtools_next.main import get_mineflayer_process_manager
+                            mgr = get_mineflayer_process_manager()
+                        else:
+                            from vmtools_next.main import get_rust_afk_process_manager
+                            mgr = get_rust_afk_process_manager()
                         ws_port = mgr.get_ws_port(instance_id) if mgr else None
                         if ws_port:
                             await pool.connect_bot(bot_id, port=ws_port)

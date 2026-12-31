@@ -263,7 +263,7 @@ fun AutoTradeScreen(
                                         color = VmColors.Ink,
                                     )
                                     Text(
-                                        "所有 mineflayer bot 的默认开关；未单独设置的 bot 跟随全局。",
+                                        "所有全功能 Bot（Mineflayer / Rust）的默认开关；未单独设置的 bot 跟随全局。",
                                         fontSize = 11.sp,
                                         color = VmColors.Muted,
                                     )
@@ -293,7 +293,7 @@ fun AutoTradeScreen(
                         SectionTitle("按 Bot 开关")
                         if (plugin.bots.isEmpty()) {
                             VmCard(padding = 6.dp, corner = 16.dp) {
-                                EmptyView(text = "暂无 mineflayer bot", hint = "需先在 MF 管理页创建实例")
+                                EmptyView(text = "暂无可用 Bot", hint = "需先在 MF 或 Rust 管理页创建实例")
                             }
                         } else {
                             plugin.bots.forEach { bot ->
@@ -741,7 +741,7 @@ private suspend fun fetchAutoTradePage(session: Session): ApiResult<AutoTradePag
     val (configResult, statusResult, botsResult) = coroutineScope {
         val cDef = async { AutoTradeApi.getConfig(session.baseUrl, session.token) }
         val sDef = async { AutoTradeApi.getStatus(session.baseUrl, session.token) }
-        val bDef = async { ApiClient.mfBots(session.baseUrl, session.token) }
+        val bDef = async { ApiClient.fullBots(session.baseUrl, session.token) }
         Triple(cDef.await(), sDef.await(), bDef.await())
     }
     val configData = when (configResult) {

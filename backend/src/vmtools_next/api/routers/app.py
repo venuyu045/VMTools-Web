@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -1107,6 +1107,7 @@ def _home_quick(db: Session, tasks: Optional[list[dict]] = None) -> dict:
     return {
         "mf_bots": _instance_counts(db, "mineflayer"),
         "mcc_instances": _instance_counts(db, "mcc"),
+        "rust_bots": _instance_counts(db, "rust_afk"),
         "dispatch_queue": _scalar_int(
             db,
             db.query(func.count(DispatchTaskQueue.id)).filter(
@@ -1441,13 +1442,16 @@ def _instance_item(
     task: Optional[dict],
 ) -> dict:
     """单个 MccInstanceModel → App 列表项（严格字段白名单，绝不带 secret）。"""
-    # 在线状态：快照优先，无快照回退 MccBotModel.status == "online"
-    if snapshot is not None:
+    # 在线状态：若实例进程本身明确已停止/异常，绝不允许残留快照或跨实例旧记录把它标成在线
+    inst_status = str(instance.status or "").lower()
+    if inst_status in ("stopped", "error", "crashed"):
+        online = False
+    elif snapshot is not None:
         online = bool(snapshot.get("online"))
     elif bot is not None:
         online = (bot.status == "online")
     else:
-        online = (instance.status == "running")
+        online = (inst_status == "running")
 
     health = None
     food = None
@@ -1562,7 +1566,9 @@ def _instance_list_response(db: Session, engine: str) -> dict:
         try:
             snapshot = snap_map.get(str(inst.bot_id)) if inst.bot_id else None
             bot = bot_map.get(str(inst.bot_id)) if inst.bot_id else None
-            if bot is None and inst.mc_username:
+            # 修复跨引擎同账号状态误串：实例已显式设置 bot_id 时绝不回退按 mc_username 匹配
+            # （例如 rust-001 与 mf-001 共用同一邮箱，否则 rust-001 会误显示 mf-001 的在线/血食状态）。
+            if bot is None and not inst.bot_id and inst.mc_username:
                 bot = next((b for b in bot_map.values() if b.mc_username == inst.mc_username), None)
             task = _instance_task_for_bot(task_map, inst)
             items.append(_instance_item(inst, snapshot, bot, task))
@@ -1581,6 +1587,66 @@ def get_mf_bots(db: Session = Depends(get_db), _user=Depends(require_admin)):
 def get_mcc_instances(db: Session = Depends(get_db), _user=Depends(require_admin)):
     """MCC 管理：只列 bot_engine == mcc 的实例（与 mf-bots 同结构）。"""
     return _instance_list_response(db, "mcc")
+
+
+@router.get("/rust-bots")
+def get_rust_bots(db: Session = Depends(get_db), _user=Depends(require_admin)):
+    """Rust 挂机 Bot 管理：只列 bot_engine == rust_afk 的实例（与 mf-bots 同结构）。"""
+    return _instance_list_response(db, "rust_afk")
+
+
+@router.get("/full-bots")
+def get_full_bots(db: Session = Depends(get_db), _user=Depends(require_admin)):
+    """全功能 Bot 聚合：同时返回 mineflayer 与 rust_afk 引擎实例，供八大功能模块统一选择。"""
+    mf = _instance_list_response(db, "mineflayer").get("items", [])
+    rust = _instance_list_response(db, "rust_afk").get("items", [])
+    items = sorted(
+        [*mf, *rust],
+        key=lambda x: (
+            0 if str(x.get("bot_engine") or "") == "mineflayer" else 1,
+            str(x.get("display_name") or x.get("slug") or x.get("bot_id") or ""),
+        ),
+    )
+    return {"summary": _instance_summary(items), "items": items}
+
+
+@router.get("/running-bots")
+def get_running_bots(db: Session = Depends(get_db), _user=Depends(require_admin)):
+    """跨所有引擎（mineflayer / mcc / rust_afk）聚合，只返回当前正在运行/启动中的 Bot。"""
+    try:
+        instances = (
+            db.query(MccInstanceModel)
+            .filter(
+                MccInstanceModel.deleted_at.is_(None),
+                MccInstanceModel.status.in_(("running", "starting")),
+            )
+            .all()
+        )
+        instances = sorted(
+            instances,
+            key=lambda i: (str(i.bot_engine or ""), (i.display_name or i.slug or ""), (i.slug or "")),
+        )
+    except Exception:
+        instances = []
+
+    snap_map = _load_snapshot_map(db)
+    bot_map = _load_bot_map(db)
+    task_map = _active_assignment_task_map(db)
+
+    items: list[dict] = []
+    for inst in instances:
+        try:
+            snapshot = snap_map.get(str(inst.bot_id)) if inst.bot_id else None
+            bot = bot_map.get(str(inst.bot_id)) if inst.bot_id else None
+            # 修复跨引擎同账号状态误串：实例已显式设置 bot_id 时绝不回退按 mc_username 匹配
+            # （例如 rust-001 与 mf-001 共用同一邮箱，否则 rust-001 会误显示 mf-001 的在线/血食状态）。
+            if bot is None and not inst.bot_id and inst.mc_username:
+                bot = next((b for b in bot_map.values() if b.mc_username == inst.mc_username), None)
+            task = _instance_task_for_bot(task_map, inst)
+            items.append(_instance_item(inst, snapshot, bot, task))
+        except Exception:
+            continue
+    return {"summary": _instance_summary(items), "items": items}
 
 
 def _instance_detail_response(db: Session, engine: str, instance_id: str) -> dict:
@@ -1609,6 +1675,14 @@ def get_mcc_instance_detail(
 ):
     """MCC 单实例详情（结构同列表 item）。"""
     return _instance_detail_response(db, "mcc", instance_id)
+
+
+@router.get("/rust-bots/{instance_id}")
+def get_rust_bot_detail(
+    instance_id: str, db: Session = Depends(get_db), _user=Depends(require_admin)
+):
+    """Rust 挂机 Bot 单实例详情（结构同列表 item）。"""
+    return _instance_detail_response(db, "rust_afk", instance_id)
 
 
 # ──────────────────────────────────────────────
@@ -2134,6 +2208,17 @@ def get_mcc_instance_avatar(
 ):
     """MCC 实例皮肤站头像（64×64 PNG；支持 ETag/304 协商缓存；失败 404，前端回退首字母）。"""
     return _avatar_response(db, "mcc", instance_id, if_none_match=if_none_match)
+
+
+@router.get("/rust-bots/{instance_id}/avatar")
+def get_rust_bot_avatar(
+    instance_id: str,
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """Rust 挂机 Bot 皮肤站头像（64×64 PNG；支持 ETag/304 协商缓存；失败 404，前端回退首字母）。"""
+    return _avatar_response(db, "rust_afk", instance_id, if_none_match=if_none_match)
 
 
 # ──────────────────────────────────────────────
@@ -2908,8 +2993,8 @@ def _revision_count(db: Session, query: Any) -> int:
         return 0
 
 
-def _revision_instance_engine_signature(db: Session) -> tuple[str, str]:
-    """mcc_instances 按 bot_engine 分组：各自 max(updated_at)+count → (mf, mcc)。"""
+def _revision_instance_engine_signature(db: Session) -> tuple[str, str, str]:
+    """mcc_instances 按 bot_engine 分组：各自 max(updated_at)+count → (mf, mcc, rust)。"""
     try:
         rows = (
             db.query(
@@ -2925,13 +3010,13 @@ def _revision_instance_engine_signature(db: Session) -> tuple[str, str]:
             str(row[0] or ""): f"{_revision_ts_text(row[1])}|{int(row[2] or 0)}"
             for row in rows
         }
-        return by_engine.get("mineflayer", ""), by_engine.get("mcc", "")
+        return by_engine.get("mineflayer", ""), by_engine.get("mcc", ""), by_engine.get("rust_afk", "")
     except Exception:
         try:
             db.rollback()
         except Exception:
             pass
-        return "", ""
+        return "", "", ""
 
 
 def _revision_tracker_versions() -> dict[str, int]:
@@ -3165,7 +3250,7 @@ def _revision_dispatch_part(db: Session) -> str:
 def _app_revision_parts(db: Session) -> dict:
     """组装 /api/app/revision 的 parts（每个 part 都是便宜聚合的标量串）。"""
     snapshot = _revision_max_count(db, BotStatusSnapshot)
-    inst_mf, inst_mcc = _revision_instance_engine_signature(db)
+    inst_mf, inst_mcc, inst_rust = _revision_instance_engine_signature(db)
     map_art_task = _revision_max_count(db, MapArtTask)
     queued = _revision_count(
         db,
@@ -3203,13 +3288,14 @@ def _app_revision_parts(db: Session) -> dict:
 
     return {
         "home": (
-            f"snapshot={snapshot};instances={inst_mf}+{inst_mcc};"
+            f"snapshot={snapshot};instances={inst_mf}+{inst_mcc}+{inst_rust};"
             f"map_art={map_art_task};queue={queued};mcc_bots={mcc_bots};"
             f"warehouse={warehouse};pb={projection_build};sc={warehouse_part};"
             f"lg={logistics_part};at={auto_trade};mn={manual_part}"
         ),
         "mf_bots": f"snapshot={snapshot};instances={inst_mf}",
         "mcc_instances": f"snapshot={snapshot};instances={inst_mcc}",
+        "rust_bots": f"snapshot={snapshot};instances={inst_rust}",
         "map_art": f"map_art={map_art_task};tracker_sum={tracker_sum}",
         "tasks": tasks,
         "projection_build": projection_build,
@@ -3504,3 +3590,118 @@ async def post_app_warehouse_scan_control(
     except Exception as exc:
         logger.warning("app scan-control 失败: %s", exc)
         raise HTTPException(status_code=500, detail="扫描控制失败")
+
+
+# ──────────────────────────────────────────────
+# 通用 Bot RPC 代理（支持 mineflayer 与 rust_afk 全部功能方法）
+# ──────────────────────────────────────────────
+_APP_BOT_RPC_ALLOWLIST: set[str] = {
+    # 基础 / 聊天 / 信息 / 集群
+    "get_status", "get_position", "get_server_info", "get_memory",
+    "swarm_list", "swarm_add", "swarm_remove",
+    "send_chat", "run_command", "send_command_checked",
+    # 插件与挂机热控
+    "plugin_status", "plugin_configure",
+    # 战斗 / 实体
+    "get_nearby_entities", "attack", "attack_entity",
+    "set_auto_attack", "combat_start", "set_combat_mode",
+    "set_guard", "get_combat_status", "combat_status",
+    "stop_combat", "combat_stop",
+    # 背包 / 容器 / 窗口
+    "get_inventory", "get_inventory_snapshot", "select_hotbar_slot",
+    "select_hotbar_item", "set_quick_bar_slot", "drop_held_item",
+    "drop_item", "swap_hands", "click_slot", "click_window",
+    "close_window", "open_container_at", "close_container",
+    "get_container_snapshot", "withdraw_container_item",
+    "deposit_container_item", "move_item", "use_item",
+    "activate_item", "activate_block", "get_current_window",
+    "equip_offhand", "consume_offhand", "ensure_standable", "scaffold_to",
+    # 世界 / 方块 / 扫描
+    "get_world_block_at", "place_block", "dig_block",
+    "scan_nearby_blocks", "scan_loaded_containers", "scan_containers",
+    "scan_region_blocks", "find_blocks", "enable_world",
+    # 移动 / 寻路
+    "move_to", "baritone_move", "walk_toward", "look_at",
+    "get_player_state", "cancel_pathing", "cancel_move", "is_player_nearby",
+    "set_control_state", "set_control", "look", "jump", "sneak",
+    # 打印机引擎
+    "printer_load_job", "printer_start", "printer_pause",
+    "printer_resume", "printer_stop", "printer_status",
+    "printer_drain_placed", "printer_clear_missing",
+    "printer_config", "printer_unload",
+    # 村民自动交易
+    "villager_trade_scan", "villager_mount_nearest_minecart",
+    "villager_trade_burst", "villager_trade_state",
+    "villager_trade_cleanup",
+    # Servux / 睡眠 / 时间
+    "servux_handshake", "preview_container_at",
+    "servux_entity_request", "preview_entity_at",
+    "get_time_status", "find_bed", "sleep_at", "interact_bed", "wake_up",
+    # 冰船竞速（兼容扩展）
+    "iceboat_load_plan", "iceboat_start", "iceboat_stop",
+    "iceboat_status", "iceboat_unload",
+}
+
+
+class AppBotRpcRequest(BaseModel):
+    method: str
+    params: dict = Field(default_factory=dict)
+    timeout: float = Field(default=15.0, ge=1.0, le=60.0)
+
+
+@router.post("/bots/{instance_id}/rpc")
+async def app_bot_rpc(
+    instance_id: str,
+    body: AppBotRpcRequest,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """统一 Bot RPC 代理（管理员）：透明转发至对应 mineflayer / rust_afk 实例 WS。"""
+    method = str(body.method or "").strip()
+    if method not in _APP_BOT_RPC_ALLOWLIST:
+        raise HTTPException(status_code=400, detail=f"不支持的 RPC 方法: {method}")
+
+    inst = (
+        db.query(MccInstanceModel)
+        .filter(
+            MccInstanceModel.instance_id == instance_id,
+            MccInstanceModel.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if inst is None:
+        raise HTTPException(status_code=404, detail="Bot 实例不存在")
+
+    engine = str(inst.bot_engine or "")
+    if engine not in ("mineflayer", "rust_afk"):
+        raise HTTPException(status_code=400, detail=f"当前引擎 {engine} 不支持 Bot RPC")
+
+    bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+    from vmtools_next.main import get_pool_for_engine
+
+    pool = get_pool_for_engine(engine)
+    client = pool.get_client(bot_id) if pool is not None else None
+    if client is None or not getattr(client, "is_connected", False):
+        raise HTTPException(status_code=503, detail="Bot 当前未连接 WS，请先启动实例")
+
+    try:
+        resp = await client._send_request(method, body.params or {}, timeout=float(body.timeout))
+        return {
+            "ok": True,
+            "success": True,
+            "engine": engine,
+            "bot_id": bot_id,
+            "method": method,
+            "result": resp,
+            "data": resp,
+        }
+    except Exception as exc:
+        logger.warning("app_bot_rpc failed bot=%s method=%s err=%s", bot_id, method, exc)
+        return {
+            "ok": False,
+            "success": False,
+            "engine": engine,
+            "bot_id": bot_id,
+            "method": method,
+            "error": str(exc),
+        }

@@ -81,8 +81,9 @@ fun BotInventoryTab(
         InvNotice("该实例未绑定 Bot，无法使用此功能", modifier)
         return
     }
-    if (item.botEngine.isNotBlank() && !item.botEngine.equals("mineflayer", ignoreCase = true)) {
-        InvNotice("该功能仅 Mineflayer 支持", modifier)
+    val engLower = item.botEngine.trim().lowercase()
+    if (engLower.isNotBlank() && engLower !in listOf("mineflayer", "mf", "rust_afk", "rust")) {
+        InvNotice("该功能仅 Mineflayer / Rust 支持", modifier)
         return
     }
 

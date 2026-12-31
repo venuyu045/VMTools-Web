@@ -775,7 +775,7 @@ private fun WarehouseDetailPage(
     }
     LaunchedEffect(warehouseId, reload) {
         if (botsState !is UiState.Success) botsState = UiState.Loading
-        when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
+        when (val r = withContext(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }) {
             is ApiResult.Ok -> botsState = UiState.Success(r.data.items.filter { it.botId.isNotBlank() })
             is ApiResult.Err -> {
                 if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
@@ -1168,7 +1168,7 @@ private fun WarehouseScanStatusCard(
                 val selMeta = selectedBot?.let { pickerBotStatusMeta(it) }
                 OutlinedPillButton(
                     text = if (selectedBotId.isBlank()) {
-                        "选择扫描 Bot（mineflayer）"
+                        "选择扫描 Bot（MF / Rust）"
                     } else {
                         "扫描 Bot：${selectedName ?: selectedBotId}${selMeta?.let { "（${it.first}）" }.orEmpty()}"
                     },
@@ -1186,7 +1186,7 @@ private fun WarehouseScanStatusCard(
                 if (bots.isEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        if (!botsError.isNullOrBlank()) "Bot 列表加载失败：$botsError" else "暂无可用 MF Bot（需 mineflayer 实例）",
+                        if (!botsError.isNullOrBlank()) "Bot 列表加载失败：$botsError" else "暂无可用 Bot（需 mineflayer / rust_afk 实例）",
                         fontSize = 11.sp,
                         color = if (!botsError.isNullOrBlank()) VmColors.Danger else VmColors.Muted,
                     )
@@ -1528,7 +1528,7 @@ private fun WarehouseBotPickerDialog(
         },
         text = {
             if (sortedBots.isEmpty()) {
-                EmptyView("暂无可用 MF Bot", hint = "需要 mineflayer 实例才能执行仓库扫描")
+                EmptyView("暂无可用 Bot", hint = "需要 mineflayer / rust_afk 实例才能执行仓库扫描")
             } else {
                 Column(
                     Modifier

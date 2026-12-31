@@ -224,8 +224,9 @@ class ScheduledTaskScheduler:
                         if err:
                             results.append(f"{bid}: 跳过（{err}）")
                             continue
-                        if resolve_bot_engine(bid, db) != "mineflayer":
-                            results.append(f"{bid}: 非 MF 引擎，跳过")
+                        from vmtools_next.core.bot_engine import is_full_feature_engine
+                        if not is_full_feature_engine(resolve_bot_engine(bid, db)):
+                            results.append(f"{bid}: 非全功能引擎（仅支持 MF / Rust），跳过")
                             continue
                         active = db.query(LogisticsTaskRunModel).filter(
                             LogisticsTaskRunModel.bot_id == bid,

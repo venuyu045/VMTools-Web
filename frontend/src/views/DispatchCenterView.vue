@@ -108,7 +108,7 @@
       <div v-else class="bot-grid">
         <div v-for="bot in botCards" :key="bot.bot_id" class="bot-card">
           <div class="bot-head">
-            <span class="engine-badge" :class="bot.engine === 'mcc' ? 'mcc' : 'mineflayer'">{{ (bot.engine || 'MF').toUpperCase().slice(0, 3) }}</span>
+            <span class="engine-badge" :class="bot.engine === 'mcc' ? 'mcc' : (bot.engine === 'rust_afk' ? 'rust_afk' : 'mineflayer')">{{ bot.engine === 'rust_afk' ? 'RUS' : (bot.engine || 'MF').toUpperCase().slice(0, 3) }}</span>
             <span class="bot-name">{{ bot.name }}</span>
             <span class="bot-online" :class="bot.online ? 'on' : 'off'">{{ bot.online ? '在线' : '离线' }}</span>
           </div>
@@ -887,6 +887,7 @@ onBeforeUnmount(() => {
 .bot-head { display: flex; align-items: center; gap: 8px; }
 .engine-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; padding: 2px 6px; border-radius: 3px; flex-shrink: 0; }
 .engine-badge.mineflayer, .engine-badge.mf { background: var(--accent-soft); color: var(--accent); }
+.engine-badge.rust_afk { background: rgba(34, 197, 94, 0.14); color: #16a34a; }
 .engine-badge.mcc { background: var(--info-bg); color: var(--info); }
 .bot-name { font-size: 14px; font-weight: 600; color: var(--text-primary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bot-online { font-size: 11px; padding: 1px 6px; border-radius: 3px; flex-shrink: 0; }

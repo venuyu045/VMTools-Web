@@ -49,7 +49,9 @@ class Plugin(IPlugin):
         self._context = context
 
     def apply_config(self, config: dict) -> None:
-        cfg = config or {}
+        from vmtools_next.core.afk_config import get_afk_plugin_defaults
+        defaults = get_afk_plugin_defaults(self.name)
+        cfg = {**defaults, **(config or {})}
         self._apply_on_spawn = bool(cfg.get("apply_on_spawn", True))
         self._delay_ms = max(0, int(cfg.get("delay_ms", 6000)))
         logger.info("auto_afk config applied (apply_on_spawn={}, delay_ms={})",

@@ -46,6 +46,7 @@ fun FeatureHubScreen(
     onOpenTaskManage: () -> Unit = {},
     onOpenDispatch: () -> Unit = {},
     onOpenMonitor: () -> Unit = {},
+    onOpenPlayerList: () -> Unit = {},
 ) {
     Column(
         Modifier
@@ -123,6 +124,15 @@ fun FeatureHubScreen(
 
         Spacer(Modifier.height(10.dp))
         SectionTitle("服务器与运维", modifier = Modifier.padding(top = 4.dp, bottom = 4.dp))
+        FeatureEntryCard(
+            iconRes = R.drawable.ic_nav_profile,
+            iconBg = VmColors.SuccessBg,
+            iconFg = VmColors.Success,
+            title = "玩家列表",
+            subtitle = "实时在线玩家 · 活跃/挂机分组 · Bot 归属与上下线事件",
+            onClick = onOpenPlayerList,
+        )
+        Spacer(Modifier.height(8.dp))
         FeatureEntryCard(
             iconRes = R.drawable.ic_warning,
             iconBg = VmColors.WarningBg,

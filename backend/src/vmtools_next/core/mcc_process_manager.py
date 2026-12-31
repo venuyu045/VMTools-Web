@@ -1537,10 +1537,15 @@ class MccProcessManager:
         Session = get_session_factory()
         db = Session()
         try:
-            # 只标记 MCC 实例；mineflayer 实例由 MineflayerProcessManager 管理
+            # 仅标记 MCC 实例；mineflayer / rust_afk 实例分别由各自 ProcessManager 管理
+            from sqlalchemy import or_
             for instance in db.query(MccInstanceModel).filter(
                 MccInstanceModel.status.in_(["starting", "running", "stopping"]),
-                MccInstanceModel.bot_engine != "mineflayer",
+                or_(
+                    MccInstanceModel.bot_engine.is_(None),
+                    MccInstanceModel.bot_engine == "",
+                    MccInstanceModel.bot_engine == "mcc",
+                ),
             ).all():
                 instance.status = "stopped"
                 instance.pid = None
@@ -1557,13 +1562,18 @@ class MccProcessManager:
         Session = get_session_factory()
         db = Session()
         try:
-            # 只恢复 MCC 实例；mineflayer 实例由 MineflayerProcessManager 恢复
+            # 仅恢复 MCC 实例；mineflayer / rust_afk 实例分别由各自 ProcessManager 恢复
+            from sqlalchemy import or_
             instance_ids = [
                 row.instance_id
                 for row in db.query(MccInstanceModel).filter(
                     MccInstanceModel.deleted_at.is_(None),
                     MccInstanceModel.desired_state == "running",
-                    MccInstanceModel.bot_engine != "mineflayer",
+                    or_(
+                        MccInstanceModel.bot_engine.is_(None),
+                        MccInstanceModel.bot_engine == "",
+                        MccInstanceModel.bot_engine == "mcc",
+                    ),
                 ).all()
             ]
         finally:

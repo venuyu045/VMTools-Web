@@ -123,6 +123,8 @@ fun MfBotScreen(
     var killAllBusy by remember { mutableStateOf(false) }
     var restartTarget by remember { mutableStateOf<MfBotItem?>(null) }
     var deleteTarget by remember { mutableStateOf<MfBotItem?>(null) }
+    // 从「运行中」(subTab==3) 点进详情时记录真实引擎对应的子 Tab（0=MF, 1=MCC, 2=Rust）
+    var detailEngineSubTab by remember(subTab) { mutableStateOf<Int?>(null) }
 
     var showCreate by remember(subTab) { mutableStateOf(false) }
     var createForm by remember(subTab) { mutableStateOf(BotCreateForm()) }
@@ -142,12 +144,14 @@ fun MfBotScreen(
 
     // 详情页：通过上层 MainScreen 接管返回键和隐藏底部导航栏。
     if (!detailId.isNullOrBlank()) {
+        val effectiveSubTab = if (subTab == 3) (detailEngineSubTab ?: 0) else subTab
         BotDetailScreen(
             session = session,
-            subTab = subTab,
+            subTab = effectiveSubTab,
             instanceId = detailId,
             initialTab = detailInitialTab,
             onBack = {
+                detailEngineSubTab = null
                 onCloseDetail()
                 reload += 1
             },
@@ -160,8 +164,12 @@ fun MfBotScreen(
     LaunchedEffect(subTab, reload) {
         if (state !is UiState.Success) state = UiState.Loading
         val r = withContext(Dispatchers.IO) {
-            if (subTab == 0) ApiClient.mfBots(session.baseUrl, session.token)
-            else ApiClient.mccInstances(session.baseUrl, session.token)
+            when (subTab) {
+                0 -> ApiClient.mfBots(session.baseUrl, session.token)
+                1 -> ApiClient.mccInstances(session.baseUrl, session.token)
+                2 -> ApiClient.rustBots(session.baseUrl, session.token)
+                else -> ApiClient.runningBots(session.baseUrl, session.token)
+            }
         }
         when (r) {
             is ApiResult.Ok -> {
@@ -176,8 +184,16 @@ fun MfBotScreen(
         }
     }
 
-    // 按当前子 tab 的引擎分片监听，避免 MCC/无关模块变动导致无意义全量刷新
-    ContentRevisionEffect(session, part = if (subTab == 0) "mf_bots" else "mcc_instances", onUnauthorized = onUnauthorized) { reload += 1 }
+    // 按当前子 tab 的引擎分片监听；「运行中」与「Rust」监听 home 聚合分片实现实时刷新
+    ContentRevisionEffect(
+        session,
+        part = when (subTab) {
+            0 -> "mf_bots"
+            1 -> "mcc_instances"
+            else -> "home"
+        },
+        onUnauthorized = onUnauthorized,
+    ) { reload += 1 }
 
     // 列表加载成功后自动匹配来自主页/地图画的 Bot 跳转请求；当前引擎未命中时自动切另一引擎再找一次
     LaunchedEffect(state, pendingBotLookup, subTab) {
@@ -370,9 +386,13 @@ fun MfBotScreen(
                         .put("mc_username", createForm.mcUsername.trim())
                         .put("mc_server_host", createForm.mcServerHost.trim())
                         .put("mc_server_port", port ?: 25565)
-                        .put("mc_version", createForm.mcVersion.trim().ifBlank { "1.21.1" })
+                        .put("mc_version", createForm.mcVersion.trim().ifBlank { if (subTab == 2) "26.3" else "1.21.1" })
                         .put("binary_mode", createForm.binaryMode)
-                        .put("bot_engine", if (subTab == 0) "mineflayer" else "mcc")
+                        .put("bot_engine", when (subTab) {
+                            0 -> "mineflayer"
+                            2 -> "rust_afk"
+                            else -> "mcc"
+                        })
                     if (createForm.botId.isNotBlank()) body.put("bot_id", createForm.botId.trim())
                     if (createForm.accountProfileId.isNotBlank()) body.put("account_profile_id", createForm.accountProfileId)
                     val r = withContext(Dispatchers.IO) {
@@ -421,20 +441,22 @@ fun MfBotScreen(
                     maxLines = 1,
                 )
                 VmSegmentedControl(
-                    options = listOf("MF", "MCC"),
-                    selectedIndex = subTab,
+                    options = listOf("MF", "MCC", "Rust", "运行中"),
+                    selectedIndex = subTab.coerceIn(0, 3),
                     onSelect = onSubTabChange,
                     modifier = Modifier.weight(1f),
                 )
-                RoundIconButton(
-                    iconRes = R.drawable.ic_add,
-                    contentDescription = "新建实例",
-                    onClick = { createErr = null; showCreate = true },
-                    size = 34.dp,
-                    tint = VmColors.White,
-                    bg = VmColors.Accent,
-                    borderColor = VmColors.Accent,
-                )
+                if (subTab != 3) {
+                    RoundIconButton(
+                        iconRes = R.drawable.ic_add,
+                        contentDescription = "新建实例",
+                        onClick = { createErr = null; showCreate = true },
+                        size = 34.dp,
+                        tint = VmColors.White,
+                        bg = VmColors.Accent,
+                        borderColor = VmColors.Accent,
+                    )
+                }
                 Box {
                     RoundIconButton(
                         iconRes = R.drawable.ic_more_vert,
@@ -451,10 +473,24 @@ fun MfBotScreen(
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text(if (subTab == 0) "MF 状态总览" else "MCC 状态总览") },
+                            text = {
+                                Text(
+                                    when (subTab) {
+                                        0 -> "MF 状态总览"
+                                        2 -> "Rust 状态总览"
+                                        else -> "MCC 状态总览"
+                                    },
+                                )
+                            },
                             onClick = {
                                 showHeaderMenu = false
-                                onOpenBotStatus(if (subTab == 0) "mineflayer" else "mcc")
+                                onOpenBotStatus(
+                                    when (subTab) {
+                                        0 -> "mineflayer"
+                                        2 -> "rust_afk"
+                                        else -> "mcc"
+                                    },
+                                )
                             },
                         )
                         DropdownMenuItem(
@@ -515,7 +551,14 @@ fun MfBotScreen(
                     sortMode = sortMode,
                     onToggleSort = { sortMode = if (sortMode == BotSort.Running) BotSort.Name else BotSort.Running },
                     onOpenTask = onOpenTask,
-                    onOpenDetail = { item, initialTab -> onOpenDetail(item.instanceId, initialTab) },
+                    onOpenDetail = { item, initialTab ->
+                        detailEngineSubTab = when (item.botEngine.trim().lowercase()) {
+                            "mineflayer", "mf" -> 0
+                            "rust_afk", "rust" -> 2
+                            else -> 1
+                        }
+                        onOpenDetail(item.instanceId, initialTab)
+                    },
                     onAction = doAction,
                     onRequestRestart = { restartTarget = it },
                     onToggleAuto = doToggleAuto,
@@ -731,7 +774,10 @@ private fun MfBotSuccess(
 
     when {
         data.items.isEmpty() -> VmCard {
-            EmptyView("暂无 Bot 实例", hint = "点击右上角「+」新建一个实例")
+            EmptyView(
+                if (subTab == 3) "当前没有正在运行的 Bot" else "暂无 Bot 实例",
+                hint = if (subTab == 3) "启动任意 MF / MCC / Rust 实例后会自动出现在这里" else "点击右上角「+」新建一个实例",
+            )
         }
         sorted.isEmpty() -> VmCard {
             EmptyView("没有匹配的 Bot", hint = "尝试更换搜索关键词或筛选条件")
@@ -811,17 +857,24 @@ private fun BotCard(
         item.latencyMs?.let { "${it}ms" },
     ).joinToString(" · ").ifBlank { botEngineLabel(item.botEngine) }
 
+    val avatarSubTab = if (subTab == 3) {
+        when (item.botEngine.trim().lowercase()) {
+            "mineflayer", "mf" -> 0
+            "rust_afk", "rust" -> 2
+            else -> 1
+        }
+    } else subTab
     VmCard(
         padding = 12.dp,
         corner = 18.dp,
         modifier = Modifier.padding(bottom = 8.dp),
         onClick = onOpenTerminal,
     ) {
-        // 头部：小尺寸头像 + 实例名 + 状态徽章 + 右上角「⋯」菜单
+        // 头部：小尺寸头像 + 实例名 + 引擎徽章（运行中页）+ 状态徽章 + 右上角「⋯」菜单
         Row(verticalAlignment = Alignment.CenterVertically) {
             BotAvatar(
                 session = session,
-                subTab = subTab,
+                subTab = avatarSubTab,
                 instanceId = item.instanceId,
                 name = item.displayName.ifBlank { item.slug },
                 size = 38.dp,
@@ -829,14 +882,28 @@ private fun BotCard(
                 bgColor = avatarBg,
             )
             Column(Modifier.weight(1f).padding(start = 9.dp, end = 6.dp)) {
-                Text(
-                    item.displayName.ifBlank { item.slug },
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = VmColors.Ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        item.displayName.ifBlank { item.slug },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VmColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (subTab == 3) {
+                        val (engTag, engFg, engBg) = when (item.botEngine.trim().lowercase()) {
+                            "mineflayer", "mf" -> Triple("MF", VmColors.AccentDeep, VmColors.AccentSoft)
+                            "rust_afk", "rust" -> Triple("Rust", VmColors.Success, VmColors.SuccessBg)
+                            else -> Triple("MCC", VmColors.Info, VmColors.InfoBg)
+                        }
+                        SmallTag(engTag, fg = engFg, bg = engBg)
+                    }
+                }
                 Text(meta, fontSize = 11.sp, color = VmColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             StatusChip(statusText, statusFg, statusBg)
@@ -996,7 +1063,20 @@ private fun CreateInstanceDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (subTab == 0) "新建 MF 实例" else "新建 MCC 实例") },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    when (subTab) {
+                        0 -> "新建 MF 实例"
+                        2 -> "新建 Rust 实例"
+                        else -> "新建 MCC 实例"
+                    },
+                )
+                if (subTab == 2) {
+                    SmallTag("rust_afk 全功能", fg = VmColors.Success, bg = VmColors.SuccessBg)
+                }
+            }
+        },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 if (!error.isNullOrBlank()) {
@@ -1103,7 +1183,7 @@ private fun CreateInstanceDialog(
                         value = form.mcVersion,
                         onValueChange = { onForm(form.copy(mcVersion = it)) },
                         label = { Text("游戏版本", fontSize = 12.sp) },
-                        placeholder = { Text("1.21.1", fontSize = 12.sp) },
+                        placeholder = { Text(if (subTab == 2) "26.3" else "1.21.1", fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),

@@ -659,7 +659,8 @@ class ScanQueueManager:
                     return True
             return False
 
-        if engine_type == "mineflayer":
+        from vmtools_next.core.bot_engine import is_full_feature_engine
+        if is_full_feature_engine(engine_type):
             # 1) 主路径：显式 zone → 按 zone 分别 + 子盒分片扫描（不截断），合并去重。
             try:
                 if zones:
@@ -753,8 +754,15 @@ class ScanQueueManager:
                 return
 
             # minihud 适配器 + Servux 就绪检查
+            from vmtools_next.core.bot_engine import is_full_feature_engine
             force_open_read = False
-            if engine_type == "mineflayer":
+            if is_full_feature_engine(engine_type):
+                # rust_afk 若处于 afk/ultra_afk 模式，先发 enable_world 开启区块缓存
+                if engine_type == "rust_afk" and hasattr(client, "_send_request"):
+                    try:
+                        await client._send_request("enable_world", {"enabled": True}, timeout=5.0)
+                    except Exception as _ew_exc:
+                        logger.warning("rust_afk {} enable_world 失败: {}", bot_id, _ew_exc)
                 from vmtools_next.adapters.mineflayer.mf_minihud import MfMiniHudAdapter
                 minihud = MfMiniHudAdapter(client)
                 open_capable = self._supports_open_read(client)
@@ -842,12 +850,41 @@ class ScanQueueManager:
             wh = db.query(WarehouseModel).filter(
                 WarehouseModel.warehouse_id == wh_id).first()
             teleport_cmd = (wh.logistics_teleport_cmd or "").strip() if wh else ""
-            if teleport_cmd and engine_type == "mineflayer":
+            if teleport_cmd and is_full_feature_engine(engine_type):
                 try:
                     await client.run_command(teleport_cmd)
                     await asyncio.sleep(5)  # 等传送完成 + 目标区块加载
                 except Exception as e:
                     logger.warning("Teleport to warehouse {} failed: {}", wh_id, e)
+                # 传送后复检 Bot 是否仍在线且已进入 Play 状态（防止传送触发踢出后仍空扫报 timeout）
+                async def _probe_after_tp() -> bool:
+                    c = pool.get_client(bot_id) if pool else None
+                    if c is None or not getattr(c, "is_connected", True):
+                        return False
+                    try:
+                        inv = await c.get_inventory_snapshot(0)
+                        return isinstance(inv, dict) and not inv.get("error")
+                    except Exception:
+                        return False
+
+                tp_ready = await _probe_after_tp()
+                if not tp_ready:
+                    logger.warning("仓库扫描 {}：传送后 Bot {} 未就绪或已断线，等待恢复…", wh_id[:8], bot_id)
+                    tp_ready = await _wait_ready(_probe_after_tp, 20.0, interval_s=2.0)
+                    if not tp_ready:
+                        self._mark_queue_failed(
+                            db, q, f"传送后 Bot {bot_id} 掉线或未就绪，扫描中止（请查看终端踢出原因）")
+                        await self._broadcast_queue()
+                        return
+                    client = pool.get_client(bot_id) if pool else client
+                    if engine_type == "rust_afk" and client and hasattr(client, "_send_request"):
+                        try:
+                            await client._send_request("enable_world", {"enabled": True}, timeout=5.0)
+                        except Exception as _ew_exc:
+                            logger.warning("rust_afk {} 传送重连后 enable_world 失败: {}", bot_id, _ew_exc)
+                    if is_full_feature_engine(engine_type):
+                        from vmtools_next.adapters.mineflayer.mf_minihud import MfMiniHudAdapter
+                        minihud = MfMiniHudAdapter(client)
 
             # 容器坐标（记录发现耗时）
             t_disc_start = time.monotonic()

@@ -134,8 +134,8 @@ class MonitorCollector:
     def _collect_process_stats(self) -> list[dict]:
         """采集项目相关进程的资源占用（mineflayer node / MCC / uvicorn）。
 
-        匹配规则：命令行含 bot_main.js（MF）、MinecraftClient（MCC）、
-        或本服务 python/uvicorn 进程。
+        匹配规则：命令行含 bot_main.js（MF）、rust-afk-swarm（Rust 挂机）、
+        MinecraftClient（MCC）、或本服务 python/uvicorn 进程。
         每个 bot 进程关联到具体实例（优先读 VMT_INSTANCE_ID 环境变量，
         兜底用 mcc_instances.pid 映射），输出 instance_id / instance_name。
         """
@@ -180,10 +180,11 @@ class MonitorCollector:
                     if not cmdline and not name:
                         continue
                     lower = (cmdline + " " + name).lower()
-                    is_bot = "bot_main.js" in lower
-                    is_mcc = "minecraftclient" in lower
+                    is_bot = "bot_main.js" in lower and name not in ("bash", "sh", "zsh")
+                    is_rust = "rust-afk-swarm" in lower and name not in ("bash", "sh", "zsh")
+                    is_mcc = "minecraftclient" in lower and name not in ("bash", "sh", "zsh")
                     is_self = ("uvicorn" in lower or lower.startswith("python")) and ("vmtools" in lower or "vmtools_next" in lower)
-                    if not (is_bot or is_mcc or is_self):
+                    if not (is_bot or is_rust or is_mcc or is_self):
                         continue
                     try:
                         cpu = proc.cpu_percent(interval=None)
@@ -191,7 +192,10 @@ class MonitorCollector:
                     except Exception:
                         continue
 
-                    role = "mineflayer" if is_bot else ("mcc" if is_mcc else "server")
+                    role = (
+                        "mineflayer" if is_bot
+                        else ("rust_afk" if is_rust else ("mcc" if is_mcc else "server"))
+                    )
                     pid = proc.pid
 
                     # 关联实例：优先 VMT_INSTANCE_ID 环境变量（MCC/MF 启动时注入）

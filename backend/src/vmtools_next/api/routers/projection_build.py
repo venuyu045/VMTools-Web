@@ -182,26 +182,41 @@ def _runner_drop(runner_module: Any, task_id: str) -> None:
             pass
 
 
-def _get_mineflayer_client(bot_id: str):
-    """取 mineflayer 会话 client；拿不到 / 未连接 → HTTP 400。"""
+def _get_mineflayer_client(bot_id: str, db: Optional[Session] = None):
+    """取全功能引擎（mineflayer / rust_afk）会话 client；拿不到 / 未连接 → HTTP 400。"""
     try:
         from vmtools_next.main import get_pool_for_engine
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"无法加载主模块：{exc}")
 
+    engine = "mineflayer"
+    if db is not None:
+        try:
+            from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
+            engine = resolve_bot_engine(bot_id, db)
+            if not is_full_feature_engine(engine):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"投影建造仅支持 Mineflayer / Rust Bot：{bot_id} 的引擎为 {engine}",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            engine = "mineflayer"
+
     try:
-        pool = get_pool_for_engine("mineflayer")
+        pool = get_pool_for_engine(engine)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"获取 mineflayer 连接池失败：{exc}")
+        raise HTTPException(status_code=400, detail=f"获取 {engine} 连接池失败：{exc}")
     if pool is None:
-        raise HTTPException(status_code=400, detail="mineflayer 连接池不可用")
+        raise HTTPException(status_code=400, detail=f"{engine} 连接池不可用")
 
     try:
         client = pool.get_client(bot_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"获取 bot 连接失败：{exc}")
     if client is None:
-        raise HTTPException(status_code=400, detail=f"未找到 bot {bot_id} 的 mineflayer 连接")
+        raise HTTPException(status_code=400, detail=f"未找到 bot {bot_id} 的 {engine} 连接")
 
     connected = getattr(client, "is_connected", True)
     if callable(connected):
@@ -210,7 +225,7 @@ def _get_mineflayer_client(bot_id: str):
         except Exception:
             connected = True
     if connected is False:
-        raise HTTPException(status_code=400, detail=f"bot {bot_id} 未连接（mineflayer）")
+        raise HTTPException(status_code=400, detail=f"bot {bot_id} 未连接（{engine}）")
     return client
 
 
@@ -523,7 +538,13 @@ async def start_task(
     bot_id = (body.bot_id if body is not None else None) or task.bot_id
     if not bot_id:
         raise HTTPException(status_code=400, detail="缺少 bot_id")
-    client = _get_mineflayer_client(bot_id)
+    client = _get_mineflayer_client(bot_id, db=db)
+    try:
+        from vmtools_next.core.bot_engine import resolve_bot_engine
+        if resolve_bot_engine(bot_id, db) == "rust_afk" and hasattr(client, "_send_request"):
+            await client._send_request("enable_world", {"enabled": True}, timeout=5.0)
+    except Exception:
+        pass
 
     parser = _litematica_parser()
     try:

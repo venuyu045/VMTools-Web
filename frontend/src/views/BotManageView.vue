@@ -186,7 +186,7 @@
                 :bot-id="selectedInstance.bot_id || ''"
                 :inventory="inventoryData"
                 :loading="inventoryLoading"
-                :clickable="selectedInstance.bot_engine !== 'mineflayer'"
+                :clickable="!['mineflayer', 'rust_afk'].includes(selectedInstance.bot_engine || '')"
                 @refresh="fetchInventory"
                 @action="handleInventoryAction"
                 @drop="handleInventoryDrop"

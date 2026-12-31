@@ -191,9 +191,10 @@ def _resolve_engines_bulk(db: Session, bot_ids) -> dict[str, str]:
             if bot_id and engine and bot_id not in found:
                 found[bot_id] = engine
 
+    from vmtools_next.core.bot_engine import ALL_BOT_ENGINES
     mf_cfg = get_config().mineflayer
     default_engine = getattr(mf_cfg, "default_engine", "mcc") or "mcc"
-    if default_engine not in ("mcc", "mineflayer"):
+    if default_engine not in ALL_BOT_ENGINES:
         default_engine = "mcc"
     return {bid: found.get(bid, default_engine) for bid in ids}
 
@@ -521,9 +522,10 @@ def tasks_overview(
         if tk["status"] == "running":
             for b in tk["bots"]:
                 running_bot_ids.add(b["bot_id"])
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     for b in bots:
         engine = bot_engine_map.get(b.bot_id, "unknown")
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             continue
         manual = manual_map.get(b.bot_id)
         bot_list.append({
@@ -620,11 +622,12 @@ def list_manual_work(
 
     task_by_bot = _batch_current_tasks(db)
 
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     result = []
     for b in bots:
         inst = inst_by_bot.get(b.bot_id)
         engine = (getattr(inst, "bot_engine", None) or "mcc") if inst else "mcc"
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             continue
         sys_task = task_by_bot.get(b.bot_id)
         manual = (
@@ -634,6 +637,7 @@ def list_manual_work(
         result.append({
             "bot_id": b.bot_id,
             "name": b.name or b.bot_id,
+            "engine": engine,
             "status": b.status,  # online/offline/connecting/error
             "manual": manual,
             "system_task": sys_task,

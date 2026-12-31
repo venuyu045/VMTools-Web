@@ -17,7 +17,7 @@ class MccInstanceCreate(BaseModel):
     mc_server_host: str = ""
     mc_server_port: int = 25565
     mc_version: str = "26.2"
-    bot_engine: str = "mcc"  # "mcc" | "mineflayer"
+    bot_engine: str = "mcc"  # "mcc" | "mineflayer" | "rust_afk"
 
     @field_validator("slug")
     @classmethod
@@ -46,7 +46,7 @@ class MccInstanceUpdate(BaseModel):
     mc_server_port: Optional[int] = None
     mc_version: Optional[str] = None
     auto_reconnect: Optional[bool] = None
-    bot_engine: Optional[str] = None  # "mcc" | "mineflayer"
+    bot_engine: Optional[str] = None  # "mcc" | "mineflayer" | "rust_afk"
 
 
 class MccInstanceStartRequest(BaseModel):

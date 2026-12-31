@@ -146,12 +146,13 @@ class WarehouseAutoRescanScheduler:
             await asyncio.sleep(self._poll_interval_s)
 
     def _pick_idle_bot_id(self) -> Optional[str]:
-        from vmtools_next.main import get_mineflayer_pool, get_mcc_pool
+        from vmtools_next.main import get_pool_for_engine
         from vmtools_next.core.bot_work import get_manual_work
         from vmtools_next.data.models.warehouse import ScanQueueModel
 
         candidates: list[str] = []
-        mf_pool = get_mineflayer_pool()
+        # mineflayer 与 rust_afk 共用同一个 MineflayerSessionPool（见 main.get_pool_for_engine）
+        mf_pool = get_pool_for_engine("mineflayer")
         if mf_pool is not None:
             try:
                 clients = getattr(mf_pool, "_clients", {}) or {}
@@ -160,7 +161,7 @@ class WarehouseAutoRescanScheduler:
                         candidates.append(bid)
             except Exception:
                 pass
-        mcc_pool = get_mcc_pool()
+        mcc_pool = get_pool_for_engine("mcc")
         if mcc_pool is not None:
             try:
                 clients = mcc_pool.get_all_clients() if hasattr(mcc_pool, "get_all_clients") else {}
@@ -218,7 +219,7 @@ class WarehouseAutoRescanScheduler:
         bot_id = await asyncio.to_thread(self._pick_idle_bot_id)
         if not bot_id:
             logger.debug(
-                "Warehouse auto-rescan skipped: %d stale warehouse(s) waiting, no idle bot online",
+                "Warehouse auto-rescan skipped: {} stale warehouse(s) waiting, no idle bot online",
                 len(stale_ids),
             )
             return 0
@@ -227,13 +228,13 @@ class WarehouseAutoRescanScheduler:
         res = await mgr.enqueue(target_wh, bot_id, priority=-1)
         if res.get("ok"):
             logger.info(
-                "Auto-enqueued stale warehouse rescan wh=%s bot=%s (remaining_stale=%d)",
+                "Auto-enqueued stale warehouse rescan wh={} bot={} (remaining_stale={})",
                 target_wh,
                 bot_id,
                 len(stale_ids) - 1,
             )
             return 1
-        logger.debug("Auto-rescan enqueue rejected wh=%s bot=%s err=%s", target_wh, bot_id, res.get("error"))
+        logger.debug("Auto-rescan enqueue rejected wh={} bot={} err={}", target_wh, bot_id, res.get("error"))
         return 0
 
 

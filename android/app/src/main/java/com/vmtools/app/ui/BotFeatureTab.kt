@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,12 +52,31 @@ fun BotFeatureTab(
     onUnauthorized: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isRust = item.botEngine.equals("rust_afk", ignoreCase = true) ||
+        item.botEngine.equals("rust", ignoreCase = true)
+    if (isRust) {
+        Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+            BotRuntimeProfileCard(
+                session = session,
+                instanceId = item.instanceId,
+                onUnauthorized = onUnauthorized,
+                isRust = true,
+            )
+            Spacer(Modifier.height(10.dp))
+            RustFullFeaturePanel(
+                session = session,
+                item = item,
+                onUnauthorized = onUnauthorized,
+            )
+        }
+        return
+    }
     if (item.botId.isBlank()) {
         FeatureNotice("该实例未绑定 Bot，无法使用此功能", modifier)
         return
     }
     if (item.botEngine.isNotBlank() && !item.botEngine.equals("mineflayer", ignoreCase = true)) {
-        FeatureNotice("该功能仅 Mineflayer 支持", modifier)
+        FeatureNotice("该功能仅 Mineflayer / Rust 全功能引擎支持", modifier)
         return
     }
 
@@ -214,6 +235,14 @@ fun BotFeatureTab(
     }
 
     Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+        // 运行模式独立卡片（普通 / 挂机 / 超级挂机），仅调整内存与功能模块，不影响登录账号配置。
+        BotRuntimeProfileCard(
+            session = session,
+            instanceId = item.instanceId,
+            onUnauthorized = onUnauthorized,
+        )
+        Spacer(Modifier.height(10.dp))
+
         SectionTitle("永昼 · 自动睡觉", actionLabel = if (loading) "刷新中…" else "刷新", onAction = { reload += 1 })
         if (loadErr != null) {
             VmNoticeBanner("加载失败：$loadErr", tone = NoticeTone.Danger, modifier = Modifier.padding(bottom = 8.dp))
@@ -371,6 +400,201 @@ fun BotFeatureTab(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun BotRuntimeProfileCard(
+    session: Session,
+    instanceId: String,
+    onUnauthorized: (String) -> Unit,
+    isRust: Boolean = false,
+) {
+    val scope = rememberCoroutineScope()
+    var savedProfile by remember(instanceId) { mutableStateOf("normal") }
+    var selectedProfile by remember(instanceId) { mutableStateOf("normal") }
+    var running by remember(instanceId) { mutableStateOf(false) }
+    var loading by remember(instanceId) { mutableStateOf(true) }
+    var busy by remember(instanceId) { mutableStateOf(false) }
+    var okMsg by remember(instanceId) { mutableStateOf<String?>(null) }
+    var errMsg by remember(instanceId) { mutableStateOf<String?>(null) }
+    var confirmRestart by remember(instanceId) { mutableStateOf(false) }
+    var reloadKey by remember(instanceId) { mutableStateOf(0) }
+
+    val options = if (isRust) {
+        listOf(
+            Triple("normal", "Rust 全功能", "原生异步引擎 · 低内存 ~10-25MB · 寻路/建造/打印机/交易/Servux"),
+            Triple("afk", "挂机模式", "精简轮询 · 保留重连与保活 · 超低占用"),
+            Triple("ultra_afk", "超级挂机", "极限裁剪 · 仅维持连接与心跳"),
+        )
+    } else {
+        listOf(
+            Triple("normal", "普通模式", "全功能（建造/扫描/自动交易）"),
+            Triple("afk", "挂机模式", "视距2 · 禁用重型模块 · ~60-85MB"),
+            Triple("ultra_afk", "超级挂机", "极限裁剪 · 48MB堆 · ~45-65MB"),
+        )
+    }
+
+    fun profileLabel(key: String): String = options.firstOrNull { it.first == key }?.second ?: key
+
+    LaunchedEffect(instanceId, reloadKey) {
+        loading = true
+        when (val r = withContext(Dispatchers.IO) {
+            BotManageApi.getRuntimeProfile(session.baseUrl, session.token, instanceId)
+        }) {
+            is ApiResult.Ok -> {
+                val p = r.data.str("profile").ifBlank { "normal" }
+                savedProfile = p
+                selectedProfile = p
+                running = r.data.optBoolean("running", false)
+                errMsg = null
+            }
+            is ApiResult.Err -> {
+                if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                else errMsg = r.message
+            }
+        }
+        loading = false
+    }
+
+    fun applyMode(restart: Boolean) {
+        if (busy) return
+        busy = true
+        okMsg = null
+        errMsg = null
+        scope.launch {
+            when (val r = withContext(Dispatchers.IO) {
+                BotManageApi.setRuntimeProfile(session.baseUrl, session.token, instanceId, selectedProfile, restart)
+            }) {
+                is ApiResult.Ok -> {
+                    val p = r.data.str("profile").ifBlank { selectedProfile }
+                    savedProfile = p
+                    selectedProfile = p
+                    running = r.data.optBoolean("running", running)
+                    val restarted = r.data.optBoolean("restarted", false)
+                    val restartErr = r.data.str("restart_error")
+                    if (restartErr.isNotBlank()) {
+                        errMsg = "模式已保存为${profileLabel(p)}，但重启失败：$restartErr"
+                    } else if (restarted) {
+                        okMsg = "已切换为${profileLabel(p)}并重启 Bot（登录账号未变动）"
+                    } else if (running) {
+                        okMsg = "已保存为${profileLabel(p)}（下次重启 Bot 后生效，账号未变动）"
+                    } else {
+                        okMsg = "已保存为${profileLabel(p)}（启动 Bot 时生效，账号未变动）"
+                    }
+                }
+                is ApiResult.Err -> {
+                    if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                    else errMsg = r.message
+                }
+            }
+            busy = false
+        }
+    }
+
+    SectionTitle(
+        if (isRust) "运行模式 · Rust 全功能引擎" else "运行模式 · 内存优化",
+        actionLabel = if (loading) "读取中…" else "刷新",
+        onAction = { reloadKey += 1 },
+    )
+    if (!okMsg.isNullOrBlank()) {
+        VmNoticeBanner(okMsg ?: "", tone = NoticeTone.Success, onDismiss = { okMsg = null }, modifier = Modifier.padding(bottom = 8.dp))
+    }
+    if (!errMsg.isNullOrBlank()) {
+        VmNoticeBanner(errMsg ?: "", tone = NoticeTone.Danger, onDismiss = { errMsg = null }, modifier = Modifier.padding(bottom = 8.dp))
+    }
+
+    VmCard(padding = 14.dp) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            options.forEach { (key, label, _) ->
+                val selected = selectedProfile == key
+                if (selected) {
+                    PillButton(
+                        text = label,
+                        onClick = { if (!busy) selectedProfile = key },
+                        modifier = Modifier.weight(1f),
+                        bg = if (key == "ultra_afk") VmColors.Success else if (key == "afk") VmColors.Info else VmColors.Ink,
+                        fg = VmColors.White,
+                        fontSize = 12,
+                        verticalPadding = 8.dp,
+                        horizontalPadding = 6.dp,
+                    )
+                } else {
+                    OutlinedPillButton(
+                        text = label,
+                        onClick = { if (!busy) selectedProfile = key },
+                        modifier = Modifier.weight(1f),
+                        fontSize = 12,
+                        verticalPadding = 8.dp,
+                        horizontalPadding = 6.dp,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        val desc = options.firstOrNull { it.first == selectedProfile }?.third.orEmpty()
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SmallTag(
+                text = "当前已保存：${profileLabel(savedProfile)}",
+                fg = if (savedProfile == "normal") VmColors.Ink else VmColors.Success,
+                bg = if (savedProfile == "normal") VmColors.Track else VmColors.SuccessBg,
+            )
+            if (isRust) {
+                SmallTag("rust_afk", fg = VmColors.Success, bg = VmColors.SuccessBg)
+            }
+            if (running) {
+                SmallTag("运行中", fg = VmColors.Success, bg = VmColors.SuccessBg)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "$desc\n仅调整内存上限与功能模块，不会修改或清空登录账号与密码配置。",
+            fontSize = 11.sp,
+            color = VmColors.Muted,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedPillButton(
+                text = "仅保存",
+                onClick = { applyMode(restart = false) },
+                modifier = Modifier.weight(1f),
+                enabled = !busy && !loading,
+                fontSize = 13,
+            )
+            PillButton(
+                text = if (running) "保存并重启" else "保存模式",
+                onClick = {
+                    if (running) confirmRestart = true else applyMode(restart = false)
+                },
+                modifier = Modifier.weight(1f),
+                bg = VmColors.Accent,
+                fg = VmColors.White,
+                enabled = !busy && !loading,
+                fontSize = 13,
+            )
+        }
+    }
+
+    if (confirmRestart) {
+        AlertDialog(
+            onDismissRequest = { confirmRestart = false },
+            title = { Text("确认保存并重启 Bot？") },
+            text = {
+                val warnExtra = if (selectedProfile != "normal") {
+                    "\n\n注意：挂机/超级挂机模式会禁用建造/扫描/寻路等模块，请确认当前没有正在执行的地图画或扫描任务。"
+                } else ""
+                Text("将切换为「${profileLabel(selectedProfile)}」并重启当前 Bot 进程以生效。\n\n登录账号、密码及端口配置保持不变。$warnExtra")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestart = false
+                    applyMode(restart = true)
+                }) { Text("确认重启", color = VmColors.AccentDeep, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestart = false }) { Text("取消") }
+            },
+        )
     }
 }
 

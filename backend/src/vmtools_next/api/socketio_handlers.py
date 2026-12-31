@@ -178,6 +178,9 @@ async def _terminal_manager_for(instance_id: str):
     if engine == "mineflayer":
         from vmtools_next.main import get_mineflayer_process_manager
         return get_mineflayer_process_manager()
+    if engine == "rust_afk":
+        from vmtools_next.main import get_rust_afk_process_manager
+        return get_rust_afk_process_manager()
     from vmtools_next.main import get_mcc_process_manager
     return get_mcc_process_manager()
 

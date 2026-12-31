@@ -399,12 +399,12 @@ fun ProjectionUploadDialog(
         }
     }
 
-    // D4：上传成功后才拉 MF bot 列表：GET /api/app/mf-bots 的 items 中 botId 非空者。
+    // 上传成功后拉取全功能 bot 列表（mineflayer + rust_afk）中 botId 非空者。
     LaunchedEffect(uploaded != null) {
         if (uploaded != null) {
             botsLoading = true
             botsError = null
-            when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
+            when (val r = withContext(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }) {
                 is ApiResult.Ok -> bots = r.data.items.filter { it.botId.isNotBlank() }
                 is ApiResult.Err -> botsError = "加载 Bot 列表失败：${readableError(r)}"
             }

@@ -73,7 +73,7 @@
       <div class="scan-control">
         <el-select
           v-model="selectedBot"
-          placeholder="选择扫描用 Bot（mineflayer）"
+          placeholder="选择扫描用 Bot（MF / Rust）"
           style="width: 260px; margin-right: 12px"
         >
           <el-option
@@ -323,13 +323,13 @@ async function deleteZone(zoneId: string) {
 }
 
 const availableBots = computed(() => {
-  // 仓库扫描走 Servux（mineflayer），只列出 Mineflayer 引擎实例绑定的 Bot
-  const mfBotIds = new Set(
+  // 仓库扫描支持 mineflayer / rust_afk 全功能引擎实例绑定的 Bot
+  const fullBotIds = new Set(
     mccStore.instances
-      .filter(i => (i.bot_engine || '') === 'mineflayer' && i.bot_id)
+      .filter(i => ['mineflayer', 'rust_afk'].includes(i.bot_engine || '') && i.bot_id)
       .map(i => i.bot_id as string)
   )
-  return botStore.bots.filter(b => mfBotIds.has(b.bot_id))
+  return botStore.bots.filter(b => fullBotIds.has(b.bot_id))
 })
 
 const isScanning = computed(() =>

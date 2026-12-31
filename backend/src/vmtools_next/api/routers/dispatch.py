@@ -234,13 +234,14 @@ def list_dispatch_bots(db: Session = Depends(get_db), user=Depends(require_admin
 
     result = []
     seen = set()
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     for b in bots:
         if not b.bot_id:
             continue
         engine = engine_map.get(b.bot_id, "mineflayer")
         snap = snap_map.get(b.bot_id)
-        # 只展示 mineflayer 引擎的 bot，或已有状态快照的 bot（避免 MCC bot 混入调度中心）
-        if engine != "mineflayer" and snap is None:
+        # 展示 mineflayer / rust_afk 全功能引擎 bot，或已有状态快照的 bot（避免纯 MCC 混入）
+        if not is_full_feature_engine(engine) and snap is None:
             continue
         seen.add(b.bot_id)
         status = _snapshot_to_status(snap)

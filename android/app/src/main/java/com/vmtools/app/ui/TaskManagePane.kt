@@ -117,6 +117,7 @@ fun TaskManagePane(
     var botsState by remember { mutableStateOf<UiState<List<ManualWorkBotItem>>>(UiState.Loading) }
     var schedState by remember { mutableStateOf<UiState<List<ScheduledTaskItem>>>(UiState.Loading) }
     var botInstanceMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var botEngineMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var busyBotIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busySchedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var expandedSchedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -141,13 +142,15 @@ fun TaskManagePane(
         val (br, sr, mfR) = coroutineScope {
             val b = async(Dispatchers.IO) { TasksDispatchApi.getManualWork(session.baseUrl, session.token) }
             val s = async(Dispatchers.IO) { TasksDispatchApi.listScheduled(session.baseUrl, session.token) }
-            val m = async(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }
+            val m = async(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }
             Triple(b.await(), s.await(), m.await())
         }
         when (mfR) {
             is ApiResult.Ok -> {
                 botInstanceMap = mfR.data.items.filter { it.botId.isNotBlank() && it.instanceId.isNotBlank() }
                     .associate { it.botId to it.instanceId }
+                botEngineMap = mfR.data.items.filter { it.botId.isNotBlank() }
+                    .associate { it.botId to it.botEngine }
             }
             else -> {}
         }
@@ -297,12 +300,13 @@ fun TaskManagePane(
             is UiState.Error -> VmCard { ErrorView(bs.message, onRetry = { reload += 1 }) }
             is UiState.Success -> {
                 if (bs.data.isEmpty()) {
-                    VmCard { EmptyView("暂无 MF Bot", hint = "请先在管理页创建 mineflayer 实例并分配 bot_id。") }
+                    VmCard { EmptyView("暂无可用 Bot", hint = "请先在管理页创建 mineflayer 或 rust_afk 实例并分配 bot_id。") }
                 } else {
                     bs.data.forEach { bot ->
                         ManualWorkBotCard(
                             session = session,
                             instanceId = botInstanceMap[bot.botId].orEmpty(),
+                            engine = botEngineMap[bot.botId].orEmpty(),
                             bot = bot,
                             busy = bot.botId in busyBotIds,
                             onToggle = { turnOn ->
@@ -592,12 +596,18 @@ private fun ScheduledTaskCard(
 private fun ManualWorkBotCard(
     session: Session,
     instanceId: String,
+    engine: String,
     bot: ManualWorkBotItem,
     busy: Boolean,
     onToggle: (Boolean) -> Unit,
     onEditName: () -> Unit,
 ) {
     val (stLabel, stColors) = manualBotStatusLabel(bot.status)
+    val avatarSubTab = when (engine.trim().lowercase()) {
+        "rust_afk", "rust" -> 2
+        "mcc" -> 1
+        else -> 0
+    }
     VmCard(
         modifier = Modifier.padding(bottom = 8.dp),
         padding = 12.dp,
@@ -608,7 +618,7 @@ private fun ManualWorkBotCard(
             if (instanceId.isNotBlank()) {
                 BotAvatar(
                     session = session,
-                    subTab = 0,
+                    subTab = avatarSubTab,
                     instanceId = instanceId,
                     name = bot.name.ifBlank { bot.botId },
                     size = 36.dp,

@@ -65,8 +65,17 @@ fun BotStatusScreen(
     onUnauthorized: (String) -> Unit,
 ) {
     val isMf = engine == "mineflayer"
-    val title = if (isMf) "MF 状态" else "MCC 状态"
-    val engineLabel = if (isMf) "MF" else "MCC"
+    val isRust = engine == "rust_afk"
+    val title = when {
+        isMf -> "MF 状态"
+        isRust -> "Rust 状态"
+        else -> "MCC 状态"
+    }
+    val engineLabel = when {
+        isMf -> "MF"
+        isRust -> "Rust"
+        else -> "MCC"
+    }
 
     var state by remember(engine) { mutableStateOf<UiState<BotStatusOverview>>(UiState.Loading) }
     var reload by remember(engine) { mutableStateOf(0) }

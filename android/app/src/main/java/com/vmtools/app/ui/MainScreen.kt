@@ -1,8 +1,8 @@
 package com.vmtools.app.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,6 +30,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import com.vmtools.app.R
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.screens.MonitorScreen
+import com.vmtools.app.ui.screens.PlayerListScreen
 import com.vmtools.app.ui.theme.VmColors
 
 /** 底部 4 Tab：主页 / 任务 / 管理 / 我的。 */
@@ -67,7 +71,7 @@ fun MainScreen(
     var statusEngine by remember { mutableStateOf<String?>(null) }
     // 支持按 botId / botName / slug 跳转到管理页后自动解析成真实 instanceId（避免直接传 botId 进详情页 404）。
     var pendingBotLookup by remember { mutableStateOf<Pair<String, Int>?>(null) }
-    // 二级 overlay：null | "hub" | "projection" | "auto_trade" | "warehouse"
+    // 二级 overlay：null | "hub" | "projection" | "auto_trade" | "warehouse" | "monitor" | "player_list"
     var overlay by remember { mutableStateOf<String?>(null) }
     var overlayReturnToHub by remember { mutableStateOf(false) }
     var overlayWarehouseId by remember { mutableStateOf<String?>(null) }
@@ -140,6 +144,7 @@ fun MainScreen(
     }
 
     // 统一关闭 Scaffold 自动 WindowInsets，由顶部 statusBarsPadding 与底栏/二级页 navigationBarsPadding 单点消费，彻底消除双重留白与状态栏截断。
+    // 底部导航栏外层保持透明，避免矩形背景硬切与圆角胶囊产生「外方内圆」的视觉割裂。
     Scaffold(
         containerColor = VmColors.Bg,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -148,7 +153,6 @@ fun MainScreen(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .background(VmColors.Bg)
                         .navigationBarsPadding()
                         .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
                 ) {
@@ -199,6 +203,7 @@ fun MainScreen(
                             tab = MainTab.Tasks
                         },
                         onOpenMonitor = { openOverlay("monitor", true, null) },
+                        onOpenPlayerList = { openOverlay("player_list", true, null) },
                     )
                     "projection" -> ProjectionBuildScreen(
                         session = session,
@@ -217,6 +222,11 @@ fun MainScreen(
                         onUnauthorized = onUnauthorized,
                     )
                     "monitor" -> MonitorScreen(
+                        session = session,
+                        onBack = { closeOverlay() },
+                        onUnauthorized = onUnauthorized,
+                    )
+                    "player_list" -> PlayerListScreen(
                         session = session,
                         onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
@@ -328,7 +338,9 @@ fun MainScreen(
  * 底部浮动导航栏：
  * - 图标一律使用 24dp vector drawable，居中放在 46×28dp 胶囊容器里；
  * - 「任务」Tab 在存在运行中任务时显示克制的右上角小圆点；
- * - 二级详情页自动隐藏，给终端输入框、表单和移动摇杆腾出完整高度。
+ * - 二级详情页自动隐藏，给终端输入框、表单和移动摇杆腾出完整高度；
+ * - 使用 Skia drawRoundRect 手绘多层同圆角柔和投影，替代 Material3 Surface(shadowElevation)，
+ *   彻底消除部分 Android ROM 下圆角胶囊外侧出现方形阴影/边界残影的问题。
  */
 @Composable
 private fun VmBottomBar(
@@ -336,15 +348,39 @@ private fun VmBottomBar(
     runningTaskCount: Int = 0,
     onSelect: (MainTab) -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-        color = VmColors.Elev,
-        border = BorderStroke(1.dp, VmColors.Border),
-        shadowElevation = 4.dp,
+    val barHeight = 62.dp
+    val cornerRadiusDp = barHeight / 2 // 真胶囊圆角（31.dp），消除四角平直段
+    val barShape = RoundedCornerShape(cornerRadiusDp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                val r = cornerRadiusDp.toPx()
+                // 由外到内叠加三层低透明度圆角阴影，严格贴合胶囊轮廓且不产生方形边界
+                val layers = listOf(
+                    Triple(6.dp.toPx(), 4.dp.toPx(), 0.035f),
+                    Triple(3.dp.toPx(), 2.dp.toPx(), 0.045f),
+                    Triple(1.dp.toPx(), 1.dp.toPx(), 0.055f),
+                )
+                layers.forEach { (spread, yOffset, alpha) ->
+                    drawRoundRect(
+                        color = VmColors.Ink.copy(alpha = alpha),
+                        topLeft = Offset(-spread / 2f, yOffset - spread / 2f),
+                        size = Size(size.width + spread, size.height + spread),
+                        cornerRadius = CornerRadius(r + spread / 2f, r + spread / 2f),
+                    )
+                }
+            }
+            .clip(barShape)
+            .background(VmColors.Elev, barShape)
+            .border(1.dp, VmColors.Border, barShape),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().height(62.dp).padding(horizontal = 6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barHeight)
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MainTab.values().forEach { item ->
@@ -354,9 +390,9 @@ private fun VmBottomBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(20.dp))
-                        .clickable { onSelect(item) }
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(25.dp))
+                        .clickable { onSelect(item) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {

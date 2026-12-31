@@ -35,7 +35,7 @@ def _pick_connect_port(inst, engine: str, fallback_port):
     端口失败、只能重启实例。此处在 MF 引擎下优先用 ws_port。
     """
     if inst is not None:
-        if engine == "mineflayer":
+        if engine in ("mineflayer", "rust_afk"):
             return getattr(inst, "ws_port", None) or getattr(inst, "mcp_port", None) or fallback_port
         return getattr(inst, "mcp_port", None) or fallback_port
     return fallback_port
@@ -232,7 +232,7 @@ def bot_status_overview(engine: str = "mcc",
                         db: Session = Depends(get_db), user=Depends(get_optional_user)):
     """每个 bot 的实时状态：在线情况/血量/饱食度/坐标/最近领地/当前工作。
 
-    ``engine``：'mcc' | 'mineflayer'（MCC 状态与 MF 状态共用同一接口）。
+    ``engine``：'mcc' | 'mineflayer' | 'rust_afk' | 'all'（支持单引擎或跨引擎查询）。
 
     性能：批量预取实例映射/当前任务，替代逐 bot 的多次 DB 查询，
     避免大量 bot 时状态页切换卡顿。
@@ -346,7 +346,7 @@ def bot_status_overview(engine: str = "mcc",
         inst = inst_by_bot.get(b.bot_id)
         # 引擎判定：优先实例声明的 bot_engine，无实例时回退配置默认
         engine_of_bot = (getattr(inst, "bot_engine", None) or "mcc") if inst else "mcc"
-        if engine_of_bot != engine:
+        if engine != "all" and engine_of_bot != engine:
             continue
         # 解析坐标（MccSessionPool/MineflayerSessionPool 定期写入的 JSON）
         loc = None
@@ -748,10 +748,10 @@ async def inventory_scan_containers(bot_id: str,
                                     user=Depends(require_admin)):
     """扫描 bot 已加载区块内的全部容器方块（坐标列表，前端展示+前往）。"""
     _get_scoped_bot(db, user, bot_id)
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     engine = resolve_bot_engine(bot_id, db)
-    if engine != "mineflayer":
-        raise HTTPException(400, "容器功能仅支持 mineflayer 引擎")
+    if not is_full_feature_engine(engine):
+        raise HTTPException(400, "容器功能仅支持 mineflayer / rust_afk 引擎")
     client, owned = await _get_mcp_client(bot_id)
     try:
         result = await client.scan_loaded_containers(max_count=max_count)
@@ -1131,14 +1131,14 @@ async def bot_look(bot_id: str, data: LookRequest,
         if owned: await client.disconnect()
 
 
-# ── 战斗（自动攻击 / 手动攻击 / 守护，2026-08-10，仅 mineflayer） ──
+# ── 战斗（自动攻击 / 手动攻击 / 守护，支持 mineflayer / rust_afk） ──
 async def _get_combat_client(bot_id: str, db: Session, user) -> tuple:
-    """获取战斗 client（仅 mineflayer 引擎；MCC 不支持）。"""
+    """获取战斗 client（mineflayer / rust_afk 引擎；MCC 不支持）。"""
     _get_scoped_bot(db, user, bot_id)
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     engine = resolve_bot_engine(bot_id, db)
-    if engine != "mineflayer":
-        raise HTTPException(400, "战斗功能仅支持 mineflayer 引擎（MCC 请用 MinecraftClient.ini 的 AutoAttack）")
+    if not is_full_feature_engine(engine):
+        raise HTTPException(400, "战斗功能仅支持 mineflayer / rust_afk 引擎（MCC 请用 MinecraftClient.ini 的 AutoAttack）")
     return await _get_mcp_client(bot_id)
 
 
@@ -1331,12 +1331,12 @@ def _auto_sleep_plugin():
 
 
 async def _get_sleep_client(bot_id: str, db: Session, user) -> tuple:
-    """获取睡觉 client（仅 mineflayer 引擎）。"""
+    """获取睡觉 client（mineflayer / rust_afk 引擎）。"""
     _get_scoped_bot(db, user, bot_id)
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     engine = resolve_bot_engine(bot_id, db)
-    if engine != "mineflayer":
-        raise HTTPException(400, "永昼（睡觉）功能仅支持 mineflayer 引擎")
+    if not is_full_feature_engine(engine):
+        raise HTTPException(400, "永昼（睡觉）功能仅支持 mineflayer / rust_afk 引擎")
     return await _get_mcp_client(bot_id)
 
 

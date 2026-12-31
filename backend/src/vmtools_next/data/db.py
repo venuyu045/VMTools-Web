@@ -352,9 +352,9 @@ def _run_lightweight_migrations(engine) -> None:
                         conn.execute(text("ALTER TABLE scan_status ADD COLUMN finished_at DATETIME"))
                 except Exception as _e:
                     logger.warning("scan_status migration check: {}", _e)
-                # container_items / container_item_details 动态增量同步扩展列（updated_at / source）
+                # container_items / container_item_details / warehouse_scan_snapshots 动态增量同步扩展列（updated_at / source）
                 try:
-                    for _tbl in ("container_items", "container_item_details"):
+                    for _tbl in ("container_items", "container_item_details", "warehouse_scan_snapshots"):
                         _cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({_tbl})")).fetchall()}
                         if _cols:
                             if "updated_at" not in _cols:

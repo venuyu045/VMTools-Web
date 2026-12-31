@@ -83,8 +83,8 @@ const props = defineProps<{
 }>()
 
 const engine = computed(() => props.engine || 'mcc')
-const title = computed(() => props.title || (engine.value === 'mineflayer' ? 'MF 状态' : 'MCC 状态'))
-const engineLabel = computed(() => (engine.value === 'mineflayer' ? 'MF' : 'MCC'))
+const title = computed(() => props.title || (engine.value === 'mineflayer' ? 'MF 状态' : (engine.value === 'rust_afk' ? 'Rust 状态' : 'MCC 状态')))
+const engineLabel = computed(() => (engine.value === 'mineflayer' ? 'MF' : (engine.value === 'rust_afk' ? 'RUST' : 'MCC')))
 
 interface NearestResidence {
   label: string

@@ -1,0 +1,117 @@
+# VMTools Mineflayer 挂机与低内存独立配置文件（示例模板）
+#
+# 用法：
+#   - 默认路径：backend/config/afk.yaml（可用环境变量 VMT_AFK_CONFIG_PATH 覆盖）
+#   - 文件支持热重载（进程管理器每次启动 Bot 时按 mtime 自动重读，无需重启后端）
+#   - 本文件缺失或字段未填写时，自动回退内置安全默认值，绝不会导致启动失败
+#
+# 内存参考（单进程 RSS，含 Node 运行时 + mineflayer）：
+#   - normal    : 全功能（地图画/投影/自动交易/扫描），不限制 V8 堆，约 120~350MB+
+#   - afk       : 推荐挂机档（视距 2 + 禁用无用插件/handler + 堆限额 64MB），目标 ~55~85MB
+#   - ultra_afk : 极限挂机档（进一步禁用 sleep/movement/blocks，堆限额 48MB），目标 ~45~65MB
+#
+# ⚠️ 盲区提示：
+#   1. 千万不要把跑地图画/投影建造/仓库扫描的 Bot 设为 afk/ultra_afk（缺少 printer/servux/pathfinder 会导致功能不可用或 OOM）。
+#   2. 若同时挂 10+ 个账号，即使每进程 55MB 合计仍会超过 550MB；若要全局 <100MB 需采用单进程多 Bot 或 MCC/原生轻量客户端。
+#   3. Node 18（当前生产）与 Node 24（容器）均完整支持 --max-old-space-size / --max-semi-space-size / --optimize-for-size / --expose-gc。
+
+enabled: true
+
+# 全局默认档位：normal | afk | ultra_afk
+# 默认保持 normal，避免影响已有建造/扫描 Bot；请在 bot_overrides 中为挂机 Bot 指定 afk / ultra_afk。
+default_profile: normal
+
+profiles:
+  normal:
+    # 0 = 不传 V8 堆上限，沿用 Node 默认，避免大型地图画/扫描 OOM
+    max_old_space_size_mb: 0
+    max_semi_space_size_mb: 0
+    optimize_for_size: false
+    # 0 = 不强制覆盖 mineflayer 默认视距
+    view_distance: 0
+    disable_unused_plugins: false
+    disable_pathfinder: false
+    disabled_handlers: []
+    unload_far_chunks: false
+    chunk_keep_radius: 4
+    chunk_prune_interval_ms: 30000
+    gc_interval_ms: 0
+    status_interval_ms: 5000
+
+  afk:
+    max_old_space_size_mb: 64
+    max_semi_space_size_mb: 4
+    optimize_for_size: true
+    view_distance: 2
+    disable_unused_plugins: true
+    disable_pathfinder: true
+    # printer 单模块加载即多占约 11.8MB RSS
+    disabled_handlers:
+      - printer
+      - villager_trade
+      - servux
+      - combat
+    unload_far_chunks: true
+    chunk_keep_radius: 1
+    chunk_prune_interval_ms: 20000
+    gc_interval_ms: 60000
+    status_interval_ms: 10000
+
+  ultra_afk:
+    max_old_space_size_mb: 48
+    max_semi_space_size_mb: 2
+    optimize_for_size: true
+    view_distance: 2
+    disable_unused_plugins: true
+    disable_pathfinder: true
+    disabled_handlers:
+      - printer
+      - villager_trade
+      - servux
+      - combat
+      - sleep
+      - movement
+      - blocks
+    unload_far_chunks: true
+    chunk_keep_radius: 0
+    chunk_prune_interval_ms: 15000
+    gc_interval_ms: 30000
+    status_interval_ms: 15000
+
+# 挂机插件默认配置收口（数据库 plugin_states 已有值时优先使用数据库值，保证向后兼容）
+auto_afk_plugins:
+  auto_afk:
+    apply_on_spawn: true
+    delay_ms: 6000
+  auto_afkfarm:
+    apply_on_spawn: true
+    delay_ms: 6000
+    ensure_enabled: true
+    max_reenable_attempts: 2
+  auto_afk_super:
+    apply_on_spawn: true
+    delay_ms: 6000
+    confirm_delay_ms: 6000
+
+# 聊天编码兼容与终端乱码折叠策略
+chat_compat:
+  # 在 protodef 层无损还原 CESU-8 / Java Modified UTF-8 代理对（如 📣）
+  fix_cesu8: true
+  # 对服务端已发出的字面量 U+FFFD（）连续 >= fold_min_run 个时折叠为 [?×N]
+  fold_replacement_chars: true
+  fold_min_run: 3
+
+# 内存软告警阈值（MB），0 表示关闭告警日志
+memory_guard:
+  warn_rss_mb: 95
+
+# 按实例 ID / slug / bot_id 单独覆盖档位或任意字段（示例已注释）
+bot_overrides: {}
+  # mf-001:
+  #   profile: normal
+  # mf-afk-01:
+  #   profile: afk
+  # mf-afk-02:
+  #   profile: ultra_afk
+  #   view_distance: 2
+  #   max_old_space_size_mb: 48

@@ -1466,7 +1466,7 @@ private fun AddBotDialog(
     var error by remember { mutableStateOf<String?>(null) }
     var candidates by remember { mutableStateOf<List<MfBotItem>>(emptyList()) }
     LaunchedEffect(Unit) {
-        when (val r = withContext(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }) {
+        when (val r = withContext(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }) {
             // 后端 /api/build/map-art/tasks/{id}/bots 接收并匹配的是 bot_id（非 instance_id）
             is ApiResult.Ok -> candidates = r.data.items.filter { it.botId.isNotBlank() && it.botId !in existingIds }
             is ApiResult.Err -> {
@@ -1488,7 +1488,7 @@ private fun AddBotDialog(
                 when {
                     loading -> Text("加载 Bot 列表…", fontSize = 13.sp, color = VmColors.Muted)
                     error != null -> VmNoticeBanner("加载失败：$error", tone = NoticeTone.Danger)
-                    candidates.isEmpty() -> Text("没有可添加的 Bot（仅支持已分配 bot_id 的 Mineflayer 实例）", fontSize = 13.sp, color = VmColors.Muted)
+                    candidates.isEmpty() -> Text("没有可添加的 Bot（仅支持已分配 bot_id 的 Mineflayer / Rust 实例）", fontSize = 13.sp, color = VmColors.Muted)
                     else -> candidates.forEach { b ->
                         Row(
                             Modifier

@@ -191,7 +191,7 @@ fun DispatchCenterPane(
             val a = async(Dispatchers.IO) { TasksDispatchApi.getOverview(session.baseUrl, session.token) }
             val b = async(Dispatchers.IO) { TasksDispatchApi.getServer(session.baseUrl, session.token) }
             val c = async(Dispatchers.IO) { TasksDispatchApi.listDispatchBots(session.baseUrl, session.token) }
-            val d = async(Dispatchers.IO) { ApiClient.mfBots(session.baseUrl, session.token) }
+            val d = async(Dispatchers.IO) { ApiClient.fullBots(session.baseUrl, session.token) }
             listOf(a.await(), b.await(), c.await(), d.await())
         }
         @Suppress("UNCHECKED_CAST")
@@ -378,7 +378,7 @@ fun DispatchCenterPane(
             is UiState.Success -> {
                 if (bs.data.isEmpty()) {
                     VmCard(modifier = Modifier.padding(bottom = 8.dp)) {
-                        EmptyView("暂无调度 Bot", hint = "需创建 mineflayer 实例后才会在此显示。")
+                        EmptyView("暂无调度 Bot", hint = "需创建 mineflayer 或 rust_afk 实例后才会在此显示。")
                     }
                 } else {
                     bs.data.forEach { bot ->
@@ -826,7 +826,11 @@ private fun DispatchBotCard(
     onSaveAfk: (DispatchAfkConfig) -> Unit,
 ) {
     val (regionText, regionColors) = dispatchRegionMeta(bot.regionLabel)
-    val subTab = if (bot.engine.equals("mcc", true)) 1 else 0
+    val subTab = when (bot.engine.trim().lowercase()) {
+        "mcc" -> 1
+        "rust_afk", "rust" -> 2
+        else -> 0
+    }
     val posStr = if (bot.posX != null && bot.posY != null && bot.posZ != null) {
         "${bot.posX.toInt()}, ${bot.posY.toInt()}, ${bot.posZ.toInt()}"
     } else "坐标未知"

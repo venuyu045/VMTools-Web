@@ -318,7 +318,11 @@ fun BotAvatar(
         }
 
         // 3) 本地无缓存或已过期 → 携带 ETag 静默拉取/校验；失败时保留磁盘旧图
-        val basePath = if (subTab == 0) "/api/app/mf-bots" else "/api/app/mcc-instances"
+        val basePath = when (subTab) {
+            0 -> "/api/app/mf-bots"
+            2 -> "/api/app/rust-bots"
+            else -> "/api/app/mcc-instances"
+        }
         val encId = ApiClient.encPath(instanceId)
         val loaded = BotAvatarCache.fetchAndCache(
             key = key,

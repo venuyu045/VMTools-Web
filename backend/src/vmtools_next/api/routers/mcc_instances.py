@@ -63,6 +63,12 @@ def _process_manager(bot_engine: str = "mcc"):
         if not manager:
             raise RuntimeError("Mineflayer process manager not initialized")
         return manager
+    if bot_engine == "rust_afk":
+        from vmtools_next.main import get_rust_afk_process_manager
+        manager = get_rust_afk_process_manager()
+        if not manager:
+            raise RuntimeError("Rust AFK process manager not initialized")
+        return manager
 
     from vmtools_next.main import get_mcc_process_manager
     manager = get_mcc_process_manager()
@@ -766,3 +772,121 @@ def save_account_config(
         if isinstance(exc, HTTPException):
             raise
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{instance_id}/runtime-profile")
+def get_instance_runtime_profile(
+    instance_id: str,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_admin),
+):
+    """查询指定 Mineflayer / Rust 实例的运行模式（普通/全功能 / 挂机 / 超级挂机）。
+
+    完全独立于登录账号与密码配置（不读取/不修改 account_profile_id / mc_username）。
+    """
+    from vmtools_next.core.afk_config import get_bot_runtime_profile_info
+
+    instance = service.get_instance(db, user, instance_id)
+    engine = getattr(instance, "bot_engine", "mcc") or "mcc"
+    if engine not in ("mineflayer", "rust_afk"):
+        return {
+            "supported": False,
+            "engine": engine,
+            "instance_id": instance.instance_id,
+            "profile": "normal",
+            "available_profiles": [],
+            "running": False,
+            "message": "仅 Mineflayer / Rust 引擎支持运行模式切换",
+        }
+
+    info = get_bot_runtime_profile_info(
+        instance_id=instance.instance_id,
+        slug=instance.slug or "",
+        bot_id=instance.bot_id or "",
+    )
+    try:
+        mgr = _process_manager(engine)
+        running = bool(mgr.is_running(instance.instance_id))
+    except RuntimeError:
+        running = instance.status in ("running", "starting")
+
+    return {
+        "supported": True,
+        "engine": engine,
+        "instance_id": instance.instance_id,
+        "running": running,
+        "restart_required": running,
+        **info,
+    }
+
+
+@router.put("/{instance_id}/runtime-profile")
+async def update_instance_runtime_profile(
+    instance_id: str,
+    data: dict,
+    db: Session = Depends(get_db),
+    user: UserModel = Depends(require_admin),
+):
+    """切换指定 Mineflayer / Rust 实例的运行模式（normal / afk / ultra_afk）。
+
+    设计保证：
+      - 只原子写入 backend/config/afk.yaml 的 bot_overrides[instance_id].profile；
+      - 绝不修改 account_profile_id / mc_username / mc_server_host / 密码等账号配置；
+      - restart=True 且当前正在运行时，以 preserve_desired_state=True 优雅重启，账号原样重连。
+    """
+    from vmtools_next.core.afk_config import VALID_PROFILES, set_bot_runtime_profile
+
+    instance = service.get_instance(db, user, instance_id)
+    engine = getattr(instance, "bot_engine", "mcc") or "mcc"
+    if engine not in ("mineflayer", "rust_afk"):
+        raise HTTPException(status_code=400, detail="仅 Mineflayer / Rust 实例支持切换运行模式")
+
+    target_profile = str((data or {}).get("profile") or "").strip().lower()
+    if target_profile not in VALID_PROFILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的模式: {target_profile!r}，可选: {', '.join(VALID_PROFILES)}",
+        )
+    restart = bool((data or {}).get("restart", False))
+
+    info = set_bot_runtime_profile(
+        instance_id=instance.instance_id,
+        profile_name=target_profile,
+        slug=instance.slug or "",
+        bot_id=instance.bot_id or "",
+    )
+    audit.log(
+        db,
+        user=user,
+        action="instance.runtime_profile",
+        resource_type="instance",
+        instance_id=instance.instance_id,
+        after={"profile": target_profile, "restart": restart},
+    )
+    db.commit()
+
+    restarted = False
+    running = False
+    restart_error = ""
+    try:
+        mgr = _process_manager(engine)
+        running = bool(mgr.is_running(instance.instance_id))
+        if restart and running:
+            await mgr.stop_instance(instance.instance_id, preserve_desired_state=True)
+            await mgr.start_instance(instance.instance_id)
+            restarted = True
+            running = bool(mgr.is_running(instance.instance_id))
+    except Exception as exc:
+        restart_error = str(exc)
+        logger.warning("Runtime profile restart failed for %s: %s", instance_id[:8], exc)
+
+    return {
+        "supported": True,
+        "engine": engine,
+        "instance_id": instance.instance_id,
+        "running": running,
+        "restarted": restarted,
+        "restart_error": restart_error or None,
+        "restart_required": bool(running and not restarted),
+        **info,
+    }
