@@ -1,0 +1,2137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VMTools AI 冰船离线模拟器与优化工作台</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #11192e;
+    --panel-2: #16223d;
+    --border: #253458;
+    --text: #e6eefc;
+    --muted: #8ea3c9;
+    --accent: #38bdf8;
+    --accent-2: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: grid;
+    grid-template-rows: 48px 1fr;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: #0d1428;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(56,189,248,0.16);
+    color: var(--accent);
+    border: 1px solid rgba(56,189,248,0.35);
+    font-weight: 600;
+  }
+  .mode-tabs { display: flex; gap: 6px; }
+  .tab {
+    padding: 6px 14px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 13px;
+    transition: all 0.15s;
+  }
+  .tab.active {
+    background: rgba(56,189,248,0.2);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  main {
+    display: grid;
+    grid-template-columns: 1fr 360px;
+    min-height: 0;
+  }
+  .canvas-wrap {
+    position: relative;
+    background: #080d1a;
+    overflow: hidden;
+  }
+  canvas#trackCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  canvas#trackCanvas:active { cursor: grabbing; }
+  .hud-top {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .hud-card {
+    background: rgba(11,16,32,0.84);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    backdrop-filter: blur(6px);
+    font-size: 12px;
+  }
+  .hud-card .lbl { color: var(--muted); font-size: 10px; display: block; }
+  .hud-card .val { font-family: Consolas, monospace; font-size: 14px; font-weight: 700; color: #fff; }
+  .hud-bottom {
+    position: absolute;
+    bottom: 12px;
+    left: 12px;
+    right: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  .keys-box {
+    display: flex;
+    gap: 5px;
+    background: rgba(11,16,32,0.86);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+  }
+  .key-cap {
+    width: 28px;
+    height: 26px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+    background: #10182b;
+  }
+  .key-cap.on {
+    background: var(--accent);
+    color: #061224;
+    border-color: #7dd3fc;
+    box-shadow: 0 0 10px rgba(56,189,248,0.6);
+  }
+  .legend {
+    background: rgba(11,16,32,0.84);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    gap: 10px;
+  }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .section h3 {
+    font-size: 13px;
+    color: #dbeafe;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  select, input[type="number"], input[type="text"] {
+    background: #0d1527;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  input[type="range"] { width: 135px; accent-color: var(--accent); }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  button.btn {
+    flex: 1;
+    min-width: 84px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #1b2a4a;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  button.btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.btn.success { background: #15803d; border-color: #22c55e; color: #fff; }
+  button.btn.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
+  button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+  }
+  .stat-cell {
+    background: #0d1527;
+    border: 1px solid #1e2d4d;
+    border-radius: 6px;
+    padding: 6px 8px;
+  }
+  .stat-cell span { display: block; color: var(--muted); font-size: 10px; font-family: "Segoe UI", sans-serif; }
+  canvas#chartCanvas {
+    width: 100%;
+    height: 110px;
+    background: #0a1020;
+    border: 1px solid #1e2d4d;
+    border-radius: 6px;
+    display: block;
+  }
+  .plan-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .plan-toolbar button.btn {
+    flex: 0 0 auto;
+    min-width: 0;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .plan-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .plan-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: #0d1527;
+    border: 1px solid #1e2d4d;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .plan-item-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .plan-item-info { min-width: 0; flex: 1; }
+  .plan-item-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .plan-item-actions { display: flex; gap: 4px; flex: 0 0 auto; }
+  .plan-item-actions button.btn { flex: 0 0 auto; min-width: 44px; padding: 4px 7px; font-size: 11px; }
+  .plan-tag {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 4px;
+    border-radius: 4px;
+    font-size: 9px;
+    color: #38bdf8;
+    border: 1px solid rgba(56,189,248,0.4);
+    background: rgba(56,189,248,0.12);
+  }
+  .plan-item .meta { color: var(--muted); font-size: 10px; }
+  .progress {
+    height: 6px;
+    background: #0a1020;
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid #1e2d4d;
+  }
+  .progress > div { height: 100%; background: linear-gradient(90deg, #0284c7, #22c55e); width: 0%; transition: width 0.12s; }
+  .log {
+    background: #080d1a;
+    border: 1px solid #1e2d4d;
+    border-radius: 6px;
+    padding: 7px 8px;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    color: #9fb7e0;
+    max-height: 110px;
+    overflow-y: auto;
+    line-height: 1.45;
+  }
+  label.chk { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>VMTools AI 冰船离线模拟器</span>
+    <span class="badge">MC 26.3 · 逆时针(-X) · Y=64</span>
+  </div>
+  <div class="mode-tabs">
+    <button class="tab active" id="tabDrive">手动试驾 (WASD)</button>
+    <button class="tab" id="tabReplay">方案回放 &amp; 检视</button>
+    <button class="tab" id="tabFit">重置视角</button>
+  </div>
+</header>
+
+<main>
+  <div class="canvas-wrap">
+    <canvas id="trackCanvas"></canvas>
+
+    <div class="hud-top">
+      <div class="hud-card"><span class="lbl">世界坐标 (X, Y, Z)</span><span class="val" id="hudPos">-</span></div>
+      <div class="hud-card"><span class="lbl">速度 (m/s · 格/t)</span><span class="val" id="hudSpd">0.0 · 0.00</span></div>
+      <div class="hud-card"><span class="lbl">航向 / 漂移角</span><span class="val" id="hudYaw">90° / 0°</span></div>
+      <div class="hud-card"><span class="lbl">脚下摩擦系数</span><span class="val" id="hudFric">0.980</span></div>
+      <div class="hud-card"><span class="lbl">计时 / 检查点</span><span class="val" id="hudLap">0.00s · 0/27</span></div>
+    </div>
+
+    <div id="iterBanner" style="display:none;position:absolute;top:66px;left:12px;background:rgba(2,132,199,0.22);border:1px solid #38bdf8;border-radius:8px;padding:6px 12px;font-size:12px;font-family:Consolas,monospace;color:#e0f2fe;backdrop-filter:blur(6px);pointer-events:none">
+      正在迭代...
+    </div>
+
+    <div class="hud-bottom">
+      <div class="keys-box">
+        <div class="key-cap" id="kW">W</div>
+        <div class="key-cap" id="kA">A</div>
+        <div class="key-cap" id="kS">S</div>
+        <div class="key-cap" id="kD">D</div>
+      </div>
+      <div class="legend">
+        <span><i class="sw" style="background:#5b9bd5"></i>浮冰</span>
+        <span><i class="sw" style="background:#00e5ff"></i>蓝冰</span>
+        <span><i class="sw" style="background:#65d45e"></i>黏液块</span>
+        <span><i class="sw" style="background:#1c2333"></i>黑混凝土</span>
+        <span><i class="sw" style="background:#f97316"></i>栅栏/障碍</span>
+        <span><i class="sw" style="background:#e879f9"></i>发车门</span>
+        <span><i class="sw" style="background:#facc15"></i>动态活塞</span>
+      </div>
+    </div>
+  </div>
+
+  <aside>
+    <div class="section">
+      <h3>赛道环境与显示</h3>
+      <div class="row">
+        <span>动态活塞模式 (X=3371)</span>
+        <select id="selDynamic">
+          <option value="up" selected>全升起（最保守）</option>
+          <option value="down">全收起</option>
+          <option value="wave">波浪循环</option>
+          <option value="random">随机闪烁</option>
+        </select>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="chkGateOpen" checked />发车门已开闸</label>
+        <label class="chk"><input type="checkbox" id="chkBanners" checked />显示白旗</label>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="chkCenter" checked />中心线与检查点</label>
+        <label class="chk"><input type="checkbox" id="chkFollow" />镜头跟随船体</label>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>离线优化与导出方案</h3>
+      <div class="row">
+        <span>优化预设</span>
+        <select id="selPreset">
+          <option value="robust" selected>稳健挂机（余量 0.25）</option>
+          <option value="extreme">极限冲榜（余量 0.08）</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>出白线走黑混凝土</span>
+        <select id="selConcrete">
+          <option value="free" selected>允许切弯（当前规则）</option>
+          <option value="soft">轻罚（尽量走冰）</option>
+          <option value="forbid">严禁出线</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>安全余量: <b id="lblMargin">0.25</b> 格</span>
+        <input type="range" id="rngMargin" min="0" max="0.6" step="0.02" value="0.25" />
+      </div>
+      <div class="row">
+        <span>进化迭代轮数</span>
+        <input type="number" id="inpIters" value="400" min="0" max="5000" step="50" style="width:90px" />
+      </div>
+      <div class="row">
+        <span>并行线程数 (多核)</span>
+        <select id="selWorkers">
+          <option value="1">1 核</option>
+          <option value="4">4 核</option>
+          <option value="8">8 核</option>
+          <option value="12" selected>12 核 (推荐)</option>
+          <option value="16">16 核 (拉满)</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>优化策略</span>
+        <select id="selStrategy">
+          <option value="global_beam" selected>测地全局束搜索 Beam Search（破纪录首选！）</option>
+          <option value="tube_beam">窄管逐帧束精修 1t/2t（精抠当前最优！）</option>
+          <option value="action_polish">动作级全键位分段精修</option>
+          <option value="cmaes">Sep-CMA-ES 定向进化（找新路线）</option>
+          <option value="polish">稳健逐弯微调</option>
+          <option value="explore">激进探索新跑法</option>
+        </select>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary" id="btnOptimize">开始优化</button>
+        <button class="btn danger" id="btnStopOpt" disabled>停止</button>
+      </div>
+      <div class="progress"><div id="optBar"></div></div>
+      <canvas id="chartCanvas" width="320" height="110"></canvas>
+      <div class="stats-grid">
+        <div class="stat-cell"><span>当前最优圈速</span><b id="stLap">-</b></div>
+        <div class="stat-cell"><span>完赛 / 碰撞</span><b id="stCol">-</b></div>
+        <div class="stat-cell"><span>迭代速率 / 池</span><b id="stRate">-</b></div>
+        <div class="stat-cell"><span>新颖探索 / 退火</span><b id="stNovel">-</b></div>
+      </div>
+      <div class="stats-grid" id="sectorBox" style="grid-template-columns:repeat(4,1fr);font-size:11px">
+        <div class="stat-cell"><span>S1</span><b id="sec1">-</b></div>
+        <div class="stat-cell"><span>S2</span><b id="sec2">-</b></div>
+        <div class="stat-cell"><span>S3</span><b id="sec3">-</b></div>
+        <div class="stat-cell"><span>S4</span><b id="sec4">-</b></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>回放控制与压测</h3>
+      <div class="row">
+        <span>当前帧: <b id="lblFrame">0 / 0</b></span>
+        <select id="selSpeed">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x (20 TPS)</option>
+          <option value="5">5x</option>
+          <option value="10">10x</option>
+          <option value="20">20x</option>
+          <option value="50">50x (极速)</option>
+          <option value="100">100x (秒看)</option>
+        </select>
+      </div>
+      <input type="range" id="rngFrame" min="0" max="0" value="0" style="width:100%" />
+      <div class="btn-row">
+        <button class="btn" id="btnPlay">播放 / 暂停</button>
+        <button class="btn" id="btnStepBack">← -1t</button>
+        <button class="btn" id="btnStepFwd">+1t →</button>
+        <button class="btn" id="btnJumpEnd">跳终点</button>
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="btnResetDrive">重回发车点</button>
+        <button class="btn primary" id="btnRobustTest">60次微扰压测</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-cell"><span>开环完赛率</span><b id="stOpenRate">-</b></div>
+        <div class="stat-cell"><span>MPC闭环完赛率</span><b id="stMpcRate">-</b></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>方案导出 &amp; 本地库</h3>
+      <div class="row">
+        <input type="text" id="inpPlanName" placeholder="方案名称（可选）" style="flex:1" />
+      </div>
+      <div class="btn-row">
+        <button class="btn success" id="btnSavePlan">保存到本地 plans/</button>
+        <button class="btn" id="btnDownloadPlan">下载 plan.json</button>
+      </div>
+      <div class="row" style="margin-top:6px;gap:6px;font-size:11px;color:#94a3b8;flex-direction:column;align-items:flex-start">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chkAutoSave" checked />
+          <span>每破一次纪录立即自动保存（含独立归档）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chkKeepFastestAutosave" checked />
+          <span>只保留最快的自动保存文件（自动清理旧 autosave_*）</span>
+        </label>
+      </div>
+      <div id="lblAutoSave" style="font-size:11px;color:#94a3b8;margin-top:2px;margin-bottom:6px">自动保存: 待机</div>
+      <div class="plan-toolbar">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chkSelectAllPlans" />
+          <span id="lblSelectedPlans">全选 (0)</span>
+        </label>
+        <div style="display:flex;gap:4px">
+          <button class="btn" id="btnPruneAutosaves" title="仅保留最快的带时间戳自动归档文件，不影响手动命名方案">清理旧自动保存</button>
+          <button class="btn danger" id="btnBatchDeletePlans" disabled>批量删除 (0)</button>
+        </div>
+      </div>
+      <div class="plan-list" id="planList"></div>
+    </div>
+
+    <div class="log" id="logBox">正在加载赛道数据...</div>
+  </aside>
+</main>
+
+<script src="/lib/track_map.js"></script>
+<script src="/lib/boat_physics.js"></script>
+<script src="/lib/mpc_controller.js"></script>
+<script src="/lib/optimizer.js"></script>
+<script>
+(() => {
+  const { TrackMap, SURF_PACKED_ICE, SURF_BLUE_ICE, SURF_ICE, SURF_SLIME, SURF_SOLID, SURF_WATER } = window.IceboatTrackMap;
+  const { BOAT_HALF_W, ACTIONS, createBoatState, stepBoat, getSpeed, getSlipAngleDeg, inputToActionId } = window.IceboatPhysics;
+  const {
+    PRESETS,
+    createRng,
+    mutateGenome,
+    mutatePolishGenome,
+    genomeToVector,
+    vectorToGenome,
+    buildGenomeScales,
+    createSepCmaEs,
+    buildInitialSeeds,
+    tryInsertArchive,
+    buildPlanPackage,
+  } = window.IceboatOptimizer;
+
+  const canvas = document.getElementById('trackCanvas');
+  const ctx = canvas.getContext('2d');
+  const chartCanvas = document.getElementById('chartCanvas');
+  const chartCtx = chartCanvas.getContext('2d');
+
+  let track = null;
+  let offscreen = null;
+  let mode = 'drive'; // 'drive' | 'replay'
+  let currentPlan = null;
+  let baselineTrail = null;
+  let candidateTrail = null;
+  let optHistory = [];
+  let optSamples = [];
+  let optStopFlag = false;
+  let isOptimizing = false;
+  let hasUnsavedChanges = false;
+  let lastSavedKey = '';
+  let lastArchivedKey = '';
+  let autoSaveTimer = null;
+  let autoSaveChain = Promise.resolve();
+  let autoSaveQueuedCount = 0;
+  let autoSaveSeq = 0;
+
+  const AUTOSAVE_PREF_KEY = 'iceboat_autosave_enabled';
+  const AUTOSAVE_KEEP_FASTEST_KEY = 'iceboat_autosave_keep_fastest';
+  const AUTOSAVE_BEST_FILE = 'autosave_best.json';
+  const selectedPlanFiles = new Set();
+  let lastPlanList = [];
+
+  function formatHHMMSS(d = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  }
+
+  function isAutoSaveEnabled() {
+    const chk = document.getElementById('chkAutoSave');
+    return chk ? !!chk.checked : true;
+  }
+
+  function isKeepFastestAutosaveEnabled() {
+    const chk = document.getElementById('chkKeepFastestAutosave');
+    return chk ? !!chk.checked : true;
+  }
+
+  function setAutoSaveStatus(text, color = '#94a3b8') {
+    const node = document.getElementById('lblAutoSave');
+    if (!node) return;
+    node.textContent = text;
+    node.style.color = color;
+  }
+
+  function planFingerprint(plan) {
+    if (!plan || !plan.meta) return '';
+    return `${plan.meta.lapTicks ?? ''}_${plan.meta.collisions ?? ''}_${plan.meta.name ?? ''}_${plan.meta.robustness ? 'r' : ''}`;
+  }
+
+  function archiveKey(plan) {
+    if (!plan || !plan.meta) return '';
+    return `${plan.meta.lapTicks ?? ''}_${plan.meta.collisions ?? ''}_${plan.meta.finished ? 1 : 0}`;
+  }
+
+  async function postPlanToServer(filename, plan, extra = {}) {
+    const r = await fetch('/api/plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, plan, ...extra }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+
+  function flushAutoSave(plan, opts = {}) {
+    if (!plan || !plan.schemaVersion) return Promise.resolve(false);
+    if (!opts.force && !isAutoSaveEnabled()) return Promise.resolve(false);
+    if (opts.immediate) {
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      autoSavePending = null;
+    }
+    const seq = ++autoSaveSeq;
+    autoSaveQueuedCount++;
+    const task = autoSaveChain.then(async () => {
+      try {
+        const targetFile = opts.filename || AUTOSAVE_BEST_FILE;
+        const d = await postPlanToServer(targetFile, plan);
+        let archiveFile = '';
+        let keptArchiveFile = '';
+        let archivePrunedAsSlower = false;
+        let prunedCount = 0;
+        const ak = archiveKey(plan);
+        const shouldArchive = !!opts.archive
+          && plan.meta
+          && Number.isFinite(plan.meta.lapTimeSec)
+          && (!ak || ak !== lastArchivedKey);
+        if (shouldArchive) {
+          const lapStr = plan.meta.lapTimeSec.toFixed(2);
+          const colStr = plan.meta.collisions ?? 0;
+          archiveFile = `autosave_${lapStr}s_c${colStr}_${formatHHMMSS()}.json`;
+          const ad = await postPlanToServer(archiveFile, plan, {
+            keepOnlyFastestAutosave: isKeepFastestAutosaveEnabled(),
+          });
+          prunedCount = Array.isArray(ad.prunedFiles) ? ad.prunedFiles.length : 0;
+          keptArchiveFile = ad.keptFile || archiveFile;
+          archivePrunedAsSlower = !!ad.wasPruned;
+          lastArchivedKey = ak;
+        }
+        if (seq === autoSaveSeq) {
+          lastSavedKey = planFingerprint(plan);
+          hasUnsavedChanges = false;
+          const lapTxt = plan.meta && Number.isFinite(plan.meta.lapTimeSec) ? `${plan.meta.lapTimeSec.toFixed(2)}s` : '?';
+          const now = new Date();
+          const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+          const pruneNote = prunedCount > 0 ? `，已清理 ${prunedCount} 个旧归档` : '';
+          let statusText;
+          if (archivePrunedAsSlower) {
+            statusText = `自动保存: 已更新 ${d.file} (${lapTxt} @ ${ts})，保留更快归档 ${keptArchiveFile}`;
+          } else if (archiveFile) {
+            statusText = `自动保存: 已归档 ${archiveFile} (${lapTxt} @ ${ts}${pruneNote})`;
+          } else {
+            statusText = `自动保存: 已写入 plans/${d.file} (${lapTxt} @ ${ts})`;
+          }
+          setAutoSaveStatus(statusText, '#4ade80');
+        }
+        if (opts.refresh) refreshPlans();
+        return { ok: true, file: d.file, archiveFile, keptArchiveFile, archivePrunedAsSlower, prunedCount };
+      } catch (e) {
+        setAutoSaveStatus(`自动保存失败: ${e.message}`, '#f87171');
+        return { ok: false, error: e.message };
+      } finally {
+        autoSaveQueuedCount = Math.max(0, autoSaveQueuedCount - 1);
+      }
+    });
+    autoSaveChain = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  let autoSavePending = null;
+  function queueAutoSave(plan, opts = {}) {
+    if (!plan || !plan.schemaVersion || !isAutoSaveEnabled()) return;
+    if (opts.immediate) {
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      autoSavePending = null;
+      flushAutoSave(plan, opts);
+      return;
+    }
+    autoSavePending = { plan, opts };
+    if (autoSaveTimer) return;
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = null;
+      if (autoSavePending) {
+        const next = autoSavePending;
+        autoSavePending = null;
+        flushAutoSave(next.plan, next.opts);
+      }
+    }, 1500);
+  }
+
+  // 相机状态（局部方块坐标）
+  const cam = { x: 154, z: 119, zoom: 3.4, dragging: false, lastX: 0, lastY: 0 };
+
+  // 手动试驾状态（driveStarted=true 之前计时表停在 0.00s，按下第一个 W/A/S/D 才开始计时！）
+  let driveState = null;
+  let driveStarted = false;
+  let driveNextCp = 1;
+  let drivePassedCps = 0;
+  let driveStartTick = 0;
+  let driveTrail = [];
+  const keys = { w: false, a: false, s: false, d: false };
+
+  // 回放状态
+  let replayPlaying = false;
+  let replayFrame = 0;
+  let replayAccMs = 0;
+
+  const el = (id) => document.getElementById(id);
+  function log(msg) {
+    const box = el('logBox');
+    const ts = new Date().toTimeString().slice(0, 8);
+    box.innerHTML = `[${ts}] ${msg}<br/>` + box.innerHTML.slice(0, 3500);
+  }
+  window.addEventListener('error', (ev) => {
+    log(`<span style="color:#f87171">脚本错误: ${ev.message}</span>`);
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    log(`<span style="color:#f87171">异步错误: ${ev.reason && ev.reason.message ? ev.reason.message : ev.reason}</span>`);
+  });
+
+  // 构建离屏底图（一次渲染 308×238，缩放拖动丝滑 60 FPS）
+  function buildOffscreen() {
+    offscreen = document.createElement('canvas');
+    offscreen.width = track.width;
+    offscreen.height = track.height;
+    const octx = offscreen.getContext('2d');
+    const img = octx.createImageData(track.width, track.height);
+    const d = img.data;
+    for (let z = 0; z < track.height; z++) {
+      for (let x = 0; x < track.width; x++) {
+        const code = track.getSurfaceCode(x, z);
+        const i = (z * track.width + x) * 4;
+        let r = 8, g = 13, b = 26, a = 255;
+        if (code === SURF_PACKED_ICE) { r = 86; g = 152; b = 216; }
+        else if (code === SURF_BLUE_ICE) { r = 0; g = 229; b = 255; }
+        else if (code === SURF_ICE) { r = 135; g = 200; b = 250; }
+        else if (code === SURF_SLIME) { r = 101; g = 212; b = 94; }
+        else if (code === SURF_SOLID) { r = 34; g = 44; b = 66; }
+        else if (code === SURF_WATER) { r = 11; g = 24; b = 48; }
+        else { r = 8; g = 13; b = 26; }
+        d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = a;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+  }
+
+  function fitView() {
+    if (!track) return;
+    const cw = canvas.clientWidth;
+    const ch = canvas.clientHeight;
+    cam.x = track.width / 2;
+    cam.z = track.height / 2;
+    cam.zoom = Math.min((cw - 40) / track.width, (ch - 40) / track.height);
+  }
+
+  function resizeCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function resetDrive() {
+    if (!track) return;
+    driveState = createBoatState(track.spawn.x, track.spawn.z, track.spawn.yawDeg);
+    driveStarted = false;
+    driveNextCp = 1;
+    drivePassedCps = 0;
+    driveStartTick = 0;
+    driveTrail = [];
+    track.gateOpen = el('chkGateOpen').checked;
+    track.dynamicMode = el('selDynamic').value;
+  }
+
+  function drawChart() {
+    const w = chartCanvas.width;
+    const h = chartCanvas.height;
+    chartCtx.clearRect(0, 0, w, h);
+    chartCtx.fillStyle = '#091022';
+    chartCtx.fillRect(0, 0, w, h);
+    if (!optHistory.length && !optSamples.length) {
+      chartCtx.fillStyle = '#64748b';
+      chartCtx.font = '11px sans-serif';
+      chartCtx.fillText('点击「开始优化」实时显示收敛与探索散点', 10, 22);
+      return;
+    }
+    const allVals = [
+      ...optHistory.map((p) => p.lapTimeSec),
+      ...optSamples.filter((s) => s.finished).map((s) => s.lapTimeSec),
+    ];
+    if (!allVals.length) {
+      chartCtx.fillStyle = '#fbbf24';
+      chartCtx.font = '11px sans-serif';
+      chartCtx.fillText(`正在寻找首个完赛路线...（已试 ${optSamples.length} 条）`, 10, 22);
+      return;
+    }
+    const maxV = Math.max(...allVals);
+    const minV = Math.min(...allVals);
+    const span = Math.max(0.5, maxV - minV);
+    const maxIter = Math.max(
+      1,
+      ...optHistory.map((p) => p.iter || 0),
+      ...optSamples.map((s) => s.iter || 0),
+    );
+    const toX = (it) => 12 + (it / maxIter) * (w - 24);
+    const toY = (sec) => h - 16 - ((sec - minV) / span) * (h - 32);
+
+    // 参考网格
+    chartCtx.strokeStyle = '#1b2847';
+    chartCtx.lineWidth = 1;
+    chartCtx.beginPath();
+    chartCtx.moveTo(0, h / 2);
+    chartCtx.lineTo(w, h / 2);
+    chartCtx.stroke();
+
+    // 所有已尝试的完赛散点（让你一眼看到 AI 正在疯狂试新跑法！）
+    chartCtx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+    for (let i = 0; i < optSamples.length; i++) {
+      const sp = optSamples[i];
+      if (!sp.finished) continue;
+      chartCtx.fillRect(toX(sp.iter) - 1, toY(sp.lapTimeSec) - 1, 2.5, 2.5);
+    }
+
+    // 历史最优阶梯曲线
+    if (optHistory.length) {
+      chartCtx.strokeStyle = '#38bdf8';
+      chartCtx.lineWidth = 2;
+      chartCtx.beginPath();
+      optHistory.forEach((p, idx) => {
+        const px = toX(p.iter || 0);
+        const py = toY(p.lapTimeSec);
+        if (idx === 0) chartCtx.moveTo(px, py);
+        else {
+          chartCtx.lineTo(px, toY(optHistory[idx - 1].lapTimeSec));
+          chartCtx.lineTo(px, py);
+        }
+      });
+      chartCtx.stroke();
+      // 破纪录高亮圆点
+      chartCtx.fillStyle = '#22c55e';
+      optHistory.forEach((p) => {
+        chartCtx.beginPath();
+        chartCtx.arc(toX(p.iter || 0), toY(p.lapTimeSec), 2.8, 0, Math.PI * 2);
+        chartCtx.fill();
+      });
+    }
+
+    chartCtx.fillStyle = '#cbd5e1';
+    chartCtx.font = '10px Consolas, monospace';
+    chartCtx.fillText(`最优 ${minV.toFixed(2)}s`, 8, 12);
+    chartCtx.fillText(`上限 ${maxV.toFixed(2)}s`, w - 76, 12);
+  }
+
+  function render() {
+    const cw = canvas.clientWidth;
+    const ch = canvas.clientHeight;
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = '#080d1a';
+    ctx.fillRect(0, 0, cw, ch);
+    if (!track || !offscreen) return;
+
+    // 确定当前焦点船体状态
+    let active = null;
+    if (mode === 'replay' && currentPlan && currentPlan.trajectory.length) {
+      const p = currentPlan.trajectory[Math.min(replayFrame, currentPlan.trajectory.length - 1)];
+      active = { x: p.x, z: p.z, vx: p.vx, vz: p.vz, yaw: p.yaw, spd: p.spd, tick: p.t, act: p.a };
+    } else if (driveState) {
+      active = { ...driveState, spd: getSpeed(driveState), act: inputToActionId({ forward: keys.w, backward: keys.s, left: keys.a, right: keys.d }) };
+    }
+
+    if (el('chkFollow').checked && active) {
+      cam.x += (active.x - cam.x) * 0.14;
+      cam.z += (active.z - cam.z) * 0.14;
+    }
+
+    ctx.save();
+    ctx.translate(cw / 2, ch / 2);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.z);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(offscreen, 0, 0);
+
+    // 中心线与检查点
+    if (el('chkCenter').checked && track.centerline.length) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = Math.max(0.25, 1.0 / cam.zoom);
+      ctx.beginPath();
+      track.centerline.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x, p.z);
+        else ctx.lineTo(p.x, p.z);
+      });
+      ctx.closePath();
+      ctx.stroke();
+
+      track.checkpoints.forEach((cp, idx) => {
+        ctx.fillStyle = idx === 0 ? '#22c55e' : 'rgba(250,204,21,0.55)';
+        ctx.beginPath();
+        ctx.arc(cp.x, cp.z, idx === 0 ? 1.2 : 0.75, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // 旗帜（半透明装饰，无碰撞）
+    if (el('chkBanners').checked) {
+      ctx.fillStyle = 'rgba(255,255,255,0.32)';
+      for (let i = 0; i < track.banners.length; i++) {
+        const bn = track.banners[i];
+        ctx.fillRect(bn.x + 0.25, bn.z + 0.25, 0.5, 0.5);
+      }
+    }
+
+    // 硬障碍 AABB（含精确连接态栅栏）
+    for (let i = 0; i < track.obstacles.length; i++) {
+      const o = track.obstacles[i];
+      if (o.kind === 'fence') ctx.fillStyle = '#f97316';
+      else if (o.kind === 'pane') ctx.fillStyle = '#38bdf8';
+      else ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(o.minX, o.minZ, o.maxX - o.minX, o.maxZ - o.minZ);
+    }
+
+    // 发车门
+    const gateOpen = el('chkGateOpen').checked;
+    ctx.strokeStyle = gateOpen ? 'rgba(232,121,249,0.45)' : '#e879f9';
+    ctx.lineWidth = gateOpen ? 0.25 : 0.4;
+    for (let i = 0; i < track.gateBoxes.length; i++) {
+      const g = track.gateBoxes[i];
+      if (gateOpen) ctx.strokeRect(g.minX, g.minZ, g.maxX - g.minX, g.maxZ - g.minZ);
+      else { ctx.fillStyle = '#e879f9'; ctx.fillRect(g.minX, g.minZ, g.maxX - g.minX, g.maxZ - g.minZ); }
+    }
+
+    // 动态活塞浮冰
+    const curTick = active ? (active.tick || 0) : 0;
+    const dynMode = el('selDynamic').value;
+    for (let i = 0; i < track.dynamicBoxes.length; i++) {
+      const d = track.dynamicBoxes[i];
+      const ext = track.isDynamicExtended(i, curTick, dynMode);
+      ctx.fillStyle = ext ? '#facc15' : 'rgba(250,204,21,0.22)';
+      ctx.fillRect(d.minX, d.minZ, d.maxX - d.minX, d.maxZ - d.minZ);
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 0.12;
+      ctx.strokeRect(d.minX, d.minZ, d.maxX - d.minX, d.maxZ - d.minZ);
+    }
+
+    // 1) 初始基线路线（灰虚线对照，一眼看清新路线到底切掉了多少冤枉路）
+    if (baselineTrail && baselineTrail.length > 1) {
+      ctx.save();
+      ctx.setLineDash([2.2, 2.2]);
+      ctx.strokeStyle = 'rgba(148,163,184,0.5)';
+      ctx.lineWidth = Math.max(0.28, 1.3 / cam.zoom);
+      ctx.beginPath();
+      for (let i = 0; i < baselineTrail.length; i += 3) {
+        const pt = baselineTrail[i];
+        if (i === 0) ctx.moveTo(pt.x, pt.z);
+        else ctx.lineTo(pt.x, pt.z);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2) 当前正在探索的新候选跑法（半透明青色细线，实时闪烁）
+    if (isOptimizing && candidateTrail && candidateTrail.length > 1) {
+      ctx.strokeStyle = 'rgba(56,189,248,0.55)';
+      ctx.lineWidth = Math.max(0.32, 1.5 / cam.zoom);
+      ctx.beginPath();
+      for (let i = 0; i < candidateTrail.length; i += 3) {
+        const pt = candidateTrail[i];
+        if (i === 0) ctx.moveTo(pt.x, pt.z);
+        else ctx.lineTo(pt.x, pt.z);
+      }
+      ctx.stroke();
+    }
+
+    // 3) 历史最优方案热力轨迹
+    if (currentPlan && currentPlan.trajectory.length > 1) {
+      const tr = currentPlan.trajectory;
+      ctx.lineWidth = Math.max(0.38, 2.2 / cam.zoom);
+      for (let i = 1; i < tr.length; i += 2) {
+        const p0 = tr[Math.max(0, i - 2)];
+        const p1 = tr[i];
+        const ratio = Math.min(1, p1.spd / 2.6);
+        const r = Math.round(255 * (1 - ratio));
+        const g = Math.round(140 + 115 * ratio);
+        const b = Math.round(80 + 175 * ratio);
+        ctx.strokeStyle = p1.col ? '#ef4444' : `rgb(${r},${g},${b})`;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.z);
+        ctx.lineTo(p1.x, p1.z);
+        ctx.stroke();
+      }
+    }
+
+    // 手动试驾尾迹
+    if (mode === 'drive' && driveTrail.length > 1) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = Math.max(0.3, 1.5 / cam.zoom);
+      ctx.beginPath();
+      driveTrail.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.z) : ctx.lineTo(p.x, p.z)));
+      ctx.stroke();
+    }
+
+    // 绘制船体（精确轴对齐 AABB 1.375 × 1.375 + 船头朝向箭头 + 速度矢量箭头）
+    if (active) {
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = Math.max(0.12, 1.4 / cam.zoom);
+      ctx.fillRect(active.x - BOAT_HALF_W, active.z - BOAT_HALF_W, BOAT_HALF_W * 2, BOAT_HALF_W * 2);
+      ctx.strokeRect(active.x - BOAT_HALF_W, active.z - BOAT_HALF_W, BOAT_HALF_W * 2, BOAT_HALF_W * 2);
+
+      // 船头方向（黄箭头）
+      const rad = -active.yaw * Math.PI / 180;
+      const fx = Math.sin(rad);
+      const fz = Math.cos(rad);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = Math.max(0.16, 2.2 / cam.zoom);
+      ctx.beginPath();
+      ctx.moveTo(active.x, active.z);
+      ctx.lineTo(active.x + fx * 2.2, active.z + fz * 2.2);
+      ctx.stroke();
+
+      // 实际速度矢量（青箭头）
+      ctx.strokeStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.moveTo(active.x, active.z);
+      ctx.lineTo(active.x + active.vx * 3.0, active.z + active.vz * 3.0);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+
+    // 更新 HUD
+    if (active) {
+      const wp = track.localToWorld(active.x, active.z, track.boatY);
+      el('hudPos').textContent = `${wp.x.toFixed(1)}, ${wp.y.toFixed(0)}, ${wp.z.toFixed(1)}`;
+      el('hudSpd').textContent = `${(active.spd * 20).toFixed(1)} · ${active.spd.toFixed(2)}`;
+      const slip = getSlipAngleDeg({ vx: active.vx, vz: active.vz, yaw: active.yaw });
+      el('hudYaw').textContent = `${active.yaw.toFixed(1)}° / ${slip.toFixed(1)}°`;
+      el('hudFric').textContent = (active.friction !== undefined ? active.friction : 0.98).toFixed(3);
+      if (mode === 'replay') {
+        el('hudLap').textContent = `${(active.tick / 20).toFixed(2)}s · ${currentPlan.meta.lapTimeSec.toFixed(2)}s`;
+      } else {
+        const lapSec = driveStarted ? ((active.tick - driveStartTick) / 20).toFixed(2) : '0.00';
+        el('hudLap').textContent = `${lapSec}s · ${drivePassedCps}/${track.checkpoints.length - 1}`;
+      }
+      const actObj = ACTIONS[active.act || 0] || ACTIONS[0];
+      el('kW').classList.toggle('on', !!actObj.forward);
+      el('kA').classList.toggle('on', !!actObj.left);
+      el('kS').classList.toggle('on', !!actObj.backward);
+      el('kD').classList.toggle('on', !!actObj.right);
+    }
+  }
+
+  let lastTs = performance.now();
+  let physAccMs = 0;
+  function loop(ts) {
+    const dt = Math.min(100, ts - lastTs);
+    lastTs = ts;
+    if (track) {
+      if (mode === 'drive' && driveState) {
+        const anyKey = keys.w || keys.a || keys.s || keys.d;
+        if (!driveStarted && anyKey) {
+          driveStarted = true;
+          driveStartTick = driveState.tick;
+        }
+        physAccMs += dt;
+        track.gateOpen = el('chkGateOpen').checked;
+        track.dynamicMode = el('selDynamic').value;
+        while (physAccMs >= 50) {
+          physAccMs -= 50;
+          if (!driveStarted) continue; // 未按键前停在发车格等待，绝不自己走表！
+          const prevX = driveState.x, prevZ = driveState.z;
+          stepBoat(track, driveState, { forward: keys.w, backward: keys.s, left: keys.a, right: keys.d });
+          if (driveState.tick % 2 === 0) {
+            driveTrail.push({ x: driveState.x, z: driveState.z });
+            if (driveTrail.length > 600) driveTrail.shift();
+          }
+          const cp = track.checkpoints[driveNextCp];
+          if (cp && Math.hypot(driveState.x - cp.x, driveState.z - cp.z) <= (cp.radius || 12)) {
+            drivePassedCps++;
+            driveNextCp++;
+          }
+          if (drivePassedCps >= Math.floor((track.checkpoints.length - 1) * 0.85)
+            && track.didCrossStartLine(prevX, prevZ, driveState.x, driveState.z)) {
+            log(`手动完赛！圈速 ${((driveState.tick - driveStartTick) / 20).toFixed(2)}s`);
+            driveStartTick = driveState.tick;
+            drivePassedCps = 0;
+            driveNextCp = 1;
+          }
+        }
+      } else if (mode === 'replay' && replayPlaying && currentPlan && currentPlan.trajectory.length) {
+        const speedMul = Number(el('selSpeed').value) || 1;
+        replayAccMs += dt * speedMul;
+        const stepFrames = Math.floor(replayAccMs / 50);
+        if (stepFrames > 0) {
+          replayAccMs -= stepFrames * 50;
+          replayFrame = (replayFrame + stepFrames) % currentPlan.trajectory.length;
+        }
+        el('rngFrame').value = String(replayFrame);
+        el('lblFrame').textContent = `${replayFrame} / ${currentPlan.trajectory.length - 1}`;
+      }
+      render();
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function applyPlanToUI(plan) {
+    currentPlan = plan;
+    const len = plan.trajectory ? plan.trajectory.length : 0;
+    el('rngFrame').max = String(Math.max(0, len - 1));
+    replayFrame = 0;
+    el('rngFrame').value = '0';
+    el('lblFrame').textContent = `0 / ${Math.max(0, len - 1)}`;
+    const m = plan.meta || {};
+    el('stLap').textContent = m.lapTimeSec !== undefined ? `${m.lapTimeSec.toFixed(2)}s (${m.lapTicks}t)` : '-';
+    el('stCol').textContent = `${m.finished ? '是' : '否'} / ${m.collisions ?? '-'}`;
+    if (m.sectorTicks) {
+      const st = m.sectorTicks;
+      const fmt = (cur, prev) => cur != null ? ((cur - (prev || 0)) / 20).toFixed(1) + 's' : '-';
+      el('sec1').textContent = fmt(st[0], 0);
+      el('sec2').textContent = fmt(st[1], st[0]);
+      el('sec3').textContent = fmt(st[2], st[1]);
+      el('sec4').textContent = fmt(st[3], st[2]);
+    }
+    if (m.robustness) {
+      el('stOpenRate').textContent = `${(m.robustness.openLoop.finishRate * 100).toFixed(0)}%`;
+      el('stMpcRate').textContent = `${(m.robustness.closedLoop.finishRate * 100).toFixed(0)}%`;
+    }
+  }
+
+  function updatePlanSelectionUI() {
+    const valid = new Set(lastPlanList.map((it) => it.file));
+    for (const f of Array.from(selectedPlanFiles)) {
+      if (!valid.has(f)) selectedPlanFiles.delete(f);
+    }
+    const cnt = selectedPlanFiles.size;
+    const lbl = el('lblSelectedPlans');
+    if (lbl) lbl.textContent = `全选 (${cnt})`;
+    const btnBatch = el('btnBatchDeletePlans');
+    if (btnBatch) {
+      btnBatch.textContent = `批量删除 (${cnt})`;
+      btnBatch.disabled = cnt === 0;
+    }
+    const chkAll = el('chkSelectAllPlans');
+    if (chkAll) {
+      chkAll.checked = lastPlanList.length > 0 && cnt === lastPlanList.length;
+      chkAll.indeterminate = cnt > 0 && cnt < lastPlanList.length;
+    }
+  }
+
+  async function deletePlansByFiles(files) {
+    if (!files || !files.length) return;
+    const r = await fetch('/api/plans/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      log(`<span style="color:#f87171">删除失败: ${d.error || r.status}</span>`);
+      return;
+    }
+    (d.deleted || []).forEach((f) => selectedPlanFiles.delete(f));
+    log(`已删除 ${d.deleted.length} 个方案文件${d.deleted.length <= 5 ? `: ${d.deleted.join(', ')}` : ''}`);
+    await refreshPlans();
+  }
+
+  async function refreshPlans() {
+    try {
+      const resp = await fetch('/api/plans');
+      const data = await resp.json();
+      lastPlanList = data.plans || [];
+      const box = el('planList');
+      box.innerHTML = '';
+      lastPlanList.forEach((it) => {
+        const div = document.createElement('div');
+        div.className = 'plan-item';
+        const m = it.meta || {};
+        const isAuto = !!it.isAutosaveArchive || /^autosave_.*_\d{6}\.json$/i.test(it.file);
+        const lapText = Number.isFinite(m.lapTimeSec) ? `${m.lapTimeSec.toFixed(2)}s` : '?';
+        const checked = selectedPlanFiles.has(it.file) ? 'checked' : '';
+        div.innerHTML = `
+          <div class="plan-item-left">
+            <input type="checkbox" class="plan-chk" ${checked} style="margin-top:3px;cursor:pointer" />
+            <div class="plan-item-info">
+              <div class="plan-item-name" title="${it.file}">${it.file}${isAuto ? '<span class="plan-tag">自动归档</span>' : ''}</div>
+              <div class="meta">${lapText} · 碰撞${m.collisions ?? '?'} · ${it.sizeKB}KB</div>
+            </div>
+          </div>
+          <div class="plan-item-actions">
+            <button class="btn btn-load">加载</button>
+            <button class="btn danger btn-del">删除</button>
+          </div>
+        `;
+        div.querySelector('.plan-chk').onchange = (e) => {
+          if (e.target.checked) selectedPlanFiles.add(it.file);
+          else selectedPlanFiles.delete(it.file);
+          updatePlanSelectionUI();
+        };
+        div.querySelector('.btn-load').onclick = async () => {
+          const r = await fetch(`/api/plans/${encodeURIComponent(it.file)}`);
+          const p = await r.json();
+          applyPlanToUI(p);
+          hasUnsavedChanges = false;
+          lastSavedKey = planFingerprint(p);
+          setMode('replay');
+          replayPlaying = true;
+          log(`已加载方案 ${it.file}（${p.meta?.lapTimeSec?.toFixed(2)}s）`);
+        };
+        div.querySelector('.btn-del').onclick = async () => {
+          if (!confirm(`确定删除方案文件「${it.file}」吗？此操作不可撤销。`)) return;
+          await deletePlansByFiles([it.file]);
+        };
+        box.appendChild(div);
+      });
+      updatePlanSelectionUI();
+    } catch (e) {
+      log(`刷新方案列表失败: ${e.message}`);
+    }
+  }
+
+  function setMode(m) {
+    mode = m;
+    el('tabDrive').classList.toggle('active', m === 'drive');
+    el('tabReplay').classList.toggle('active', m === 'replay');
+  }
+
+  // 事件绑定
+  el('tabDrive').onclick = () => { setMode('drive'); replayPlaying = false; };
+  el('tabReplay').onclick = () => setMode('replay');
+  el('tabFit').onclick = () => fitView();
+  el('selPreset').onchange = () => {
+    const p = PRESETS[el('selPreset').value] || PRESETS.robust;
+    el('rngMargin').value = String(p.safetyMargin);
+    el('lblMargin').textContent = p.safetyMargin.toFixed(2);
+    el('inpIters').value = String(p.iterations);
+  };
+  el('rngMargin').oninput = () => { el('lblMargin').textContent = Number(el('rngMargin').value).toFixed(2); };
+  el('btnResetDrive').onclick = () => { resetDrive(); setMode('drive'); log('已回到发车格'); };
+  el('btnPlay').onclick = () => {
+    if (!currentPlan) return log('请先优化或加载一个方案');
+    setMode('replay');
+    replayPlaying = !replayPlaying;
+  };
+  el('btnStepBack').onclick = () => {
+    if (!currentPlan) return;
+    setMode('replay'); replayPlaying = false;
+    replayFrame = Math.max(0, replayFrame - 1);
+    el('rngFrame').value = String(replayFrame);
+    el('lblFrame').textContent = `${replayFrame} / ${currentPlan.trajectory.length - 1}`;
+  };
+  el('btnStepFwd').onclick = () => {
+    if (!currentPlan) return;
+    setMode('replay'); replayPlaying = false;
+    replayFrame = Math.min(currentPlan.trajectory.length - 1, replayFrame + 1);
+    el('rngFrame').value = String(replayFrame);
+    el('lblFrame').textContent = `${replayFrame} / ${currentPlan.trajectory.length - 1}`;
+  };
+  el('btnJumpEnd').onclick = () => {
+    if (!currentPlan || !currentPlan.trajectory.length) return;
+    setMode('replay'); replayPlaying = false;
+    replayFrame = currentPlan.trajectory.length - 1;
+    el('rngFrame').value = String(replayFrame);
+    el('lblFrame').textContent = `${replayFrame} / ${currentPlan.trajectory.length - 1}`;
+  };
+  el('rngFrame').oninput = () => {
+    if (!currentPlan) return;
+    setMode('replay'); replayPlaying = false;
+    replayFrame = Number(el('rngFrame').value);
+    el('lblFrame').textContent = `${replayFrame} / ${currentPlan.trajectory.length - 1}`;
+  };
+
+  const { runRobustnessTest } = window.IceboatOptimizer;
+  // 常驻复用 Web Worker 并行池（彻底消除每次点「开始优化」重新创建 + 重算 12 遍 SDF 的漫长启动！）
+  let workerPool = [];
+  let workerPoolCount = 0;
+  let workerPending = new Map();
+  let workerIdle = [];
+  let workerWaitIdle = [];
+  let workerNextTaskId = 1;
+
+  function workerDispatch(w, payload) {
+    return new Promise((resolve) => {
+      const taskId = workerNextTaskId++;
+      workerPending.set(taskId, resolve);
+      w.postMessage({ ...payload, type: payload.type || 'eval', taskId });
+    });
+  }
+  function workerAcquire() {
+    return workerIdle.length > 0 ? Promise.resolve(workerIdle.pop()) : new Promise((r) => workerWaitIdle.push(r));
+  }
+  function workerRelease(w) {
+    if (workerWaitIdle.length > 0) workerWaitIdle.shift()(w);
+    else workerIdle.push(w);
+  }
+  async function ensureWorkerPool(count) {
+    if (workerPool.length === count && workerPoolCount === count) return;
+    workerPool.forEach((w) => { try { w.terminate(); } catch {} });
+    workerPool = [];
+    workerPoolCount = count;
+    workerPending = new Map();
+    workerIdle = [];
+    workerWaitIdle = [];
+    const ready = [];
+    for (let i = 0; i < count; i++) {
+      const w = new Worker('/lib/sim_worker.js');
+      workerPool.push(w);
+      ready.push(new Promise((res, rej) => {
+        w.onerror = (err) => {
+          const msg = err && err.message ? err.message : 'Worker 脚本加载失败';
+          log(`<span style="color:#f87171">Worker #${i} 错误: ${msg}</span>`);
+          rej(new Error(msg));
+        };
+        w.onmessageerror = () => {
+          log(`<span style="color:#f87171">Worker #${i} 消息反序列化失败</span>`);
+          rej(new Error('Worker 消息反序列化失败'));
+        };
+        w.onmessage = (ev) => {
+          const m = ev.data;
+          if (m.type === 'ready') { workerIdle.push(w); res(); return; }
+          if (m.type === 'result') {
+            const fn = workerPending.get(m.taskId);
+            workerPending.delete(m.taskId);
+            workerRelease(w);
+            if (fn) fn(m);
+          }
+        };
+      }));
+      // 主线程只算一次 SDF，复制数组传给每个 Worker 秒启动！
+      w.postMessage({
+        type: 'init',
+        trackData: track.raw,
+        staticSdf: track.staticSdf,
+        halfWidths: track.checkpointHalfWidths,
+      });
+    }
+    try {
+      await Promise.all(ready);
+    } catch (e) {
+      // 出错时清空半成品 Worker 池，允许修复后重试
+      workerPool.forEach((w) => { try { w.terminate(); } catch {} });
+      workerPool = [];
+      workerPoolCount = 0;
+      throw e;
+    }
+  }
+
+  // 多核 Web Worker 并行优化（支持「稳健逐弯微调」与「激进探索新跑法」双策略，主线程 60 FPS 零卡顿！）
+  el('btnOptimize').onclick = async () => {
+    if (!track || isOptimizing) return;
+    isOptimizing = true;
+    optStopFlag = false;
+    lastArchivedKey = '';
+    optHistory = [];
+    optSamples = [];
+    baselineTrail = null;
+    candidateTrail = null;
+    let recordBreaks = 0;
+    const banner = el('iterBanner');
+    banner.style.display = 'block';
+    banner.textContent = '正在准备并行 Worker 池...';
+    el('btnOptimize').disabled = true;
+    el('btnStopOpt').disabled = false;
+    el('optBar').style.width = '0%';
+    drawChart();
+
+    const presetName = el('selPreset').value;
+    const strategy = el('selStrategy').value;
+    const reqWorkers = Number(el('selWorkers').value) || 8;
+    const maxHw = navigator.hardwareConcurrency || 8;
+    const workerCount = Math.max(1, Math.min(maxHw, reqWorkers));
+    const totalIters = Number(el('inpIters').value) || 400;
+    const cfg = {
+      ...PRESETS[presetName],
+      safetyMargin: Number(el('rngMargin').value),
+      concreteRule: el('selConcrete').value,
+      dynamicMode: el('selDynamic').value,
+      iterations: totalIters,
+    };
+    const stratLabelMap = {
+      global_beam: '测地全局束搜索',
+      tube_beam: '窄管逐帧束精修',
+      action_polish: '动作级全键位精修',
+      cmaes: 'Sep-CMA-ES定向进化',
+      polish: '稳健逐弯微调',
+      explore: '激进探索',
+    };
+    const stratLabel = stratLabelMap[strategy] || strategy;
+    const rng = createRng(Date.now() & 0xffffffff);
+    log(`启动 ${workerCount} 核并行优化 | 策略=${stratLabel} | 轮数=${totalIters}`);
+
+    try {
+      await ensureWorkerPool(workerCount);
+      const t0 = performance.now();
+      const archive = [];
+      let best = null;
+      let baselineResult = null;
+      let novelAccepted = 0;
+
+      // 辅助函数：破纪录时统一刷新 UI 并立即归档保存
+      const handleRecordBreak = (completed, rps, fullRes, genomeForPlan, extraLog = '') => {
+        const myBreak = recordBreaks;
+        optHistory.push({ iter: completed, lapTimeSec: fullRes.lapTimeSec });
+        el('stLap').textContent = `${fullRes.lapTimeSec.toFixed(2)}s (${fullRes.finishTick}t)`;
+        el('stCol').textContent = `${fullRes.finished ? '是' : '否'} / ${fullRes.collisions}`;
+        if (fullRes.sectorTicks) {
+          const st = fullRes.sectorTicks;
+          const fmt = (cur, prev) => cur != null ? ((cur - (prev || 0)) / 20).toFixed(1) + 's' : '-';
+          el('sec1').textContent = fmt(st[0], 0);
+          el('sec2').textContent = fmt(st[1], st[0]);
+          el('sec3').textContent = fmt(st[2], st[1]);
+          el('sec4').textContent = fmt(st[3], st[2]);
+        }
+        const recPlan = buildPlanPackage(track, {
+          cfg,
+          result: fullRes,
+          bestGenome: genomeForPlan,
+          stats: { workerCount, recordBreaks, novelAccepted, strategy },
+        }, {
+          preset: presetName,
+          name: el('inpPlanName').value.trim() || undefined,
+        });
+        currentPlan = recPlan;
+        hasUnsavedChanges = true;
+        el('rngFrame').max = String(Math.max(0, (fullRes.trajectory ? fullRes.trajectory.length : 1) - 1));
+        if (isAutoSaveEnabled()) {
+          setAutoSaveStatus(`自动保存: 正在保存第 ${myBreak} 次破纪录 (${fullRes.lapTimeSec.toFixed(2)}s)...`, '#fbbf24');
+          flushAutoSave(recPlan, { immediate: true, archive: true, refresh: true }).then((res) => {
+            if (res && res.ok) {
+              if (res.archivePrunedAsSlower) {
+                log(`#${completed} 破纪录 #${myBreak}！${fullRes.lapTimeSec.toFixed(2)}s (碰撞=${fullRes.collisions}, ${rps}轮/s${extraLog}) [已存 ${res.file}，磁盘已有更快归档 ${res.keptArchiveFile}]`);
+              } else {
+                const savedName = res.archiveFile || res.file;
+                const pNote = res.prunedCount > 0 ? `，清理${res.prunedCount}旧档` : '';
+                log(`#${completed} 破纪录 #${myBreak}！${fullRes.lapTimeSec.toFixed(2)}s (碰撞=${fullRes.collisions}, ${rps}轮/s${extraLog}) [已保存 plans/${savedName}${pNote}]`);
+              }
+            } else {
+              log(`#${completed} 破纪录 #${myBreak}！${fullRes.lapTimeSec.toFixed(2)}s (碰撞=${fullRes.collisions}, ${rps}轮/s${extraLog}) <span style="color:#f87171">[自动保存失败: ${(res && res.error) || '未知错误'}]</span>`);
+            }
+          });
+        } else {
+          log(`#${completed} 破纪录 #${myBreak}！${fullRes.lapTimeSec.toFixed(2)}s (碰撞=${fullRes.collisions}, ${rps}轮/s${extraLog})`);
+        }
+      };
+
+      // 阶段 1：并行评估稳健初始种子（若当前已加载了含 genome 的好方案，直接热启动续磨！）
+      const seeds = buildInitialSeeds(track, cfg, rng);
+      if (currentPlan && currentPlan.meta && currentPlan.meta.genome) {
+        seeds.unshift({ name: '当前好方案(热启动)', genome: currentPlan.meta.genome });
+      }
+      const hasLoadedTraj = currentPlan && Array.isArray(currentPlan.trajectory) && currentPlan.trajectory.length > 10;
+      if (strategy === 'global_beam') {
+        if (hasLoadedTraj) {
+          const loadedActions = currentPlan.trajectory.map((f) => f.a ?? 1);
+          const w = await workerAcquire();
+          const rep = await workerDispatch(w, { type: 'replayActions', actions: loadedActions, cfg, recordTrajectory: true });
+          baselineResult = rep.result;
+          baselineTrail = rep.result.trajectory;
+          best = {
+            genome: (currentPlan.meta && currentPlan.meta.genome) || seeds[0].genome,
+            result: rep.result,
+          };
+          optHistory.push({ iter: 0, lapTimeSec: rep.result.lapTimeSec });
+          log(`全局束搜索启动：当前参照 ${rep.result.lapTimeSec.toFixed(2)}s (${rep.result.finishTick}t, 碰撞=${rep.result.collisions}, 混凝土=${rep.result.concreteTicks})`);
+        } else {
+          log(`全局束搜索冷启动：12 核并行从零规划完整高速漂移轨迹...`);
+        }
+      } else if ((strategy === 'action_polish' || strategy === 'tube_beam') && hasLoadedTraj) {
+        const loadedActions = currentPlan.trajectory.map((f) => f.a ?? 1);
+        const w = await workerAcquire();
+        const rep = await workerDispatch(w, { type: 'replayActions', actions: loadedActions, cfg, recordTrajectory: true });
+        baselineResult = rep.result;
+        baselineTrail = rep.result.trajectory;
+        best = {
+          genome: (currentPlan.meta && currentPlan.meta.genome) || seeds[0].genome,
+          result: rep.result,
+        };
+        optHistory.push({ iter: 0, lapTimeSec: rep.result.lapTimeSec });
+        log(`${stratLabel}热启动：当前基准 ${rep.result.lapTimeSec.toFixed(2)}s (${rep.result.finishTick}t, 碰撞=${rep.result.collisions}, 混凝土=${rep.result.concreteTicks})`);
+      } else {
+        const seedResults = await Promise.all(seeds.map(async (sd) => {
+          const w = await workerAcquire();
+          const msg = await workerDispatch(w, { genome: sd.genome, cfg, recordTrajectory: true });
+          return { name: sd.name, ...msg };
+        }));
+        seedResults.forEach((sr, idx) => {
+          if (idx === 0) {
+            baselineResult = sr.result;
+            baselineTrail = sr.result.trajectory;
+          }
+          tryInsertArchive(archive, { genome: sr.genome, result: sr.result }, 10, 0.4);
+          if (!best || sr.result.score < best.result.score) {
+            best = { genome: sr.genome, result: sr.result };
+            recordBreaks++;
+            optHistory.push({ iter: 0, lapTimeSec: sr.result.lapTimeSec });
+          }
+        });
+      }
+      if (best && best.result.trajectory) {
+        const seedPlan = buildPlanPackage(track, { cfg, result: best.result, bestGenome: best.genome, stats: { workerCount, recordBreaks, novelAccepted, strategy } }, {
+          preset: presetName,
+          name: el('inpPlanName').value.trim() || undefined,
+        });
+        currentPlan = seedPlan;
+        hasUnsavedChanges = true;
+        queueAutoSave(seedPlan, { refresh: false });
+        setMode('replay');
+      }
+      drawChart();
+
+      // 阶段 2：按策略执行多核并行优化
+      if (strategy === 'global_beam') {
+        const presetBeams = [
+          { beamW: 260, chunk: 4, lookAhead: 12, concW: 0.75, vProjW: 18, vLookW: 9, spdW: 9, yawW: 0.05, geoW: 0.50, useGeodesic: true, bucketLat: 1.6 },
+          { beamW: 260, chunk: 4, lookAhead: 12, concW: 0.75, vProjW: 18, vLookW: 9, spdW: 9, yawW: 0.05, geoW: 0.15, useGeodesic: true, bucketLat: 1.6 },
+          { beamW: 320, chunk: 3, lookAhead: 11, concW: 0.60, vProjW: 18, vLookW: 8, spdW: 9, yawW: 0.04, geoW: 0.30, useGeodesic: true, bucketLat: 1.5 },
+          { beamW: 260, chunk: 3, lookAhead: 10, concW: 0.55, vProjW: 16, vLookW: 7, spdW: 8, yawW: 0.05, geoW: 0.0, useGeodesic: false, bucketLat: 1.6 },
+          { beamW: 300, chunk: 4, lookAhead: 14, concW: 0.45, vProjW: 17, vLookW: 10, spdW: 8, yawW: 0.04, geoW: 0.40, useGeodesic: true, bucketLat: 1.7 },
+          { beamW: 340, chunk: 3, lookAhead: 12, concW: 0.35, vProjW: 20, vLookW: 8, spdW: 10, yawW: 0.03, geoW: 0.25, useGeodesic: true, bucketLat: 1.4 },
+          { beamW: 280, chunk: 5, lookAhead: 12, concW: 0.65, vProjW: 17, vLookW: 8, spdW: 8, yawW: 0.05, geoW: 0.35, useGeodesic: true, bucketLat: 1.7 },
+          { beamW: 300, chunk: 4, lookAhead: 11, concW: 0.60, vProjW: 19, vLookW: 9, spdW: 10, yawW: 0.04, geoW: 0.20, useGeodesic: true, bucketLat: 1.6, allowBrake: true },
+        ];
+        const sampleBeamOpts = (iter) => {
+          if (iter <= presetBeams.length) return presetBeams[iter - 1];
+          const clampV = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+          const useElite = bestBeamMeta && rng() < 0.7;
+          const b = useElite ? bestBeamMeta : presetBeams[Math.floor(rng() * presetBeams.length)];
+          const spread = useElite ? 0.25 : 0.45;
+          const chunks = [2, 3, 4, 5];
+          const geoW = clampV((b.geoW ?? 0.25) + (rng() - 0.5) * 0.32, 0.0, 0.65);
+          return {
+            beamW: clampV(Math.round((b.beamW || 280) + (rng() - 0.35) * 200), 180, 520),
+            chunk: rng() < 0.65 ? (b.chunk || 3) : chunks[Math.floor(rng() * chunks.length)],
+            lookAhead: clampV(Math.round((b.lookAhead || 11) + (rng() - 0.5) * 8), 7, 18),
+            concW: clampV((b.concW ?? 0.65) * (1 + (rng() - 0.5) * spread * 2.2), 0.15, cfg.concreteRule === 'soft' ? 4.5 : 2.2),
+            vProjW: clampV((b.vProjW ?? 17) * (1 + (rng() - 0.5) * spread), 10, 26),
+            vLookW: clampV((b.vLookW ?? 8) * (1 + (rng() - 0.5) * spread * 1.4), 3, 15),
+            spdW: clampV((b.spdW ?? 8.5) * (1 + (rng() - 0.5) * spread * 1.4), 3, 15),
+            yawW: clampV((b.yawW ?? 0.05) * (1 + (rng() - 0.5) * spread * 1.8), 0.015, 0.14),
+            geoW,
+            useGeodesic: geoW > 0.02,
+            bucketLat: clampV((b.bucketLat ?? 1.6) + (rng() - 0.5) * 0.9, 1.0, 2.8),
+            allowBrake: rng() < 0.22,
+          };
+        };
+        let bestBeamMeta = null;
+        let bestScore = best ? best.result.score : Infinity;
+        let sent = 0, completed = 0, inFlight = 0;
+        const maxRuns = Math.max(1, totalIters);
+        await new Promise((resolveAll) => {
+          const maybeResolve = () => {
+            if ((optStopFlag || completed >= maxRuns) && inFlight === 0) resolveAll();
+          };
+          const pump = () => {
+            while (!optStopFlag && sent < maxRuns && workerIdle.length > 0) {
+              const iter = ++sent;
+              const beamOpts = sampleBeamOpts(iter);
+              const w = workerIdle.pop();
+              inFlight++;
+              workerDispatch(w, { type: 'globalBeam', cfg, beamOpts }).then((msg) => {
+                completed++;
+                inFlight--;
+                const res = msg.result;
+                if (res && res.trajectory) candidateTrail = res.trajectory;
+                if (!baselineResult && res) {
+                  baselineResult = res;
+                  baselineTrail = res.trajectory;
+                }
+                if (res) {
+                  optSamples.push({ iter: completed, lapTimeSec: res.lapTimeSec, finished: res.finished });
+                  if (optSamples.length > 500) optSamples.shift();
+                }
+                const elapsedS = Math.max(0.001, (performance.now() - t0) / 1000);
+                const rps = (completed / elapsedS).toFixed(2);
+                el('optBar').style.width = `${Math.min(100, Math.round((completed / maxRuns) * 100))}%`;
+                el('stRate').textContent = `${rps}圈/s · ${workerCount}核`;
+                el('stNovel').textContent = `束宽${beamOpts.beamW}×${beamOpts.chunk}t`;
+                const bestTxt = best ? `${best.result.lapTimeSec.toFixed(2)}s (${best.result.finishTick}t)` : '-';
+                banner.textContent = `[${stratLabel}] ${completed}/${maxRuns} · ${rps} 圈/秒 · 最优 ${bestTxt} · 破纪录 ${recordBreaks} 次`;
+
+                if (res && res.finished && res.score < bestScore) {
+                  bestScore = res.score;
+                  recordBreaks++;
+                  bestBeamMeta = res.beamMeta || beamOpts;
+                  best = { genome: best ? best.genome : seeds[0].genome, result: res };
+                  handleRecordBreak(
+                    completed,
+                    rps,
+                    res,
+                    best.genome,
+                    `, 束宽${beamOpts.beamW}×${beamOpts.chunk}t 混=${res.concreteTicks} 黏=${res.slimeTicks}`
+                  );
+                }
+                drawChart();
+                maybeResolve();
+                if (!optStopFlag && sent < maxRuns) pump();
+              });
+            }
+            maybeResolve();
+          };
+          pump();
+        });
+      } else if (strategy === 'tube_beam') {
+        const presetTubes = [
+          { chunk: 1, beamW: 160, tubeRadius: 10, vRefW: 12, vLookW: 8, spdW: 6, geoW: 0.25, concW: 0.50 },
+          { chunk: 2, beamW: 220, tubeRadius: 12, vRefW: 14, vLookW: 8, spdW: 7, geoW: 0.25, concW: 0.50 },
+          { chunk: 1, beamW: 220, tubeRadius: 12, vRefW: 10, vLookW: 7, spdW: 5, geoW: 0.40, concW: 0.40 },
+          { chunk: 2, beamW: 260, tubeRadius: 14, vRefW: 16, vLookW: 9, spdW: 8, geoW: 0.15, concW: 0.65 },
+          { chunk: 1, beamW: 180, tubeRadius: 9,  vRefW: 13, vLookW: 8, spdW: 6, geoW: 0.30, concW: 0.30 },
+          { chunk: 3, beamW: 280, tubeRadius: 14, vRefW: 16, vLookW: 9, spdW: 8, geoW: 0.25, concW: 0.55 },
+          { chunk: 2, beamW: 240, tubeRadius: 13, vRefW: 15, vLookW: 9, spdW: 8, geoW: 0.35, concW: 0.50, allowBrake: true },
+          { chunk: 1, beamW: 200, tubeRadius: 11, vRefW: 14, vLookW: 9, spdW: 7, geoW: 0.20, concW: 0.80 },
+        ];
+        let baseActions = best.result.actions ? best.result.actions.slice() : best.result.trajectory.map((f) => f.a ?? 1);
+        let bestScore = best.result.score;
+        let baseVer = 1;
+        let sent = 0, completed = 0, inFlight = 0;
+        const maxRuns = Math.max(1, totalIters);
+        const sampleTubeOpts = (iter) => {
+          if (iter <= presetTubes.length) return presetTubes[iter - 1];
+          const b = presetTubes[Math.floor(rng() * presetTubes.length)];
+          const chunks = [1, 1, 2, 2, 3];
+          return {
+            chunk: chunks[Math.floor(rng() * chunks.length)],
+            beamW: Math.max(120, Math.min(340, Math.round(b.beamW + (rng() - 0.35) * 140))),
+            tubeRadius: Math.max(7, Math.min(18, b.tubeRadius + (rng() - 0.4) * 7)),
+            vRefW: Math.max(8, Math.min(22, b.vRefW + (rng() - 0.5) * 8)),
+            vLookW: Math.max(5, Math.min(13, b.vLookW + (rng() - 0.5) * 5)),
+            spdW: Math.max(3, Math.min(12, b.spdW + (rng() - 0.5) * 5)),
+            geoW: Math.max(0.0, Math.min(0.6, b.geoW + (rng() - 0.5) * 0.35)),
+            concW: Math.max(0.15, Math.min(cfg.concreteRule === 'soft' ? 4.0 : 1.8, b.concW * (0.6 + rng() * 0.9))),
+            allowBrake: rng() < 0.2,
+          };
+        };
+        await new Promise((resolveAll) => {
+          const maybeResolve = () => {
+            if ((optStopFlag || completed >= maxRuns) && inFlight === 0) resolveAll();
+          };
+          const pump = () => {
+            while (!optStopFlag && sent < maxRuns && workerIdle.length > 0) {
+              const iter = ++sent;
+              const tubeOpts = sampleTubeOpts(iter);
+              const curActs = baseActions;
+              const w = workerIdle.pop();
+              inFlight++;
+              workerDispatch(w, { type: 'tubeBeam', baseActions: curActs, cfg, tubeOpts }).then((msg) => {
+                completed++;
+                inFlight--;
+                const res = msg.result;
+                if (res && res.trajectory) candidateTrail = res.trajectory;
+                if (res) {
+                  optSamples.push({ iter: completed, lapTimeSec: res.lapTimeSec, finished: res.finished });
+                  if (optSamples.length > 500) optSamples.shift();
+                }
+                const elapsedS = Math.max(0.001, (performance.now() - t0) / 1000);
+                const rps = (completed / elapsedS).toFixed(2);
+                el('optBar').style.width = `${Math.min(100, Math.round((completed / maxRuns) * 100))}%`;
+                el('stRate').textContent = `${rps}轮/s · ${workerCount}核`;
+                el('stNovel').textContent = `精修 v${baseVer} · ${tubeOpts.chunk}t×${tubeOpts.beamW}`;
+                banner.textContent = `[${stratLabel}] ${completed}/${maxRuns} · ${rps} 轮/秒 · 最优 ${best.result.lapTimeSec.toFixed(2)}s (${best.result.finishTick}t) · 破纪录 ${recordBreaks} 次`;
+
+                if (res && res.finished && res.score < bestScore - 1e-6) {
+                  const savedTicks = best.result.finishTick - res.finishTick;
+                  bestScore = res.score;
+                  recordBreaks++;
+                  best = { genome: best.genome, result: res };
+                  baseActions = res.actions.slice();
+                  baseVer++;
+                  const tNote = savedTicks > 0 ? ` -${savedTicks}t` : '';
+                  handleRecordBreak(completed, rps, res, best.genome, `, 窄管${tubeOpts.chunk}t×${tubeOpts.beamW}${tNote}`);
+                }
+                drawChart();
+                maybeResolve();
+                if (!optStopFlag && sent < maxRuns) pump();
+              });
+            }
+            maybeResolve();
+          };
+          pump();
+        });
+      } else if (strategy === 'action_polish') {
+        let baseVer = 1;
+        let baseActions = best.result.actions ? best.result.actions.slice() : best.result.trajectory.map((f) => f.a ?? 1);
+        let bestScore = best.result.score;
+        let sent = 0, completed = 0, inFlight = 0, pendingReplay = 0;
+        let cursor = 0;
+        const winSizes = [28, 36, 44];
+        await new Promise((resolveAll) => {
+          const maybeResolve = () => {
+            if ((optStopFlag || completed >= totalIters) && inFlight === 0 && pendingReplay === 0) resolveAll();
+          };
+          const pump = () => {
+            while (!optStopFlag && sent < totalIters && workerIdle.length > 0) {
+              const iter = ++sent;
+              const winLen = winSizes[iter % winSizes.length];
+              const maxStart = Math.max(1, baseActions.length - winLen - 1);
+              const startTick = cursor % maxStart;
+              cursor = (cursor + 17) % maxStart; // 步长 17 tick 滑动重叠覆盖整圈每个弯！
+              const w = workerIdle.pop();
+              inFlight++;
+              const curVer = baseVer;
+              const curBaseActs = baseActions;
+              const curBaseScore = bestScore;
+              workerDispatch(w, {
+                type: 'actionWindow',
+                baseVer: curVer,
+                baseActions: curBaseActs,
+                baseScore: curBaseScore,
+                startTick,
+                windowLen: winLen,
+                cfg,
+                seed: (Date.now() + iter * 2654435761) >>> 0,
+              }).then(async (msg) => {
+                completed++;
+                inFlight--;
+                const elapsedS = Math.max(0.001, (performance.now() - t0) / 1000);
+                const rps = (completed / elapsedS).toFixed(1);
+                el('optBar').style.width = `${Math.min(100, Math.round((completed / totalIters) * 100))}%`;
+                el('stRate').textContent = `${rps}窗/s · ${workerCount}核`;
+                el('stNovel').textContent = `全键位精修 v${baseVer}`;
+                banner.textContent = `[${stratLabel}] ${completed}/${totalIters} · ${rps} 窗/秒 · 最优 ${best.result.lapTimeSec.toFixed(2)}s (${best.result.finishTick}t) · 破纪录 ${recordBreaks} 次`;
+
+                if (msg.improved && msg.improved.result && msg.improved.result.score < bestScore - 1e-6) {
+                  bestScore = msg.improved.result.score;
+                  recordBreaks++;
+                  pendingReplay++;
+                  try {
+                    const ww = await workerAcquire();
+                    const fm = await workerDispatch(ww, {
+                      type: 'replayActions',
+                      actions: msg.improved.actions,
+                      cfg,
+                      recordTrajectory: true,
+                    });
+                    const fullRes = fm.result;
+                    if (!best || fullRes.score <= best.result.score) {
+                      const savedTicks = best.result.finishTick - fullRes.finishTick;
+                      best = { genome: best.genome, result: fullRes };
+                      baseActions = fullRes.actions.slice();
+                      baseVer++;
+                      bestScore = fullRes.score;
+                      candidateTrail = fullRes.trajectory;
+                      const tickNote = savedTicks > 0 ? `, -${savedTicks}t` : '';
+                      handleRecordBreak(completed, rps, fullRes, best.genome, `, ${msg.improved.method}@${msg.improved.startTick}t${tickNote}`);
+                    } else {
+                      bestScore = best.result.score;
+                    }
+                  } finally {
+                    pendingReplay--;
+                  }
+                }
+                drawChart();
+                maybeResolve();
+                if (!optStopFlag && sent < totalIters) pump();
+              });
+            }
+            maybeResolve();
+          };
+          pump();
+        });
+      } else if (strategy === 'cmaes') {
+        const m = track.checkpoints.length;
+        const scales = buildGenomeScales(track);
+        const initVec = genomeToVector(track, best.genome, cfg.concreteRule);
+        const lambda = Math.max(8, Math.min(20, workerCount));
+        const cma = createSepCmaEs(initVec, scales, lambda, rng);
+        cma.setSigma(0.45);
+        let bestVec = initVec.slice();
+        let completed = 0;
+        let genIdx = 0;
+        let bestScore = best.result.score;
+        let pendingTrajectory = 0;
+
+        while (!optStopFlag && completed < totalIters) {
+          const genBatch = Math.min(lambda, totalIters - completed);
+          const samples = cma.ask(genBatch);
+          const meanNow = cma.getMean();
+          // 分块坐标激活：每代聚焦连续 4 个检查点（保持高完赛率并沿真实改进方向推进，每 5 代全维小步微调）
+          const doFull = (genIdx % 5 === 4);
+          const cpStart = 1 + ((genIdx * 3) % Math.max(1, m - 1));
+          const evals = await Promise.all(samples.map(async (sm, idx) => {
+            const mx = bestVec.slice();
+            const my = new Array(sm.y.length).fill(0);
+            const mz = new Array(sm.z.length).fill(0);
+            if (doFull) {
+              for (let i = 0; i < mx.length; i++) {
+                mx[i] = bestVec[i] + (sm.x[i] - meanNow[i]) * 0.45;
+                my[i] = sm.y[i] * 0.45;
+                mz[i] = sm.z[i] * 0.45;
+              }
+            } else {
+              for (let k = 0; k < 4; k++) {
+                const cp = 1 + ((cpStart - 1 + k) % Math.max(1, m - 1));
+                const oi = cp - 1;
+                const ci = (m - 1) + (cp - 1);
+                mx[oi] = bestVec[oi] + (sm.x[oi] - meanNow[oi]);
+                mx[ci] = bestVec[ci] + (sm.x[ci] - meanNow[ci]);
+                my[oi] = sm.y[oi]; my[ci] = sm.y[ci];
+                mz[oi] = sm.z[oi]; mz[ci] = sm.z[ci];
+              }
+            }
+            const g = vectorToGenome(track, mx, cfg.concreteRule);
+            const w = await workerAcquire();
+            const msg = await workerDispatch(w, { genome: g, cfg, recordTrajectory: idx === 0 });
+            completed++;
+            if (msg.result.trajectory) candidateTrail = msg.result.trajectory;
+            optSamples.push({ iter: completed, lapTimeSec: msg.result.lapTimeSec, finished: msg.result.finished });
+            if (optSamples.length > 500) optSamples.shift();
+            const elapsedS = Math.max(0.001, (performance.now() - t0) / 1000);
+            const rps = (completed / elapsedS).toFixed(1);
+            el('optBar').style.width = `${Math.min(100, Math.round((completed / totalIters) * 100))}%`;
+            el('stRate').textContent = `${rps}/s · ${workerCount}核`;
+            el('stNovel').textContent = `G${genIdx + 1} σ=${cma.getSigma().toFixed(2)} ${doFull ? '全维' : `CP${cpStart}`}`;
+            banner.textContent = `[${stratLabel}] ${completed}/${totalIters} · G${genIdx + 1} (${doFull ? '全维' : `弯${cpStart}`}) σ=${cma.getSigma().toFixed(2)} · 最优 ${best.result.lapTimeSec.toFixed(2)}s · 破纪录 ${recordBreaks} 次`;
+
+            if (msg.result.score < bestScore) {
+              bestScore = msg.result.score;
+              bestVec = mx.slice();
+              recordBreaks++;
+              let fullRes = msg.result;
+              if (!fullRes.trajectory) {
+                pendingTrajectory++;
+                try {
+                  const ww = await workerAcquire();
+                  const fm = await workerDispatch(ww, { genome: g, cfg, recordTrajectory: true });
+                  fullRes = fm.result;
+                } finally {
+                  pendingTrajectory--;
+                }
+              }
+              if (!best || fullRes.score <= best.result.score) {
+                best = { genome: g, result: fullRes };
+                handleRecordBreak(completed, rps, fullRes, g, `, σ=${cma.getSigma().toFixed(2)}`);
+              }
+            }
+            drawChart();
+            return { y: my, z: mz, score: msg.result.score, finished: msg.result.finished };
+          }));
+          const finCount = evals.filter((e) => e.finished).length;
+          if (finCount >= Math.max(2, Math.floor(genBatch * 0.25))) {
+            cma.tell(evals);
+          } else {
+            // 大部分 DNF 时自动收紧步长，不让坏样本拉偏均值
+            cma.setSigma(cma.getSigma() * 0.78);
+          }
+          if (cma.getSigma() < 0.05) cma.setSigma(0.32);
+          genIdx++;
+        }
+        while (pendingTrajectory > 0) await new Promise((r) => setTimeout(r, 20));
+      } else {
+        let sent = 0, completed = 0, inFlight = 0, pendingTrajectory = 0;
+        let bestScore = best ? best.result.score : Infinity;
+        await new Promise((resolveAll) => {
+          const maybeResolve = () => {
+            if ((optStopFlag || completed >= totalIters) && inFlight === 0 && pendingTrajectory === 0) {
+              resolveAll();
+            }
+          };
+          const pump = () => {
+            while (!optStopFlag && sent < totalIters && workerIdle.length > 0) {
+              const iter = ++sent;
+              const progress = iter / Math.max(1, totalIters);
+              const pA = (strategy === 'polish' && rng() < 0.8)
+                ? best.genome
+                : archive[Math.floor(rng() * archive.length)].genome;
+              const pB = archive.length > 1 ? archive[Math.floor(rng() * archive.length)].genome : null;
+              const focusCp = 1 + (iter % Math.max(1, track.checkpoints.length - 1));
+              const g = strategy === 'polish'
+                ? mutatePolishGenome(track, pA, pB, rng, progress, cfg.concreteRule, rng() < 0.6 ? focusCp : -1)
+                : mutateGenome(pA, pB, rng, progress, cfg.concreteRule);
+              const w = workerIdle.pop();
+              inFlight++;
+              const wantTraj = (iter % 8 === 0);
+              workerDispatch(w, { genome: g, cfg, recordTrajectory: wantTraj }).then(async (msg) => {
+                completed++;
+                inFlight--;
+                const arch = tryInsertArchive(archive, { genome: msg.genome, result: msg.result }, 10, 0.4);
+                if (arch.inserted && arch.isNovel) novelAccepted++;
+                if (msg.result.trajectory) candidateTrail = msg.result.trajectory;
+
+                optSamples.push({ iter: completed, lapTimeSec: msg.result.lapTimeSec, finished: msg.result.finished });
+                if (optSamples.length > 500) optSamples.shift();
+
+                const elapsedS = Math.max(0.001, (performance.now() - t0) / 1000);
+                const rps = (completed / elapsedS).toFixed(1);
+                el('optBar').style.width = `${Math.min(100, Math.round((completed / totalIters) * 100))}%`;
+                el('stRate').textContent = `${rps}/s · ${workerCount}核`;
+                el('stNovel').textContent = `${novelAccepted} / 池${archive.length}`;
+                banner.textContent = `[${stratLabel}] ${completed}/${totalIters} · ${rps} 轮/秒 (${workerCount}核) · 最优 ${best.result.lapTimeSec.toFixed(2)}s · 破纪录 ${recordBreaks} 次`;
+
+                if (msg.result.score < bestScore) {
+                  bestScore = msg.result.score;
+                  recordBreaks++;
+                  let fullRes = msg.result;
+                  if (!fullRes.trajectory) {
+                    pendingTrajectory++;
+                    try {
+                      const ww = await workerAcquire();
+                      const fm = await workerDispatch(ww, { genome: msg.genome, cfg, recordTrajectory: true });
+                      fullRes = fm.result;
+                    } finally {
+                      pendingTrajectory--;
+                    }
+                  }
+                  if (best && fullRes.score > best.result.score) {
+                    drawChart();
+                    maybeResolve();
+                    if (!optStopFlag && sent < totalIters) pump();
+                    return;
+                  }
+                  best = { genome: msg.genome, result: fullRes };
+                  handleRecordBreak(completed, rps, fullRes, msg.genome);
+                }
+                drawChart();
+                maybeResolve();
+                if (!optStopFlag && sent < totalIters) pump();
+              });
+            }
+            maybeResolve();
+          };
+          pump();
+        });
+      }
+
+      await autoSaveChain;
+      if (!best) {
+        banner.textContent = '未找到完赛路线，请尝试放宽安全余量或混凝土规则';
+        log('<span style="color:#fbbf24">未找到完赛路线，请尝试放宽安全余量或切换混凝土规则</span>');
+        return;
+      }
+      const plan = buildPlanPackage(track, { cfg, result: best.result, bestGenome: best.genome, stats: { workerCount, recordBreaks, novelAccepted, strategy } }, {
+        preset: presetName,
+        name: el('inpPlanName').value.trim() || undefined,
+      });
+      candidateTrail = null;
+      applyPlanToUI(plan);
+      hasUnsavedChanges = true;
+      await flushAutoSave(plan, { immediate: true, archive: true, refresh: true });
+      drawChart();
+      setMode('replay');
+      replayPlaying = true;
+      const diff = (baselineResult.lapTimeSec - best.result.lapTimeSec).toFixed(2);
+      banner.textContent = `完成！基线 ${baselineResult.lapTimeSec.toFixed(2)}s → 最优 ${best.result.lapTimeSec.toFixed(2)}s（提速 ${diff}s · 破纪录 ${recordBreaks} 次）`;
+      log(`并行优化完成！基线 ${baselineResult.lapTimeSec.toFixed(2)}s → 最优 ${best.result.lapTimeSec.toFixed(2)}s（提速 ${diff}s，完赛=${best.result.finished}，碰撞=${best.result.collisions}）`);
+    } catch (e) {
+      banner.textContent = `优化异常: ${e.message}`;
+      log(`<span style="color:#f87171">优化异常: ${e.message}</span>`);
+    } finally {
+      // 不再销毁 Worker 池，下次点「开始优化」直接 0ms 秒开！
+      isOptimizing = false;
+      el('btnOptimize').disabled = false;
+      el('btnStopOpt').disabled = true;
+    }
+  };
+  el('btnStopOpt').onclick = () => { optStopFlag = true; };
+
+  el('btnRobustTest').onclick = () => {
+    if (!currentPlan) return log('请先优化或加载一个方案');
+    log('正在执行 60 次随机微扰压测（开环 vs MPC 闭环）...');
+    setTimeout(() => {
+      const openLoop = runRobustnessTest(track, currentPlan, 60, { useMpc: false, dynamicMode: 'random' });
+      const closedLoop = runRobustnessTest(track, currentPlan, 60, { useMpc: true, dynamicMode: 'random' });
+      currentPlan.meta.robustness = { openLoop, closedLoop };
+      hasUnsavedChanges = true;
+      queueAutoSave(currentPlan, { immediate: true, refresh: false });
+      el('stOpenRate').textContent = `${(openLoop.finishRate * 100).toFixed(0)}%`;
+      el('stMpcRate').textContent = `${(closedLoop.finishRate * 100).toFixed(0)}%`;
+      log(`压测结果 — 开环: ${(openLoop.finishRate*100).toFixed(1)}% (碰撞${openLoop.avgCollisions.toFixed(1)}) | MPC闭环: ${(closedLoop.finishRate*100).toFixed(1)}% (碰撞${closedLoop.avgCollisions.toFixed(1)}, 平均${closedLoop.avgLapSec ? closedLoop.avgLapSec.toFixed(2)+'s' : '-'})`);
+    }, 20);
+  };
+
+  el('btnSavePlan').onclick = async () => {
+    if (!currentPlan) return log('没有可保存的方案');
+    const customName = el('inpPlanName').value.trim();
+    if (customName) currentPlan.meta.name = customName;
+    const fname = `${currentPlan.meta.name || 'plan'}.json`;
+    const r = await fetch('/api/plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: fname, plan: currentPlan }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      hasUnsavedChanges = false;
+      lastSavedKey = planFingerprint(currentPlan);
+      setAutoSaveStatus(`已手动保存 plans/${d.file}`, '#4ade80');
+    }
+    log(d.ok ? `已保存到本地 plans/${d.file} (${d.sizeKB}KB)` : `保存失败: ${d.error}`);
+    refreshPlans();
+  };
+
+  el('btnDownloadPlan').onclick = () => {
+    if (!currentPlan) return log('没有可下载的方案');
+    const blob = new Blob([JSON.stringify(currentPlan)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(el('inpPlanName').value.trim() || currentPlan.meta.name || 'iceboat_plan')}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  // 键盘控制
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    const k = e.key.toLowerCase();
+    if (k === 'w' || e.key === 'ArrowUp') keys.w = true;
+    if (k === 'a' || e.key === 'ArrowLeft') keys.a = true;
+    if (k === 's' || e.key === 'ArrowDown') keys.s = true;
+    if (k === 'd' || e.key === 'ArrowRight') keys.d = true;
+    if (k === 'r') resetDrive();
+  });
+  window.addEventListener('keyup', (e) => {
+    const k = e.key.toLowerCase();
+    if (k === 'w' || e.key === 'ArrowUp') keys.w = false;
+    if (k === 'a' || e.key === 'ArrowLeft') keys.a = false;
+    if (k === 's' || e.key === 'ArrowDown') keys.s = false;
+    if (k === 'd' || e.key === 'ArrowRight') keys.d = false;
+  });
+
+  // 拖拽与缩放
+  canvas.addEventListener('mousedown', (e) => { cam.dragging = true; cam.lastX = e.clientX; cam.lastY = e.clientY; });
+  window.addEventListener('mouseup', () => { cam.dragging = false; });
+  window.addEventListener('mousemove', (e) => {
+    if (!cam.dragging) return;
+    cam.x -= (e.clientX - cam.lastX) / cam.zoom;
+    cam.z -= (e.clientY - cam.lastY) / cam.zoom;
+    cam.lastX = e.clientX; cam.lastY = e.clientY;
+  });
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    cam.zoom = Math.max(1.0, Math.min(28, cam.zoom * factor));
+  }, { passive: false });
+  window.addEventListener('resize', () => { resizeCanvas(); });
+
+  // 自动保存开关记忆 & 方案库工具栏事件 & 关页/刷新防误触确认
+  const chkAutoSave = el('chkAutoSave');
+  if (chkAutoSave) {
+    try {
+      const savedPref = localStorage.getItem(AUTOSAVE_PREF_KEY);
+      if (savedPref === '0') chkAutoSave.checked = false;
+    } catch {}
+    chkAutoSave.onchange = () => {
+      try {
+        localStorage.setItem(AUTOSAVE_PREF_KEY, chkAutoSave.checked ? '1' : '0');
+      } catch {}
+      setAutoSaveStatus(chkAutoSave.checked ? '自动保存: 已开启' : '自动保存: 已关闭', chkAutoSave.checked ? '#94a3b8' : '#fbbf24');
+    };
+  }
+  const chkKeepFastest = el('chkKeepFastestAutosave');
+  if (chkKeepFastest) {
+    try {
+      const savedKeep = localStorage.getItem(AUTOSAVE_KEEP_FASTEST_KEY);
+      if (savedKeep === '0') chkKeepFastest.checked = false;
+    } catch {}
+    chkKeepFastest.onchange = () => {
+      try {
+        localStorage.setItem(AUTOSAVE_KEEP_FASTEST_KEY, chkKeepFastest.checked ? '1' : '0');
+      } catch {}
+      log(chkKeepFastest.checked ? '已开启：自动保存仅保留最快的 autosave_* 归档' : '已关闭：保留所有历史破纪录归档');
+    };
+  }
+  const chkSelectAllPlans = el('chkSelectAllPlans');
+  if (chkSelectAllPlans) {
+    chkSelectAllPlans.onchange = () => {
+      selectedPlanFiles.clear();
+      if (chkSelectAllPlans.checked) {
+        lastPlanList.forEach((it) => selectedPlanFiles.add(it.file));
+      }
+      document.querySelectorAll('#planList .plan-chk').forEach((node) => {
+        node.checked = chkSelectAllPlans.checked;
+      });
+      updatePlanSelectionUI();
+    };
+  }
+  const btnBatchDeletePlans = el('btnBatchDeletePlans');
+  if (btnBatchDeletePlans) {
+    btnBatchDeletePlans.onclick = async () => {
+      const files = Array.from(selectedPlanFiles);
+      if (!files.length) return;
+      const preview = files.slice(0, 6).join('\n') + (files.length > 6 ? `\n...等共 ${files.length} 个文件` : '');
+      if (!confirm(`确定批量删除以下 ${files.length} 个方案文件吗？此操作不可撤销。\n\n${preview}`)) return;
+      await deletePlansByFiles(files);
+    };
+  }
+  const btnPruneAutosaves = el('btnPruneAutosaves');
+  if (btnPruneAutosaves) {
+    btnPruneAutosaves.onclick = async () => {
+      const r = await fetch('/api/plans/prune-autosaves', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) {
+        log(`<span style="color:#f87171">清理失败: ${d.error || r.status}</span>`);
+        return;
+      }
+      if (!d.deleted || !d.deleted.length) {
+        log(`无需清理：当前仅保留最快自动归档${d.kept && d.kept[0] ? ` (${d.kept[0]})` : ''}`);
+      } else {
+        log(`已清理 ${d.deleted.length} 个较慢的自动归档，仅保留最快：${d.kept.join(', ')}`);
+      }
+      await refreshPlans();
+    };
+  }
+  window.addEventListener('beforeunload', (e) => {
+    if (isAutoSaveEnabled() && hasUnsavedChanges && currentPlan && currentPlan.schemaVersion) {
+      try {
+        const payload = JSON.stringify({ filename: AUTOSAVE_BEST_FILE, plan: currentPlan });
+        navigator.sendBeacon('/api/plans', new Blob([payload], { type: 'application/json' }));
+      } catch {}
+    }
+    if (isOptimizing || hasUnsavedChanges || autoSaveQueuedCount > 0) {
+      e.preventDefault();
+      e.returnValue = '';
+      return '';
+    }
+  });
+
+  // 启动加载
+  (async () => {
+    resizeCanvas();
+    const resp = await fetch('/api/track');
+    const data = await resp.json();
+    track = new TrackMap(data);
+    buildOffscreen();
+    fitView();
+    resetDrive();
+    drawChart();
+    log(`赛道加载完成：${track.name} (${track.width}×${track.height})，检查点 ${track.checkpoints.length} 个，栅栏碰撞盒 ${track.stats.fenceBoxes} 个，动态活塞 ${track.dynamicBlocks.length} 个`);
+    refreshPlans();
+    requestAnimationFrame(loop);
+  })();
+})();
+</script>
+</body>
+</html>

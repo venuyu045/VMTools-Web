@@ -49,6 +49,14 @@ from vmtools_next.data.models.dispatch import (  # noqa: F401
 )
 # 投影建造 2.0（2026-12-16）：3D 多层 + blockstate 投影建造任务
 from vmtools_next.data.models.projection_build import ProjectionBuildTask  # noqa: F401
+# 芒果方块链接导航 & 我的 Mod 下载/更新公告
+from vmtools_next.data.models.community import (  # noqa: F401
+    MangoLinkModel, ModItemModel, ModAnnouncementModel,
+)
+# 容器调试标记多端同步
+from vmtools_next.data.models.container_debug import (  # noqa: F401
+    ContainerDebugStateModel,
+)
 
 __all__ = [
     # warehouse
@@ -90,4 +98,8 @@ __all__ = [
     "DispatchTaskQueue", "BotStatusSnapshot",
     # projection_build（投影建造 2.0）
     "ProjectionBuildTask",
+    # community（芒果方块链接 & 我的 Mod / 公告）
+    "MangoLinkModel", "ModItemModel", "ModAnnouncementModel",
+    # container_debug（容器调试标记多端同步）
+    "ContainerDebugStateModel",
 ]

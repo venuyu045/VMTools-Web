@@ -111,8 +111,12 @@
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import api from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
 import { useSocketIO } from '@/composables/useSocketIO'
+
+const authStore = useAuthStore()
 
 defineOptions({ name: 'BotStatusView' })
 
@@ -231,6 +235,10 @@ function viewerBase(bot: BotStatus): string {
 
 async function openViewer(bot: BotStatus) {
   if (!bot.viewer_port) return
+  if (!authStore.isLoggedIn) {
+    ElMessage.info('登录后可使用 3D 实时预览')
+    return
+  }
   viewerTitle.value = `${bot.name}（${bot.bot_id}）实时预览`
   viewerVisible.value = true
   viewerLoading.value = true

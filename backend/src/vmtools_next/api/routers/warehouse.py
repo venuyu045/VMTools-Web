@@ -164,6 +164,25 @@ class ItemSearchContainer(BaseModel):
     z: int
     count: int = 0
     slot: int = -1
+    updated_at: Optional[str] = None
+    source: str = "scan"
+
+
+class ContainerReportItem(BaseModel):
+    item_id: str
+    display_name: str = ""
+    count: int = 0
+
+
+class ContainerReportRequest(BaseModel):
+    x: int
+    y: int
+    z: int
+    partner_x: Optional[int] = None
+    partner_y: Optional[int] = None
+    partner_z: Optional[int] = None
+    dimension: str = "minecraft:overworld"
+    items: list[ContainerReportItem] = Field(default_factory=list)
 
 
 class ItemSearchWarehouse(BaseModel):
@@ -377,6 +396,8 @@ def search_item_details(q: str = "", limit: int = 50,
             ContainerItemDetailModel.container_z,
             ContainerItemDetailModel.item_id,
             _f.sum(ContainerItemDetailModel.count),
+            _f.max(ContainerItemDetailModel.updated_at),
+            _f.max(ContainerItemDetailModel.source),
         ).filter(
             ContainerItemDetailModel.item_id.in_(detail_item_ids),
         ).group_by(
@@ -386,8 +407,12 @@ def search_item_details(q: str = "", limit: int = 50,
             ContainerItemDetailModel.container_z,
             ContainerItemDetailModel.item_id,
         ).all()
-        for wh_fk, cx, cy, cz, ditem, dcount in detail_rows:
-            detail_by_item[ditem].append((wh_fk, cx, cy, cz, int(dcount or 0)))
+        for wh_fk, cx, cy, cz, ditem, dcount, d_updated, d_source in detail_rows:
+            detail_by_item[ditem].append((
+                wh_fk, cx, cy, cz, int(dcount or 0),
+                d_updated.isoformat() if d_updated else None,
+                d_source or "scan",
+            ))
 
     # 组装结果，按总储量降序
     results: list[ItemSearchResult] = []
@@ -397,13 +422,15 @@ def search_item_details(q: str = "", limit: int = 50,
         for wh_fk, count in sorted(wh_counts.items(), key=lambda kv: kv[1], reverse=True):
             w = whs.get(wh_fk)
             containers = []
-            # detail 聚合行：tuple (wh_fk, cx, cy, cz, count)；slot 聚合后无意义（-1）
+            # detail 聚合行：tuple (wh_fk, cx, cy, cz, count, updated_at, source)
             for d in sorted(detail_by_item.get(item_id, []),
                             key=lambda d: (d[0] != wh_fk, -d[4])):
                 if d[0] == wh_fk:
                     containers.append(ItemSearchContainer(
                         x=d[1], y=d[2], z=d[3],
                         count=d[4], slot=-1,
+                        updated_at=d[5],
+                        source=d[6] or "scan",
                     ))
             warehouse_list.append(ItemSearchWarehouse(
                 warehouse_id=wh_fk,
@@ -421,6 +448,79 @@ def search_item_details(q: str = "", limit: int = 50,
 
     results.sort(key=lambda r: r.total_count, reverse=True)
     return ItemSearchPage(items=results[:limit], total=len(results))
+
+
+# ── 客户端开箱增量上报（Plan A） ──────────────────────────────────────────
+
+import threading as _threading
+import time as _time
+from fastapi import Header as _Header
+
+_REPORT_RATE_LOCK = _threading.Lock()
+_REPORT_HITS: dict[str, list[float]] = {}
+_REPORT_WINDOW_S = 60.0
+_REPORT_MAX_PER_WINDOW = 120
+
+
+def _resolve_reporter_identity(authorization: Optional[str]) -> str:
+    """校验 mod token（fashion/ping）或网页 JWT，返回上报者标识。"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Missing Bearer token")
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(401, "Empty Bearer token")
+    from vmtools_next.core.fashion_auth import (
+        AUDIENCE_FASHION,
+        AUDIENCE_PING,
+        FashionAuthError,
+        decode_token_any,
+        decode_web_token,
+    )
+    try:
+        claims = decode_token_any(token, audiences=(AUDIENCE_FASHION, AUDIENCE_PING))
+        return str(claims.get("mcName") or claims.get("mcUuid") or claims.get("sub") or "mod")
+    except FashionAuthError:
+        pass
+    try:
+        web_claims = decode_web_token(token)
+        return str(web_claims.get("sub") or "web")
+    except FashionAuthError:
+        raise HTTPException(401, "Invalid or expired token")
+
+
+def _check_report_rate_limit(reporter: str) -> None:
+    now = _time.monotonic()
+    with _REPORT_RATE_LOCK:
+        hits = [t for t in _REPORT_HITS.get(reporter, []) if now - t < _REPORT_WINDOW_S]
+        if len(hits) >= _REPORT_MAX_PER_WINDOW:
+            raise HTTPException(429, "Too many container reports")
+        hits.append(now)
+        _REPORT_HITS[reporter] = hits
+
+
+@router.post("/containers/report")
+def report_container_contents(
+    data: ContainerReportRequest,
+    authorization: Optional[str] = _Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """接收玩家客户端开/关箱子后的单箱内容快照，做差量更新（Plan A）。"""
+    from vmtools_next.core.warehouse_incremental import report_container_snapshot
+
+    reporter = _resolve_reporter_identity(authorization)
+    _check_report_rate_limit(reporter)
+    return report_container_snapshot(
+        db,
+        x=data.x,
+        y=data.y,
+        z=data.z,
+        partner_x=data.partner_x,
+        partner_y=data.partner_y,
+        partner_z=data.partner_z,
+        dimension=data.dimension,
+        items=[it.model_dump() for it in data.items],
+        reporter=reporter,
+    )
 
 
 @router.get("/{warehouse_id}", response_model=WarehouseResponse)

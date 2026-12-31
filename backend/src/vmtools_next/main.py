@@ -40,10 +40,15 @@ from vmtools_next.api.routers.access import router as access_router
 from vmtools_next.api.routers.dispatch import router as dispatch_router
 from vmtools_next.api.routers.fashion import router as fashion_router
 from vmtools_next.api.routers.ping import router as ping_router
+from vmtools_next.api.routers.container_debug import router as container_debug_router
 # 2026-12-08 打印机（投影自动建造）控制面
 from vmtools_next.api.routers.printer import router as printer_router
 # 2026-12-16 投影建造 2.0（3D 多层 + blockstate）控制面
 from vmtools_next.api.routers.projection_build import router as projection_build_router
+# 2026-12-19 AI 冰船竞速（方案包上传 + MPC 闭环执行）控制面
+from vmtools_next.api.routers.iceboat import router as iceboat_router
+# 芒果方块链接整合页 & 我的 Mod 下载/更新公告
+from vmtools_next.api.routers.community import router as community_router
 from vmtools_next.adapters.mcc.mcc_session_pool import MccSessionPool
 from vmtools_next.adapters.mineflayer.mineflayer_session_pool import MineflayerSessionPool
 from vmtools_next.core.task_engine import TaskEngine
@@ -327,6 +332,15 @@ async def lifespan(app: FastAPI):
     await get_scheduled_task_scheduler().start()
     logger.info("Scheduled Task Scheduler started")
 
+    # 7.75 过期仓库自动重扫调度器（Plan B：配合客户端开箱增量上报做兜底校准）
+    from vmtools_next.core.warehouse_auto_rescan import (
+        WarehouseAutoRescanScheduler,
+        set_warehouse_auto_rescan_scheduler,
+    )
+    _wh_auto_rescan = WarehouseAutoRescanScheduler()
+    set_warehouse_auto_rescan_scheduler(_wh_auto_rescan)
+    await _wh_auto_rescan.start()
+
     # 7.8 调度中心：服务器维护状态机自动探活 + build_progress_delta 增量广播
     from vmtools_next.core.maintenance_state import get_maintenance_state
     from vmtools_next.core.dispatch_service import get_dispatch_service
@@ -372,6 +386,10 @@ async def lifespan(app: FastAPI):
         await _mineflayer_process_manager.stop_all()
     if _scan_queue_manager:
         await _scan_queue_manager.stop()
+    from vmtools_next.core.warehouse_auto_rescan import get_warehouse_auto_rescan_scheduler
+    _wh_rescan = get_warehouse_auto_rescan_scheduler()
+    if _wh_rescan:
+        await _wh_rescan.stop()
     from vmtools_next.core.scheduled_task_scheduler import get_scheduled_task_scheduler
     _sts = get_scheduled_task_scheduler()
     if _sts:
@@ -613,6 +631,10 @@ def create_app() -> FastAPI:
     app.include_router(printer_router)
     # 投影建造 2.0（3D 多层 + blockstate）：独立新页面/新表/新路由
     app.include_router(projection_build_router)
+    # AI 冰船竞速控制面（方案包管理 + Bot 闭环跑圈）
+    app.include_router(iceboat_router)
+    # 芒果方块链接导航 & 我的 Mod 下载/更新公告
+    app.include_router(community_router)
     # VMT_FASHION__ENABLED（docs/fashion-api.md §11）：默认开启；关闭后不挂载时装路由
     if config.fashion.enabled:
         app.include_router(fashion_router)
@@ -620,6 +642,7 @@ def create_app() -> FastAPI:
     # 用 getattr 兜底：老配置对象 / 离线 stub 环境下 config.ping 可能是 None。
     if getattr(getattr(config, "ping", None), "enabled", True):
         app.include_router(ping_router)
+        app.include_router(container_debug_router)
 
     # Static files (Web UI — will be populated in phase 6)
     static_dir = BASE_DIR.parent.parent / "static"

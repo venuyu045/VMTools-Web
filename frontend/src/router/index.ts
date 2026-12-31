@@ -47,14 +47,18 @@ const routes = [
       // 已登录用户（任意权限组）在布局内正常显示其权限组侧边栏；
       // 访客模式由 AppLayout 隐藏侧边栏/头部（纯内容浏览）。
       { path: 'miaomiao', name: 'Miaomiao', component: () => import('@/views/MiaomiaoView.vue'), meta: { title: '妙妙工具', public: true } },
-      // --- 用户可见（总览+工具：访客只读可访问，交互即跳登录） ---
-      // guestReadable：未登录访客可浏览（只读），登录用户按 roles 正常显示
-      { path: 'dashboard', name: 'Dashboard', component: () => import('@/views/DashboardView.vue'), meta: { title: '仪表盘', roles: ALL_LOGGED_IN, guestReadable: true } },
-      { path: 'player-tracking', name: 'PlayerTracking', component: () => import('@/views/PlayerTrackingView.vue'), meta: { title: '玩家列表', roles: ALL_LOGGED_IN, guestReadable: true } },
+      // --- 用户可见（总览+工具：访客完整开放浏览与交互） ---
+      // guestReadable + guestInteractive：未登录访客可自由访问与交互，登录用户按 roles 正常显示
+      { path: 'dashboard', name: 'Dashboard', component: () => import('@/views/DashboardView.vue'), meta: { title: '仪表盘', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
+      { path: 'player-tracking', name: 'PlayerTracking', component: () => import('@/views/PlayerTrackingView.vue'), meta: { title: '玩家列表', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
       // 上下线提醒（管理栏，独立入口）——追踪配置 + 上下线事件
       { path: 'player-alerts', name: 'PlayerAlerts', component: () => import('@/views/PlayerAlertsView.vue'), meta: { title: '上下线提醒', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
-      { path: 'warehouse-status', name: 'WarehouseStatus', component: () => import('@/views/WarehouseStatusView.vue'), meta: { title: '仓库状态', roles: ALL_LOGGED_IN, guestReadable: true } },
-      { path: 'warehouse-status/:id', name: 'WarehouseItems', component: () => import('@/views/WarehouseItemsView.vue'), meta: { title: '仓库物品', roles: ALL_LOGGED_IN, guestReadable: true } },
+      { path: 'warehouse-status', name: 'WarehouseStatus', component: () => import('@/views/WarehouseStatusView.vue'), meta: { title: '仓库状态', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
+      { path: 'warehouse-status/:id', name: 'WarehouseItems', component: () => import('@/views/WarehouseItemsView.vue'), meta: { title: '仓库物品', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
+      // 芒果方块链接整合页（仓库下方）：所有人可访问，管理员及以上可编辑
+      { path: 'mango-links', name: 'MangoLinks', component: () => import('@/views/MangoLinksView.vue'), meta: { title: '芒果链接', public: true } },
+      // 我的 Mod 下载与更新公告：所有人可访问与下载，管理员及以上可编辑 Mod 与公告
+      { path: 'mods', name: 'Mods', component: () => import('@/views/ModsView.vue'), meta: { title: '我的 Mod', public: true } },
       // 调度中心：服务器维护状态 / Bot 状态与任务排布 / 队列 / 任务 CRUD
       // 2026-12-11：由「任务中心」升级为「调度中心」，route name 保留 TaskCenter 兼容旧跳转
       // 2026-12-11：改为「仅管理员（admin / site_admin）可访问」——移除 guestReadable：
@@ -75,8 +79,8 @@ const routes = [
       // 任务管理（管理组第一个，2026-08-13）：自定义 MF 手动工作标记，被标记 bot 不被自动调度派活
       { path: 'task-manage', name: 'TaskManage', component: () => import('@/views/TaskManageView.vue'), meta: { title: '任务管理', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       { path: 'mcc-instances', name: 'MccInstances', component: () => import('@/views/BotManageView.vue'), meta: { title: 'MCC 管理', engine: 'mcc', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
-    { path: 'mcc-status', name: 'MccStatus', component: () => import('@/views/BotStatusView.vue'), props: { engine: 'mcc', title: 'MCC 状态' }, meta: { title: 'MCC 状态', roles: ALL_LOGGED_IN, guestReadable: true } },
-    { path: 'mf-status', name: 'MfStatus', component: () => import('@/views/BotStatusView.vue'), props: { engine: 'mineflayer', title: 'MF 状态' }, meta: { title: 'MF 状态', roles: ALL_LOGGED_IN, guestReadable: true } },
+    { path: 'mcc-status', name: 'MccStatus', component: () => import('@/views/BotStatusView.vue'), props: { engine: 'mcc', title: 'MCC 状态' }, meta: { title: 'MCC 状态', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
+    { path: 'mf-status', name: 'MfStatus', component: () => import('@/views/BotStatusView.vue'), props: { engine: 'mineflayer', title: 'MF 状态' }, meta: { title: 'MF 状态', roles: ALL_LOGGED_IN, guestReadable: true, guestInteractive: true } },
     { path: 'mf-instances', name: 'MfInstances', component: () => import('@/views/BotManageView.vue'), meta: { title: 'MF 管理', engine: 'mineflayer', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
     // MCC/MF 实例的终端/文件视图（共用视图组件，按实例 bot_engine 动态返回对应列表）
     { path: 'mcc-instances/:id/terminal', name: 'MccTerminal', component: () => import('@/views/MccTerminalView.vue'), meta: { title: 'MCC 终端', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
@@ -89,6 +93,8 @@ const routes = [
       { path: 'map-art-tasks', name: 'MapArtTasks', component: () => import('@/views/MapArtTaskList.vue'), meta: { title: '地图画任务', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 投影建造 2.0（2026-12-16）：独立投影建造新页面
       { path: 'projection-build', name: 'ProjectionBuild', component: () => import('@/views/ProjectionBuildView.vue'), meta: { title: '投影建造', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
+      // AI 冰船（2026-12-19）：与投影建造同级入口
+      { path: 'iceboat', name: 'Iceboat', component: () => import('@/views/IceboatView.vue'), meta: { title: 'AI 冰船', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 自动交易（村民自动交易 villager_trade 插件，2026-12-15）：管理员及以上可见
       { path: 'auto-trade', name: 'AutoTrade', component: () => import('@/views/AutoTradeView.vue'), meta: { title: '自动交易', roles: [...ROLES.admin, ...ROLES.siteAdmin] } },
       // 打印任务（投影自动建造，2026-12-08）：指定 .litematic，单/多 bot 打印

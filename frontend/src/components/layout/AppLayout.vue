@@ -103,7 +103,8 @@ const mainRef = ref<HTMLElement | null>(null)
  *   保持原有「交互即跳登录」的行为不变。
  */
 function guestInteractionAllowed(): boolean {
-  return route.meta.public === true
+  // 总览与工具访问权限已下放给访客：public 与 guestInteractive 路由均允许访客自由交互
+  return route.meta.public === true || route.meta.guestInteractive === true
 }
 
 /** 访客模式拦截：内容区任何交互（点击/输入/回车/提交）→ 跳登录页并提示「前面的区域以后再来探索吧」 */
