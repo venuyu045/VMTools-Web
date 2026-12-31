@@ -97,6 +97,7 @@ fun RustFullFeaturePanel(
     // 2.5 自动追随玩家（坐到头上）
     var followPlayer by remember(instanceId) { mutableStateOf("") }
     var followDistance by remember(instanceId) { mutableStateOf("2.0") }
+    var followUseTpask by remember(instanceId) { mutableStateOf(true) }
     var followStatus by remember(instanceId) { mutableStateOf<RustFollowStatus?>(null) }
     var followMsg by remember(instanceId) { mutableStateOf<String?>(null) }
 
@@ -440,6 +441,7 @@ fun RustFullFeaturePanel(
                         }) { st ->
                             followStatus = st
                             if (st.player.isNotBlank()) followPlayer = st.player
+                            followUseTpask = st.useTpask
                             followMsg = followStatusSummary(st)
                         }
                     },
@@ -449,6 +451,14 @@ fun RustFullFeaturePanel(
                     verticalPadding = 8.dp,
                 )
             }
+            Spacer(Modifier.height(6.dp))
+            VmSwitchRow(
+                title = "视野外使用 /tpask 传送",
+                subtitle = "目标不在实体视野时定期发送 /tpask 玩家名，等待目标接受传送",
+                checked = followUseTpask,
+                enabled = !busy,
+                onCheckedChange = { followUseTpask = it },
+            )
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PillButton(
@@ -461,10 +471,13 @@ fun RustFullFeaturePanel(
                         }
                         val dist = followDistance.trim().toDoubleOrNull()?.coerceIn(1.0, 6.0) ?: 2.0
                         runRpc("开始追随", {
-                            RustBotApi.followPlayerStart(session.baseUrl, session.token, instanceId, name, dist)
+                            RustBotApi.followPlayerStart(
+                                session.baseUrl, session.token, instanceId, name, dist, followUseTpask,
+                            )
                         }) { st ->
                             followStatus = st
                             followPlayer = st.player.ifBlank { name }
+                            followUseTpask = st.useTpask
                             followMsg = followStatusSummary(st)
                         }
                     },
@@ -511,6 +524,11 @@ fun RustFullFeaturePanel(
                     )
                 }
                 InfoRow("右键/上车/掉落", "${st.interactAttempts} / ${st.mountCount} / ${st.dismountCount}")
+                InfoRow(
+                    "tpask 请求",
+                    if (st.useTpask) "${st.tpaskAttempts} 次（每 ${st.tpaskIntervalMs}ms 重试）"
+                    else "已关闭（${st.tpaskAttempts} 次历史）",
+                )
                 if (st.lastError.isNotBlank()) {
                     InfoRow("提示", st.lastError, valueColor = VmColors.Warning, maxLines = 3)
                 }
@@ -1128,6 +1146,7 @@ private fun followStateLabel(state: String): String = when (state.trim().lowerca
     "waiting_target" -> "等待目标上线"
     "target_offline" -> "目标已离开在线列表"
     "target_out_of_range" -> "目标超出视野（等待外部坐标）"
+    "tpask_requested" -> "已发 /tpask 等待目标接受"
     "target_entity_missing" -> "等待目标实体进入视野"
     "waiting_inventory" -> "等待背包同步"
     "switching_hand" -> "切换空手"
@@ -1168,6 +1187,7 @@ private fun followStatusSummary(st: RustFollowStatus): String {
     sb.append(" · 右键 ").append(st.interactAttempts)
     sb.append(" 次 · 上车 ").append(st.mountCount)
     sb.append(" 次 · 掉落 ").append(st.dismountCount).append(" 次")
+    if (st.useTpask) sb.append(" · tpask ").append(st.tpaskAttempts).append(" 次")
     if (st.lastError.isNotBlank()) sb.append("\n提示：").append(st.lastError)
     return sb.toString()
 }

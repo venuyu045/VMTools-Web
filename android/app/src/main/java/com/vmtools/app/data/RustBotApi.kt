@@ -94,6 +94,9 @@ data class RustFollowStatus(
     val targetSource: String = "",
     val distance: Double? = null,
     val stopDistance: Double = 2.0,
+    val useTpask: Boolean = true,
+    val tpaskIntervalMs: Int = 6000,
+    val tpaskAttempts: Int = 0,
     val targetX: Double? = null,
     val targetY: Double? = null,
     val targetZ: Double? = null,
@@ -503,6 +506,9 @@ object RustBotApi {
             targetSource = o.str("target_source"),
             distance = o.numOrNull("distance"),
             stopDistance = o.numOrNull("stop_distance") ?: 2.0,
+            useTpask = o.bool("use_tpask", true),
+            tpaskIntervalMs = o.int("tpask_interval_ms", 6000),
+            tpaskAttempts = o.int("tpask_attempts", 0),
             targetX = pos?.numOrNull("x"),
             targetY = pos?.numOrNull("y"),
             targetZ = pos?.numOrNull("z"),
@@ -524,12 +530,14 @@ object RustBotApi {
         instanceId: String,
         player: String,
         distance: Double = 2.0,
+        useTpask: Boolean = true,
     ): ApiResult<RustFollowStatus> = when (
         val r = callRpc(
             baseUrl, token, instanceId, "follow_player_start",
             JSONObject()
                 .put("player", player)
-                .put("distance", distance.coerceIn(1.0, 6.0)),
+                .put("distance", distance.coerceIn(1.0, 6.0))
+                .put("tpask", useTpask),
         )
     ) {
         is ApiResult.Err -> r

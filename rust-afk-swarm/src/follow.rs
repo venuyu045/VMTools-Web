@@ -32,7 +32,9 @@ use crate::features::{
 use crate::nbt_text::skip_anonymous_nbt;
 use crate::pathfinder::{find_path, PathConfig, PathGoal, PathStep};
 use crate::protocol::{pkt, McStream};
-use crate::varint::{read_bool, read_string, read_u8, read_uuid, read_varint};
+use crate::varint::{
+    read_bool, read_string, read_u8, read_uuid, read_varint, sanitize_outbound_text, write_string,
+};
 use crate::villager_trade::{encode_use_entity_interact, VillagerTradeStateMachine};
 use crate::world::WorldState;
 
@@ -42,6 +44,10 @@ pub const DEFAULT_STOP_DISTANCE: f64 = 2.0;
 pub const DEFAULT_INTERACT_INTERVAL_MS: u64 = 650;
 /// 默认重算路径间隔（目标移动或路径走完后至少隔这么久才再跑一次 A*）。
 pub const DEFAULT_REPLAN_INTERVAL_MS: u64 = 750;
+/// 默认启用「目标不在视野时用 /tpask 请求传送到目标」。
+pub const DEFAULT_USE_TPASK: bool = true;
+/// 两次 /tpask 请求的最小间隔，避免刷屏或触发服务器指令冷却。
+pub const DEFAULT_TPASK_INTERVAL_MS: u64 = 6000;
 /// 外部坐标（BlueMap 等）的有效期；BlueMap 在线玩家约 5s 刷新一次，15s 足够容忍偶发延迟。
 pub const EXTERNAL_POS_TTL_MS: u64 = 15_000;
 /// 目标实体消失后，最后已知坐标继续用于赶路的最长时间。
@@ -61,6 +67,12 @@ fn default_interact_interval_ms() -> u64 {
 fn default_replan_interval_ms() -> u64 {
     DEFAULT_REPLAN_INTERVAL_MS
 }
+fn default_use_tpask() -> bool {
+    DEFAULT_USE_TPASK
+}
+fn default_tpask_interval_ms() -> u64 {
+    DEFAULT_TPASK_INTERVAL_MS
+}
 
 /// 可跨重连保留的追随配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +87,12 @@ pub struct FollowSettings {
     pub interact_interval_ms: u64,
     #[serde(default = "default_replan_interval_ms")]
     pub replan_interval_ms: u64,
+    /// 目标不在 Bot 实体视野（拿不到实时实体）时，是否定期发送 `/tpask <玩家>` 请求传送过去。
+    #[serde(default = "default_use_tpask")]
+    pub use_tpask: bool,
+    /// 两次 `/tpask` 请求的最小间隔（毫秒），防止刷指令。
+    #[serde(default = "default_tpask_interval_ms")]
+    pub tpask_interval_ms: u64,
 }
 
 impl Default for FollowSettings {
@@ -85,6 +103,8 @@ impl Default for FollowSettings {
             stop_distance: DEFAULT_STOP_DISTANCE,
             interact_interval_ms: DEFAULT_INTERACT_INTERVAL_MS,
             replan_interval_ms: DEFAULT_REPLAN_INTERVAL_MS,
+            use_tpask: DEFAULT_USE_TPASK,
+            tpask_interval_ms: DEFAULT_TPASK_INTERVAL_MS,
         }
     }
 }
@@ -142,6 +162,16 @@ impl FollowSettings {
 
     pub fn stop(&mut self) {
         self.enabled = false;
+    }
+
+    /// 配置 `/tpask` 行为（None 保持原值）。
+    pub fn configure_tpask(&mut self, enabled: Option<bool>, interval_ms: Option<u64>) {
+        if let Some(v) = enabled {
+            self.use_tpask = v;
+        }
+        if let Some(v) = interval_ms {
+            self.tpask_interval_ms = v.clamp(1000, 120_000);
+        }
     }
 }
 
@@ -372,6 +402,7 @@ pub struct FollowRuntime {
     pub dismounted_at: Option<Instant>,
     pub last_interact_at: Option<Instant>,
     pub last_hand_action_at: Option<Instant>,
+    pub last_tpask_at: Option<Instant>,
     pub last_replan_at: Option<Instant>,
     pub last_path_goal: Option<(i32, i32, i32)>,
     pub last_dimension: Option<String>,
@@ -379,6 +410,7 @@ pub struct FollowRuntime {
     pub mount_count: u64,
     pub dismount_count: u64,
     pub path_replans: u64,
+    pub tpask_attempts: u64,
     /// 低内存档位（启动时未解码区块）开启追随后，需要立即重连以让世界区块从登录起被接收。
     pub reconnect_requested: bool,
 }
@@ -403,6 +435,7 @@ impl Default for FollowRuntime {
             dismounted_at: None,
             last_interact_at: None,
             last_hand_action_at: None,
+            last_tpask_at: None,
             last_replan_at: None,
             last_path_goal: None,
             last_dimension: None,
@@ -410,6 +443,7 @@ impl Default for FollowRuntime {
             mount_count: 0,
             dismount_count: 0,
             path_replans: 0,
+            tpask_attempts: 0,
             reconnect_requested: false,
         }
     }
@@ -434,6 +468,7 @@ impl FollowRuntime {
         self.riding_since = None;
         self.last_replan_at = None;
         self.last_path_goal = None;
+        self.last_tpask_at = None;
         self.last_dimension = None;
         self.reconnect_requested = false;
         self.state = "respawned".to_string();
@@ -450,6 +485,7 @@ impl FollowRuntime {
         self.external = None;
         self.last_replan_at = None;
         self.last_path_goal = None;
+        self.last_tpask_at = None;
         self.state = "target_offline".to_string();
         self.last_error = Some("目标玩家已离开服务器/在线列表".to_string());
     }
@@ -627,6 +663,9 @@ pub fn build_status_json(
     let last_interact_age_ms = rt
         .last_interact_at
         .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+    let last_tpask_age_ms = rt
+        .last_tpask_at
+        .map(|t| now.saturating_duration_since(t).as_millis() as u64);
     json!({
         "success": true,
         "enabled": settings.enabled,
@@ -643,6 +682,10 @@ pub fn build_status_json(
         "stop_distance": settings.stop_distance,
         "interact_interval_ms": settings.interact_interval_ms,
         "replan_interval_ms": settings.replan_interval_ms,
+        "use_tpask": settings.use_tpask,
+        "tpask_interval_ms": settings.tpask_interval_ms,
+        "tpask_attempts": rt.tpask_attempts,
+        "last_tpask_age_ms": last_tpask_age_ms,
         "world_enabled": world_enabled,
         "dimension": dimension,
         "self_name": self_name,
@@ -669,6 +712,10 @@ pub fn offline_status_json(settings: &FollowSettings) -> Value {
         "stop_distance": settings.stop_distance,
         "interact_interval_ms": settings.interact_interval_ms,
         "replan_interval_ms": settings.replan_interval_ms,
+        "use_tpask": settings.use_tpask,
+        "tpask_interval_ms": settings.tpask_interval_ms,
+        "tpask_attempts": 0,
+        "last_tpask_age_ms": Value::Null,
         "riding_target": false,
         "target_entity_id": Value::Null,
         "target_position": Value::Null,
@@ -747,6 +794,12 @@ pub fn handle_offline_rpc(
             if let Err(e) = settings.start(player, distance, interact, replan) {
                 return Some(Err(e));
             }
+            let tpask = params
+                .get("tpask")
+                .or_else(|| params.get("use_tpask"))
+                .and_then(Value::as_bool);
+            let tpask_interval = params.get("tpask_interval_ms").and_then(Value::as_u64);
+            settings.configure_tpask(tpask, tpask_interval);
             Some(Ok(offline_status_json(settings)))
         }
         "follow_player_stop" | "follow_stop" => {
@@ -794,6 +847,45 @@ async fn stop_movement(
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// 目标不在实体视野时，按间隔向目标发送 `/tpask <玩家>` 请求传送过去。
+///
+/// 只在 `PLAYER_INFO` 在线列表里能看到目标时发送，避免对离线/拼错的玩家名刷无效指令；
+/// 发送频率受 `tpask_interval_ms` 限制（默认 6s 一次），防止刷屏或撞服务器指令冷却。
+async fn maybe_send_tpask(
+    stream: &mut McStream,
+    settings: &FollowSettings,
+    rt: &mut FollowRuntime,
+    registry: &PlayerRegistry,
+    now: Instant,
+) -> Result<bool, String> {
+    if !settings.use_tpask || !registry.is_online_name(&settings.player) {
+        return Ok(false);
+    }
+    let interval = Duration::from_millis(settings.tpask_interval_ms.max(1000));
+    if rt
+        .last_tpask_at
+        .map(|t| now.saturating_duration_since(t) < interval)
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let raw = format!("tpask {}", settings.player);
+    let clean = sanitize_outbound_text(&raw, 256);
+    let clean = clean.trim().trim_start_matches('/');
+    if clean.is_empty() {
+        return Ok(false);
+    }
+    let mut payload = Vec::with_capacity(clean.len() + 8);
+    write_string(clean, &mut payload);
+    stream
+        .send_packet(pkt::PLAY_CHAT_COMMAND, &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    rt.last_tpask_at = Some(now);
+    rt.tpask_attempts += 1;
+    Ok(true)
 }
 
 /// 跟随主循环：每个 follow_tick（约 100ms）推进一次。
@@ -929,6 +1021,24 @@ pub async fn follow_tick_step(
     } else {
         rt.target_entity_id = None;
     }
+    // 目标不在实体视野（看不到玩家实体）→ 定期 /tpask 请求目标把我们传送过去
+    let target_visible = target_entity.is_some();
+    if !target_visible {
+        let tpask_sent_this_tick =
+            maybe_send_tpask(stream, settings, rt, registry, now).await?;
+        if tpask_sent_this_tick {
+            emit_follow_event(
+                ws_tx,
+                bot_id,
+                "follow_tpask",
+                json!({
+                    "player": settings.player,
+                    "tpask_attempts": rt.tpask_attempts,
+                    "command": format!("tpask {}", settings.player),
+                }),
+            );
+        }
+    }
 
     let mut target_pos: Option<(f64, f64, f64)> = target_entity
         .as_ref()
@@ -976,12 +1086,20 @@ pub async fn follow_tick_step(
 
     let Some((tx, ty, tz)) = target_pos else {
         let online = registry.is_online_name(&settings.player);
-        rt.state = if online {
+        let tpask_active = settings.use_tpask && online;
+        rt.state = if tpask_active {
+            "tpask_requested".to_string()
+        } else if online {
             "target_out_of_range".to_string()
         } else {
             "waiting_target".to_string()
         };
-        rt.last_error = Some(if online {
+        rt.last_error = Some(if tpask_active {
+            format!(
+                "目标不在视野，已通过 /tpask {} 请求传送（等待目标接受；每 {}ms 重试）",
+                settings.player, settings.tpask_interval_ms
+            )
+        } else if online {
             "目标在线，但不在实体追踪范围内且没有外面坐标（可调用 follow_player_update 喂坐标）"
                 .to_string()
         } else {
@@ -1645,5 +1763,97 @@ mod tests {
         assert_eq!(rt.interact_attempts, 1);
         let pkts2 = collect_until(&mut server, pkt::PLAY_USE_ENTITY).await;
         assert!(pkts2.iter().any(|(pid, _)| *pid == pkt::PLAY_USE_ENTITY));
+    }
+
+    #[tokio::test]
+    async fn test_follow_tick_sends_tpask_when_target_out_of_view_and_throttles() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            McStream::new(sock)
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = McStream::new(client);
+        let mut server = server_task.await.unwrap();
+        let (ws_tx, _ws_rx) = broadcast::channel(8);
+
+        let mut settings = FollowSettings::default();
+        settings.start("Alice", None, Some(6000), None).unwrap();
+        settings.configure_tpask(None, Some(1000));
+        let mut rt = FollowRuntime::default();
+        // 只注册在线玩家名，不 spawn 实体 → 目标不在 Bot 视野
+        let mut registry = PlayerRegistry::default();
+        let mut reg = Vec::new();
+        reg.push(0x01);
+        write_varint(1, &mut reg);
+        reg.extend_from_slice(&[0xCDu8; 16]);
+        push_str(&mut reg, "Alice");
+        write_varint(0, &mut reg);
+        registry.on_player_info(&reg);
+        let entities = EntityTracker::default();
+        let world = WorldState::new(false, -64, 384, 16);
+        let mut inventory = InventoryState::default();
+        inventory.synced = true;
+        let mut trade = VillagerTradeStateMachine::default();
+        let mut pos = Position::default();
+        let mut yaw = 0.0f32;
+        let mut pitch = 0.0f32;
+        let mut controls = ControlState::default();
+        let mut active_path = None;
+        let t0 = Instant::now();
+
+        follow_tick_step(
+            "bot", "me", "minecraft:overworld", &settings, &mut rt, &registry, &entities,
+            &world, &mut inventory, &trade, &mut pos, &mut yaw, &mut pitch, &mut controls,
+            &mut active_path, &mut stream, Some(1), &ws_tx, t0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.state, "tpask_requested");
+        assert_eq!(rt.tpask_attempts, 1);
+        let pkts = collect_until(&mut server, pkt::PLAY_CHAT_COMMAND).await;
+        let cmd = pkts
+            .iter()
+            .find(|(pid, _)| *pid == pkt::PLAY_CHAT_COMMAND)
+            .expect("应发送 /tpask 指令");
+        let mut c = 0usize;
+        assert_eq!(read_string(&cmd.1, &mut c).unwrap(), "tpask Alice");
+
+        // 1s 内不重复发送
+        follow_tick_step(
+            "bot", "me", "minecraft:overworld", &settings, &mut rt, &registry, &entities,
+            &world, &mut inventory, &trade, &mut pos, &mut yaw, &mut pitch, &mut controls,
+            &mut active_path, &mut stream, Some(1), &ws_tx, t0 + Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.tpask_attempts, 1);
+        let pkts2 = collect_until(&mut server, pkt::PLAY_CHAT_COMMAND).await;
+        assert!(!pkts2.iter().any(|(pid, _)| *pid == pkt::PLAY_CHAT_COMMAND));
+
+        // 超过间隔后重发
+        follow_tick_step(
+            "bot", "me", "minecraft:overworld", &settings, &mut rt, &registry, &entities,
+            &world, &mut inventory, &trade, &mut pos, &mut yaw, &mut pitch, &mut controls,
+            &mut active_path, &mut stream, Some(1), &ws_tx, t0 + Duration::from_millis(1500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.tpask_attempts, 2);
+        let pkts3 = collect_until(&mut server, pkt::PLAY_CHAT_COMMAND).await;
+        assert!(pkts3.iter().any(|(pid, _)| *pid == pkt::PLAY_CHAT_COMMAND));
+
+        // 关闭 tpask 后不再发
+        settings.configure_tpask(Some(false), None);
+        follow_tick_step(
+            "bot", "me", "minecraft:overworld", &settings, &mut rt, &registry, &entities,
+            &world, &mut inventory, &trade, &mut pos, &mut yaw, &mut pitch, &mut controls,
+            &mut active_path, &mut stream, Some(1), &ws_tx, t0 + Duration::from_millis(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.tpask_attempts, 2);
+        assert_eq!(rt.state, "target_out_of_range");
     }
 }

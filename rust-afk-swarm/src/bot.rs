@@ -1010,10 +1010,38 @@ async fn run_single_session(
                             state = ConnState::Configuration;
                         }
                         pkt::PLAY_POSITION => {
+                            let prev_pos = (pos.x, pos.y, pos.z);
                             if handle_play_position(&mut stream, &payload, &mut pos, &mut yaw, &mut pitch)
                                 .await
                                 .map_err(|e| transient(e, play_started_at))?
                             {
+                                // 服务端传送（含 /tpask 被目标接受后的传送）会使旧路径立刻失效；
+                                // 若不在此清掉 active_path，下一 tick action_tick 会把 Bot 写回旧路径的下一格。
+                                let jumped = ((pos.x - prev_pos.0).powi(2)
+                                    + (pos.y - prev_pos.1).powi(2)
+                                    + (pos.z - prev_pos.2).powi(2))
+                                .sqrt();
+                                if jumped > 3.0 {
+                                    active_path = None;
+                                    let was_moving = controls.forward
+                                        || controls.backward
+                                        || controls.left
+                                        || controls.right;
+                                    controls.forward = false;
+                                    controls.backward = false;
+                                    controls.left = false;
+                                    controls.right = false;
+                                    if was_moving {
+                                        let _ = stream
+                                            .send_packet(
+                                                pkt::PLAY_PLAYER_INPUT,
+                                                &encode_player_input(controls.to_input_flags()),
+                                            )
+                                            .await;
+                                    }
+                                    follow_rt.last_replan_at = None;
+                                    follow_rt.last_path_goal = None;
+                                }
                                 let mut s = status.write().await;
                                 s.position = pos.clone();
                                 s.yaw = yaw;
@@ -3767,6 +3795,12 @@ async fn handle_generic_rpc(
             let interact = params.get("interact_interval_ms").and_then(Value::as_u64);
             let replan = params.get("replan_interval_ms").and_then(Value::as_u64);
             follow_settings.start(&player, distance, interact, replan)?;
+            let tpask = params
+                .get("tpask")
+                .or_else(|| params.get("use_tpask"))
+                .and_then(Value::as_bool);
+            let tpask_interval = params.get("tpask_interval_ms").and_then(Value::as_u64);
+            follow_settings.configure_tpask(tpask, tpask_interval);
             follow_rt.reset_all();
             follow_rt.state = "starting".to_string();
             *active_path = None;
