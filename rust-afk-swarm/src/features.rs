@@ -21,6 +21,9 @@ pub struct TrackedEntity {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    /// 实体 UUID（仅内存使用，不输出到附近实体 JSON）；用于把玩家实体与 TAB 玩家名对应起来。
+    #[serde(skip)]
+    pub uuid: Option<[u8; 16]>,
 }
 
 #[derive(Default)]
@@ -36,9 +39,7 @@ impl EntityTracker {
     pub fn on_spawn(&mut self, payload: &[u8]) {
         let mut c = 0usize;
         let Ok(id) = read_varint(payload, &mut c) else { return };
-        if read_uuid(payload, &mut c).is_err() {
-            return;
-        }
+        let Ok(uuid) = read_uuid(payload, &mut c) else { return };
         let Ok(type_id) = read_varint(payload, &mut c) else { return };
         let (Ok(x), Ok(y), Ok(z)) = (
             read_f64(payload, &mut c),
@@ -52,19 +53,33 @@ impl EntityTracker {
         }
         let (name, hostile) = entity_info(type_id);
         if self.entities.len() >= MAX_TRACKED_ENTITIES && !self.entities.contains_key(&id) {
-            if !hostile {
+            let new_is_player = name == "player";
+            if new_is_player {
+                // 玩家实体优先保留（追随玩家功能依赖目标实体持续存在），只驱逐非玩家普通实体
+                if let Some(evict) = self
+                    .entities
+                    .iter()
+                    .find(|(_, e)| !e.hostile && e.name != "player")
+                    .map(|(k, _)| *k)
+                {
+                    self.entities.remove(&evict);
+                } else {
+                    return;
+                }
+            } else if !hostile {
                 return;
-            }
-            // 优先驱逐一个非敌对实体给敌对目标腾位置
-            if let Some(evict) = self
-                .entities
-                .iter()
-                .find(|(_, e)| !e.hostile)
-                .map(|(k, _)| *k)
-            {
-                self.entities.remove(&evict);
             } else {
-                return;
+                // 优先驱逐一个非敌对且非玩家的实体给敌对目标腾位置
+                if let Some(evict) = self
+                    .entities
+                    .iter()
+                    .find(|(_, e)| !e.hostile && e.name != "player")
+                    .map(|(k, _)| *k)
+                {
+                    self.entities.remove(&evict);
+                } else {
+                    return;
+                }
             }
         }
         self.entities.insert(
@@ -77,6 +92,7 @@ impl EntityTracker {
                 x,
                 y,
                 z,
+                uuid: Some(uuid),
             },
         );
     }
@@ -409,6 +425,9 @@ pub struct InventoryState {
     pub state_id: i32,
     pub slots: HashMap<i16, InvSlot>,
     pub component_partial: bool,
+    /// 是否已收到过一次 window_id=0 的完整背包内容（`PLAY_WINDOW_ITEMS`）。
+    /// 追随功能的"空手"判断必须等它为 true，避免把尚未同步的背包误判为空。
+    pub synced: bool,
 }
 
 enum ParsedSlot {
@@ -423,6 +442,7 @@ impl InventoryState {
         self.slots.clear();
         self.state_id = 0;
         self.component_partial = false;
+        self.synced = false;
     }
 
     pub fn on_held_item(&mut self, payload: &[u8]) {
@@ -491,6 +511,7 @@ impl InventoryState {
             }
         }
         self.slots = parsed;
+        self.synced = true;
     }
 
     pub fn aggregated_items(&self) -> Vec<Value> {
@@ -1086,6 +1107,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
+                uuid: None,
             },
         );
         let mut p = Vec::new();

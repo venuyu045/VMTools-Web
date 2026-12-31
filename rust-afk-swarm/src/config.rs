@@ -49,6 +49,9 @@ pub struct BotConfig {
     /// 区块保留半径（单位：chunk）
     #[serde(default = "default_chunk_retention_radius")]
     pub chunk_retention_radius: i32,
+    /// 启动后自动追随的玩家名（留空表示不自动追随，可在运行期通过 RPC 开启）
+    #[serde(default)]
+    pub follow_player: String,
 }
 
 fn default_max_chunks() -> usize { 256 }
@@ -293,6 +296,13 @@ pub fn parse_args() -> Result<AppArgs, String> {
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or((view_distance as i32).max(6))
         .clamp(2, 32);
+    let follow_player = map
+        .get("follow_player")
+        .cloned()
+        .or_else(|| env::var("VMT_FOLLOW_PLAYER").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
 
     let bot_cfg = BotConfig {
         bot_id,
@@ -316,6 +326,7 @@ pub fn parse_args() -> Result<AppArgs, String> {
         enable_world,
         max_chunks,
         chunk_retention_radius,
+        follow_player,
     };
     bot_cfg.validate()?;
 
@@ -362,6 +373,7 @@ mod tests {
             enable_world: false,
             max_chunks: 256,
             chunk_retention_radius: 6,
+            follow_player: String::new(),
         }
     }
 

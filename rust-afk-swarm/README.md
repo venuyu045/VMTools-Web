@@ -15,3 +15,7 @@
 - `send_chat` / `run_command` / `get_status` / `get_position`
 - `get_memory`：返回真实 Linux `/proc/self/status` `VmRSS`（MB）、总 Bot 数、在线数
 - `swarm_list` / `swarm_add` / `swarm_remove`
+- `follow_player_start` / `follow_player_stop` / `follow_player_status` / `follow_player_update`：
+  自动追随在线玩家并尝试在 2 格内切空手右键坐到目标头上，目标蹲下掉落后自动重新追上；
+  目标超出实体追踪范围时可由外部（BlueMap 坐标喂送 / `follow_player_update`）提供坐标。
+  也支持在 BotConfig / CLI 中用 `follow_player` 预设启动即追随的玩家名。

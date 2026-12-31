@@ -84,6 +84,29 @@ data class RustServuxStatus(
     val message: String = "",
 )
 
+/** 自动追随玩家状态（`follow_player_status`）。 */
+data class RustFollowStatus(
+    val enabled: Boolean = false,
+    val player: String = "",
+    val state: String = "",
+    val ridingTarget: Boolean = false,
+    val ridingVehicleId: Int? = null,
+    val targetSource: String = "",
+    val distance: Double? = null,
+    val stopDistance: Double = 2.0,
+    val targetX: Double? = null,
+    val targetY: Double? = null,
+    val targetZ: Double? = null,
+    val interactAttempts: Int = 0,
+    val mountCount: Int = 0,
+    val dismountCount: Int = 0,
+    val pathReplans: Int = 0,
+    val worldEnabled: Boolean = false,
+    val lastError: String = "",
+    val onlinePlayers: List<String> = emptyList(),
+    val nearbyPlayers: List<String> = emptyList(),
+)
+
 object RustBotApi {
 
     /**
@@ -448,4 +471,100 @@ object RustBotApi {
         baseUrl, token, instanceId, "preview_container_at",
         JSONObject().put("x", x).put("y", y).put("z", z),
     )
+
+    /* ───────────────────────── 自动追随玩家（坐到头上） ───────────────────────── */
+
+    private fun parseFollowStatus(o: JSONObject): RustFollowStatus {
+        val pos = o.optJSONObject("target_position")
+        val online = ArrayList<String>()
+        o.optJSONArray("online_players")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val name = arr.optString(i, "")
+                if (name.isNotBlank()) online.add(name)
+            }
+        }
+        val nearby = ArrayList<String>()
+        o.optJSONArray("nearby_players")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val name = item.str("name")
+                if (name.isNotBlank()) {
+                    val dist = item.numOrNull("distance")
+                    nearby.add(if (dist != null) "$name (${String.format(java.util.Locale.US, "%.1f", dist)}m)" else name)
+                }
+            }
+        }
+        return RustFollowStatus(
+            enabled = o.bool("enabled", o.bool("active", false)),
+            player = o.str("player"),
+            state = o.str("state"),
+            ridingTarget = o.bool("riding_target", false),
+            ridingVehicleId = o.optInt("riding_vehicle_id").takeIf { o.has("riding_vehicle_id") && !o.isNull("riding_vehicle_id") },
+            targetSource = o.str("target_source"),
+            distance = o.numOrNull("distance"),
+            stopDistance = o.numOrNull("stop_distance") ?: 2.0,
+            targetX = pos?.numOrNull("x"),
+            targetY = pos?.numOrNull("y"),
+            targetZ = pos?.numOrNull("z"),
+            interactAttempts = o.int("interact_attempts", 0),
+            mountCount = o.int("mount_count", 0),
+            dismountCount = o.int("dismount_count", 0),
+            pathReplans = o.int("path_replans", 0),
+            worldEnabled = o.bool("world_enabled", false),
+            lastError = o.str("last_error"),
+            onlinePlayers = online,
+            nearbyPlayers = nearby,
+        )
+    }
+
+    /** 开启追随：`follow_player_start`（可带 distance / interact_interval_ms / replan_interval_ms）。 */
+    fun followPlayerStart(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        player: String,
+        distance: Double = 2.0,
+    ): ApiResult<RustFollowStatus> = when (
+        val r = callRpc(
+            baseUrl, token, instanceId, "follow_player_start",
+            JSONObject()
+                .put("player", player)
+                .put("distance", distance.coerceIn(1.0, 6.0)),
+        )
+    ) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> ApiResult.Ok(parseFollowStatus(r.data))
+    }
+
+    fun followPlayerStop(baseUrl: String, token: String, instanceId: String): ApiResult<RustFollowStatus> =
+        when (val r = callRpc(baseUrl, token, instanceId, "follow_player_stop")) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> ApiResult.Ok(parseFollowStatus(r.data))
+        }
+
+    fun followPlayerStatus(baseUrl: String, token: String, instanceId: String): ApiResult<RustFollowStatus> =
+        when (val r = callRpc(baseUrl, token, instanceId, "follow_player_status")) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> ApiResult.Ok(parseFollowStatus(r.data))
+        }
+
+    /** 手动喂一次外部坐标（通常由后端 BlueMap 喂坐标任务自动调用）。 */
+    fun followPlayerUpdate(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        player: String,
+        x: Double,
+        y: Double,
+        z: Double,
+        world: String = "",
+    ): ApiResult<JSONObject> {
+        val params = JSONObject()
+            .put("player", player)
+            .put("x", x)
+            .put("y", y)
+            .put("z", z)
+        if (world.isNotBlank()) params.put("world", world)
+        return callRpc(baseUrl, token, instanceId, "follow_player_update", params)
+    }
 }

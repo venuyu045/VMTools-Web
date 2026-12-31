@@ -20,7 +20,8 @@
       "auto_afk_super": false,
       "afk_delay_ms": 6000,
       "status_interval_ms": 10000,
-      "reconnect_delay_s": 30
+      "reconnect_delay_s": 30,
+      "follow_player": ""
     }
   ]
 }

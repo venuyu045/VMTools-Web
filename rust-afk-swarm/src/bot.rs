@@ -34,6 +34,10 @@ use crate::features::{
     write_attack_packet, write_block_dig_action, write_held_item_packet, write_window_click_basic,
     AfkPluginsState, CombatConfig, EntityTracker, IceboatRaceState, InventoryState, OpenWindowState,
 };
+use crate::follow::{
+    apply_external_update, build_status_json, follow_tick_step, handle_offline_rpc, FollowRuntime,
+    FollowSettings, PlayerRegistry,
+};
 use crate::mc_blocks_263::block_by_name;
 use crate::nbt_text::parse_anonymous_nbt_text;
 use crate::pathfinder::{find_path, step_yaw_pitch, PathConfig, PathGoal, PathStep};
@@ -214,6 +218,8 @@ enum ConnState {
 enum SessionExit {
     /// 主动停止，不应再重连
     Stop,
+    /// 立即重连（例如低内存档位刚开启追随，需要从登录起接收区块数据）
+    Reconnect,
 }
 
 /// 非阻塞延迟指令队列项（按到期时刻升序弹出）。
@@ -391,6 +397,7 @@ fn emit_status(ws_tx: &broadcast::Sender<String>, snap: &BotStatusSnapshot) {
 struct PersistentState {
     combat: CombatConfig,
     plugins: AfkPluginsState,
+    follow: FollowSettings,
     auth_session: Option<AuthSession>,
 }
 
@@ -419,6 +426,7 @@ pub async fn run_bot_loop(
             afk_delay_ms: cfg.afk_delay_ms,
             confirm_delay_ms: cfg.confirm_delay_ms.max(500),
         },
+        follow: FollowSettings::from_player_config(&cfg.follow_player),
         auth_session: None,
     };
 
@@ -470,6 +478,12 @@ pub async fn run_bot_loop(
             Ok(SessionExit::Stop) => {
                 set_disconnected(&status, &ws_tx, &cfg.bot_id, "stopped").await;
                 break;
+            }
+            Ok(SessionExit::Reconnect) => {
+                eprintln!("[rust-afk][{}] 立即重连以启用追随所需的世界区块解码", cfg.bot_id);
+                set_disconnected(&status, &ws_tx, &cfg.bot_id, "reconnect_for_world").await;
+                // 跳过退避等待，下一轮直接重连
+                first_attempt = true;
             }
             Err(SessionFailure::Permanent(err)) => {
                 eprintln!("[rust-afk][{}] 不可恢复错误，停止重连: {}", cfg.bot_id, err);
@@ -570,6 +584,13 @@ async fn handle_offline_cmd(
         }
         BotCmd::PreviewContainerAt { reply, .. } => {
             let _ = reply.send(Err("bot disconnected or reconnecting".to_string()));
+        }
+        BotCmd::GenericRpc { method, params, reply } => {
+            // 断线重连等待期间仍允许查询/设置追随配置（跟随配置会跨重连保留）
+            if let Some(res) = handle_offline_rpc(&method, &params, &mut persist.follow) {
+                let _ = reply.send(res);
+            }
+            // 其余 RPC 保持原语义：直接丢弃 reply，WS 侧返回 disconnected/reconnecting
         }
         _ => {}
     }
@@ -689,7 +710,21 @@ async fn run_single_session(
 
     let mut entities = EntityTracker::default();
     let mut inventory = InventoryState::default();
-    let mut world = WorldState::new(cfg.enable_world, -64, 384, cfg.max_chunks.max(16));
+    let mut world = WorldState::new(
+        cfg.enable_world || persist.follow.enabled,
+        -64,
+        384,
+        cfg.max_chunks.max(16),
+    );
+    let mut player_registry = PlayerRegistry::default();
+    let mut follow_rt = FollowRuntime::default();
+    if persist.follow.enabled && !cfg.enable_world {
+        world.enabled = true;
+        println!(
+            "[rust-afk][{}] 追随玩家已启用，本会话开启世界区块解码",
+            cfg.bot_id
+        );
+    }
     let mut controls = ControlState::default();
     let mut active_path: Option<(Vec<PathStep>, usize)> = None;
     let mut printer = PrinterEngine::new(PrinterConfig::default());
@@ -715,6 +750,8 @@ async fn run_single_session(
     action_tick.tick().await;
     let mut servux_tick = interval(Duration::from_millis(50));
     servux_tick.tick().await;
+    let mut follow_tick = interval(Duration::from_millis(100));
+    follow_tick.tick().await;
     let mut last_attack_at = Instant::now() - Duration::from_secs(10);
     let fold_repl_chat_prefix = std::env::var("VMT_RUST_AFK_CHAT_PREFIX")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -867,6 +904,8 @@ async fn run_single_session(
                         pkt::PLAY_LOGIN => {
                             entities.clear();
                             inventory.clear();
+                            player_registry.clear();
+                            follow_rt.on_respawn();
                             respawn_sent = false;
                             if play_started_at.is_none() {
                                 play_started_at = Some(Instant::now());
@@ -927,6 +966,7 @@ async fn run_single_session(
                             entities.clear();
                             world.clear();
                             active_path = None;
+                            follow_rt.on_respawn();
                             respawn_sent = false;
                         }
                         pkt::PLAY_GAME_STATE_CHANGE => {
@@ -985,6 +1025,19 @@ async fn run_single_session(
                         pkt::PLAY_SYNC_ENTITY_POSITION => entities.on_sync_position(&payload),
                         pkt::PLAY_ENTITY_TELEPORT => entities.on_teleport(&payload),
                         pkt::PLAY_ENTITY_DESTROY => entities.on_destroy(&payload),
+                        pkt::PLAY_PLAYER_INFO => {
+                            player_registry.on_player_info(&payload);
+                        }
+                        pkt::PLAY_PLAYER_REMOVE => {
+                            let removed = player_registry.on_player_remove(&payload);
+                            if persist.follow.enabled
+                                && removed
+                                    .iter()
+                                    .any(|n| n.eq_ignore_ascii_case(&persist.follow.player))
+                            {
+                                follow_rt.on_target_removed();
+                            }
+                        }
                         pkt::PLAY_HELD_ITEM_SLOT => inventory.on_held_item(&payload),
                         pkt::PLAY_WINDOW_ITEMS => {
                             if !open_window.on_window_items(&payload) {
@@ -1419,9 +1472,16 @@ async fn run_single_session(
                             &mut ess_shim,
                             &mut persist.combat,
                             &mut iceboat,
+                            &mut persist.follow,
+                            &mut follow_rt,
+                            &player_registry,
                         )
                         .await;
                         let _ = reply.send(res);
+                        if follow_rt.reconnect_requested {
+                            follow_rt.reconnect_requested = false;
+                            return Ok(SessionExit::Reconnect);
+                        }
                     }
                     _ => {}
                 }
@@ -1478,6 +1538,33 @@ async fn run_single_session(
                         }
                     }
                 }
+            }
+
+            _ = follow_tick.tick(), if state == ConnState::Play && persist.follow.enabled => {
+                let now = std::time::Instant::now();
+                follow_tick_step(
+                    &cfg.bot_id,
+                    &real_name,
+                    &current_dimension,
+                    &persist.follow,
+                    &mut follow_rt,
+                    &player_registry,
+                    &entities,
+                    &world,
+                    &mut inventory,
+                    &villager_trade,
+                    &mut pos,
+                    &mut yaw,
+                    &mut pitch,
+                    &mut controls,
+                    &mut active_path,
+                    &mut stream,
+                    self_entity_id,
+                    ws_tx,
+                    now,
+                )
+                .await
+                .map_err(|e| transient(e, play_started_at))?;
             }
 
             _ = sleep_until(last_rx_at + READ_TIMEOUT) => {
@@ -1704,6 +1791,12 @@ async fn run_single_session(
                         "printing"
                     } else if iceboat.running {
                         "racing"
+                    } else if persist.follow.enabled {
+                        if follow_rt.was_riding_target {
+                            "riding"
+                        } else {
+                            "following"
+                        }
                     } else if persist.combat.mode == "guard" {
                         "guard"
                     } else if persist.combat.mode != "off" {
@@ -1717,6 +1810,8 @@ async fn run_single_session(
                         "build"
                     } else if iceboat.running {
                         "race"
+                    } else if persist.follow.enabled {
+                        "follow"
                     } else {
                         "unknown"
                     };
@@ -2052,6 +2147,9 @@ async fn handle_generic_rpc(
     ess_shim: &mut EssShim,
     combat: &mut CombatConfig,
     iceboat: &mut IceboatRaceState,
+    follow_settings: &mut FollowSettings,
+    follow_rt: &mut FollowRuntime,
+    player_registry: &PlayerRegistry,
 ) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let pi32 = |k: &str, def: i32| params.get(k).and_then(Value::as_i64).map(|v| v as i32).unwrap_or(def);
@@ -3635,6 +3733,218 @@ async fn handle_generic_rpc(
                 let _ = stream.send_packet(pkt::PLAY_PLAYER_INPUT, &encode_player_input(controls.to_input_flags())).await;
             }
             Ok(iceboat.status_json())
+        }
+
+        // ── 自动追随指定玩家并尝试坐到头上（follow_player_*） ──
+        "follow_player_start" | "follow_start" => {
+            let player = ["player", "name", "target"]
+                .iter()
+                .find_map(|k| params.get(*k).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if player.is_empty() {
+                return Err("player 不能为空".into());
+            }
+            if player.eq_ignore_ascii_case(real_name) {
+                return Err("不能追随自己".into());
+            }
+            let pst = printer.status_json();
+            let pstate = pst.get("state").and_then(Value::as_str).unwrap_or("idle");
+            if pstate == "running" || pstate == "reconciling" {
+                return Err("打印机正在运行，请先停止打印机再开启追随".into());
+            }
+            if iceboat.running {
+                return Err("冰船竞速正在运行，请先停止冰船再开启追随".into());
+            }
+            if combat.mode == "guard" {
+                return Err("守护模式（guard）正在运行，请先停止战斗再开启追随".into());
+            }
+            let distance = params
+                .get("distance")
+                .or_else(|| params.get("range"))
+                .and_then(Value::as_f64);
+            let interact = params.get("interact_interval_ms").and_then(Value::as_u64);
+            let replan = params.get("replan_interval_ms").and_then(Value::as_u64);
+            follow_settings.start(&player, distance, interact, replan)?;
+            follow_rt.reset_all();
+            follow_rt.state = "starting".to_string();
+            *active_path = None;
+            if in_play {
+                let was = controls.forward || controls.backward || controls.left || controls.right;
+                controls.forward = false;
+                controls.backward = false;
+                controls.left = false;
+                controls.right = false;
+                if was {
+                    let _ = stream
+                        .send_packet(
+                            pkt::PLAY_PLAYER_INPUT,
+                            &encode_player_input(controls.to_input_flags()),
+                        )
+                        .await;
+                }
+            }
+            let mut world_auto_enabled = false;
+            let mut reconnect_required = false;
+            if !cfg.enable_world && world.loaded_chunk_count() == 0 {
+                // 低内存档位在登录时丢弃了区块包，服务端不会因运行期打开 world.enabled 而补发。
+                // 立即重连：run_single_session 会按 persist.follow.enabled 从登录起解码区块。
+                reconnect_required = true;
+                follow_rt.reconnect_requested = true;
+            }
+            if !world.enabled {
+                world.enabled = true;
+                world_auto_enabled = true;
+            }
+            let now = std::time::Instant::now();
+            if let (Some(x), Some(y), Some(z)) = (
+                params.get("x").and_then(Value::as_f64),
+                params.get("y").and_then(Value::as_f64),
+                params.get("z").and_then(Value::as_f64),
+            ) {
+                let dim = params
+                    .get("dimension")
+                    .or_else(|| params.get("world"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let _ = apply_external_update(
+                    follow_settings,
+                    follow_rt,
+                    Some(&player),
+                    x,
+                    y,
+                    z,
+                    dim,
+                    dimension,
+                    now,
+                )?;
+            }
+            follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
+            let mut st = build_status_json(
+                follow_settings,
+                follow_rt,
+                real_name,
+                dimension,
+                world.enabled,
+                player_registry,
+                entities,
+                self_entity_id,
+                now,
+            );
+            if world_auto_enabled {
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("world_auto_enabled".into(), json!(true));
+                }
+            }
+            if reconnect_required {
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("reconnect_required".into(), json!(true));
+                    obj.insert(
+                        "message".into(),
+                        json!("当前低内存档位登录时未解码区块，正在自动重连以启用世界区块解码"),
+                    );
+                }
+            }
+            Ok(st)
+        }
+        "follow_player_stop" | "follow_stop" => {
+            follow_settings.stop();
+            follow_rt.reset_all();
+            follow_rt.state = "stopped".to_string();
+            *active_path = None;
+            if in_play {
+                let was = controls.forward || controls.backward || controls.left || controls.right;
+                controls.forward = false;
+                controls.backward = false;
+                controls.left = false;
+                controls.right = false;
+                if was {
+                    let _ = stream
+                        .send_packet(
+                            pkt::PLAY_PLAYER_INPUT,
+                            &encode_player_input(controls.to_input_flags()),
+                        )
+                        .await;
+                }
+            }
+            follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
+            Ok(build_status_json(
+                follow_settings,
+                follow_rt,
+                real_name,
+                dimension,
+                world.enabled,
+                player_registry,
+                entities,
+                self_entity_id,
+                std::time::Instant::now(),
+            ))
+        }
+        "follow_player_status" | "follow_status" => {
+            follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
+            Ok(build_status_json(
+                follow_settings,
+                follow_rt,
+                real_name,
+                dimension,
+                world.enabled,
+                player_registry,
+                entities,
+                self_entity_id,
+                std::time::Instant::now(),
+            ))
+        }
+        "follow_player_update" | "follow_update" => {
+            let x = params
+                .get("x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "x 必填且必须是数字".to_string())?;
+            let y = params
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "y 必填且必须是数字".to_string())?;
+            let z = params
+                .get("z")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "z 必填且必须是数字".to_string())?;
+            let player = params.get("player").and_then(Value::as_str);
+            let dim = params
+                .get("dimension")
+                .or_else(|| params.get("world"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let now = std::time::Instant::now();
+            let applied = apply_external_update(
+                follow_settings,
+                follow_rt,
+                player,
+                x,
+                y,
+                z,
+                dim,
+                dimension,
+                now,
+            )?;
+            follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
+            let mut st = build_status_json(
+                follow_settings,
+                follow_rt,
+                real_name,
+                dimension,
+                world.enabled,
+                player_registry,
+                entities,
+                self_entity_id,
+                now,
+            );
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("applied".into(), json!(applied));
+                if !applied {
+                    obj.insert("reason".into(), json!("dimension_mismatch"));
+                }
+            }
+            Ok(st)
         }
 
         other => Err(format!("Unknown method: {other}")),

@@ -1,22 +1,22 @@
-# VMTools 安卓 APP（Kotlin + Jetpack Compose）· 当前 v0.10.1
+# VMTools 安卓 APP（Kotlin + Jetpack Compose）· 当前 v0.10.2
 
-> **2026-12-31 整理**：本 README 原先停留在 v0.6.0（2026-12-24），已更新到当前 **v0.10.1**（versionCode 16，2026-12-31 本机编译）。分支 `vmtools-app-preview-20261221` 已于 2026-12-27 合并入 `master`，后续代码均在 `master`。
+> **2026-12-31 整理**：本 README 原先停留在 v0.6.0（2026-12-24），已更新到 **v0.10.2**（versionCode 17，2026-12-31 本机编译；v0.10.2 为 Rust 全功能面板新增「自动追随玩家（坐到头上）」）。分支 `vmtools-app-preview-20261221` 已于 2026-12-27 合并入 `master`，后续代码均在 `master`。
 > 历史版本说明（v0.1.0 ~ v0.6.0）见 `docs/dev/2026-12-2*-安卓APP*-说明.md`；v0.7.0 起的运维/编译/部署记录见上级文档仓库 `docs/运维记录/`（2026-12-25 ~ 12-31）；2026-12-31 全项目审查的 Android 专项发现见上级文档仓库 `docs/审查报告/全项目审查-2026-12-31/reports/android-1.md ~ android-6.md`。
 
-## 一、当前版本与产物（v0.10.1）
+## 一、当前版本与产物（v0.10.2）
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | **`0.10.1`** / **`16`** |
+| versionName / versionCode | **`0.10.2`** / **`17`** |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
 | 架构/工具链 | Kotlin 1.9.22 · Jetpack Compose BOM 2024.02.00（Compose Compiler 1.5.8）· AGP 8.1.4 · Gradle 8.2 · JDK 17 |
 | 签名 | **Android debug 签名**（APK Signature Scheme v2 校验通过；**无 release 签名配置、仍 debuggable**，属 2026-12-31 审查 5.2 待决策项） |
-| 已编译 APK | `android/app/build/outputs/apk/debug/app-debug.apk`（2026-12-31 本地构建，`11,881,013 B`） |
-| 归档副本 | 工作区 `_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.10.1.apk`；分发副本 `/sdcard/Download/DSH-Go/VMTools-Android-0.10.1.apk`（APK 按 `.gitignore` 不入库） |
-| APK SHA-256 | `eabf51c1a047632f19a451b1eae40d91fc7700f930eb0ef789bbfb3d23dd4742` |
-| 包信息校验 | `aapt dump badging`：`package: name='com.vmtools.app' versionCode='16' versionName='0.10.1'`，minSdk 26 / targetSdk 34，label `VMTools`；`apksigner verify --verbose`：Verifies（v2 scheme: true） |
+| 已编译 APK | `android/app/build/outputs/apk/debug/app-debug.apk`（2026-12-31 本地构建，`11,264,248 B`） |
+| 归档副本 | 工作区 `_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.10.2.apk`；分发副本 `/sdcard/Download/DSH-Go/VMTools-Android-0.10.2.apk`（APK 按 `.gitignore` 不入库） |
+| APK SHA-256 | `3b8701575b7a08ce361f8dfde54f6f27d5af8f09ba87ee3b1b1f4395fcc0ab8e` |
+| 包信息校验 | `aapt2 dump badging`：`package: name='com.vmtools.app' versionCode='17' versionName='0.10.2'`，minSdk 26 / targetSdk 34（debug 签名，与 v0.10.1 相同 debug keystore 可直接覆盖安装） |
 
 ## 二、怎么编译
 
@@ -55,7 +55,7 @@ JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 ANDROID_HOME=/opt/android-sdk \
 
 产物在 `app/build/outputs/apk/debug/app-debug.apk`；完整记录见上级文档仓库 `docs/运维记录/本地工具链与APK-Rust重建部署-2026-12-31.md`。
 
-## 三、当前功能面（v0.10.1）
+## 三、当前功能面（v0.10.2）
 
 - **数据层/BFF**：复用后端 `/api/app/*`（`app.py` 及 `app_update.py`）；`GET /api/app/revision` 1.5s 版本号驱动增量刷新（401 退避）；`AppCache` 本地缓存秒开 + 后台更新；`ContentRevision` 分片。
 - **登录 / 我的**：服务器地址默认 `https://www.venusyu045.cn` 可改；`POST /api/auth/login`（`game_id` + `password`，`role` 需 admin/site_admin）；token 存 SharedPreferences 私有文件；401 统一回登录页并清 token；退出登录。
@@ -66,6 +66,7 @@ JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 ANDROID_HOME=/opt/android-sdk \
 - **自动交易（村民交易）**：全局/每 Bot 开关 + 12 字段配置 + 状态表轮询。
 - **仓库扫描**：总览/搜索/详情/扫描控制（`POST /api/app/warehouses/{id}/scan-control`）/与上次对比；实时进度、速度（`XX.X 箱/秒`）、ETA、并发；仓库分组与 StorageZone CRUD。
 - **Bot 管理**：MF/MCC 列表全量（排序/一键停止/强制终止/新建 9 字段/删除/自动重连）；详情 7 tab（终端/账号/文件/背包/攻击/功能/插件）+ 终端（黑底、可拖动、增量轮询、可发送、ANSI 着色、命令历史、导出日志）+ 3D 预览 WebView + 移动控制/容器；BotStatus 两页（MCC/MF 状态）；皮肤站头像（本地持久化缓存，ETag/304）。
+- **Rust 全功能面板 · 自动追随玩家（v0.10.2）**：在 Rust Bot 详情「Rust 全功能控制面板」中新增「自动追随玩家（坐到头上）」卡片——输入/点选在线玩家、设置交互距离（默认 2 格）、开始/停止/刷新状态，显示状态、目标距离、坐标来源、右键/上车/掉落计数与错误提示；对应后端 `follow_player_start/stop/status/update` RPC。
 - **系统监控（v0.9.0）**：CPU/内存/磁盘/网络卡片、进程资源列表、告警规则/事件、前台 3s 轮询。
 - **APP 自更新框架（v0.9.0）**：`GET /api/app/update/check` + `AppUpdater.kt` 下载/校验 SHA-256/FileProvider 安装（`REQUEST_INSTALL_PACKAGES`）；实际发布元数据配置在服务端。
 - **Rust AFK / 功能中心**：Rust Bot 列表/控制与网站/后端接入（v0.10.1）、系统监控、仓库管理等入口。

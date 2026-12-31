@@ -849,6 +849,35 @@ class BlueMapMonitor:
             })
         return players
 
+    def get_player_position(self, name: str) -> Optional[dict]:
+        """按玩家名（大小写不敏感）返回当前在线坐标快照。
+
+        供「自动追随玩家」后台喂坐标任务使用；数据来自最近一次 BlueMap live/players.json
+        轮询缓存的 ``_previous_players``（位置包含 x/y/z 与 BlueMap world 名）。
+        玩家不在线、无位置或世界轮询失败时返回 None，调用方应保持上次坐标直到超时。
+        """
+        want = (name or "").strip().lower()
+        if not want:
+            return None
+        for pname, p in self._previous_players.items():
+            if str(pname).strip().lower() != want:
+                continue
+            if not isinstance(p, dict):
+                return None
+            pos = p.get("position") or {}
+            if not isinstance(pos, dict):
+                return None
+            x, y, z = pos.get("x"), pos.get("y"), pos.get("z")
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y, z)):
+                return None
+            return {
+                "world": str(p.get("world") or ""),
+                "x": float(x),
+                "y": float(y),
+                "z": float(z),
+            }
+        return None
+
 
 # ── helpers ────────────────────────────────────────────────────────
 

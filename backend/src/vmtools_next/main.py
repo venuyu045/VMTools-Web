@@ -413,6 +413,8 @@ async def lifespan(app: FastAPI):
     _wh_rescan = get_warehouse_auto_rescan_scheduler()
     if _wh_rescan:
         await _wh_rescan.stop()
+    from vmtools_next.core.follow_player_feeder import stop_all_follow_feeders
+    stop_all_follow_feeders()
     from vmtools_next.core.scheduled_task_scheduler import get_scheduled_task_scheduler
     _sts = get_scheduled_task_scheduler()
     if _sts:

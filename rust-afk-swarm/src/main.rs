@@ -4,6 +4,7 @@ mod blocks_ops;
 mod bot;
 mod config;
 mod features;
+mod follow;
 mod mc_blocks_263;
 mod mc_data_263;
 mod nbt_text;

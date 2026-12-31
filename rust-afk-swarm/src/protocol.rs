@@ -76,6 +76,7 @@ pub mod pkt {
     pub const PLAY_PING_RESPONSE: i32 = 0x3f;
     pub const PLAY_PLAYER_CHAT: i32 = 0x42;
     pub const PLAY_DEATH_COMBAT_EVENT: i32 = 0x45;
+    pub const PLAY_PLAYER_REMOVE: i32 = 0x46;
     pub const PLAY_PLAYER_INFO: i32 = 0x47;
     pub const PLAY_POSITION: i32 = 0x49;
     pub const PLAY_ENTITY_DESTROY: i32 = 0x4e;
@@ -475,6 +476,7 @@ pub fn want_play_packet(pid: i32) -> bool {
             | pkt::PLAY_PING_RESPONSE
             | pkt::PLAY_PLAYER_CHAT
             | pkt::PLAY_PLAYER_INFO
+            | pkt::PLAY_PLAYER_REMOVE
             | pkt::PLAY_DEATH_COMBAT_EVENT
             | pkt::PLAY_POSITION
             | pkt::PLAY_ENTITY_DESTROY

@@ -609,6 +609,14 @@ pub fn parse_anonymous_nbt_text(buf: &[u8], cursor: &mut usize) -> io::Result<St
     Ok(text)
 }
 
+/// 跳过一个匿名 NBT 根标签（MC 1.20.2+ 网络协议不带根名称），只推进游标不保留数据。
+///
+/// 供 `PLAYER_INFO` 等包在 `update_display_name` 位被置位时安全跳过展示名 NBT，
+/// 避免因未知结构导致同包后续玩家条目读取错位。
+pub fn skip_anonymous_nbt(buf: &[u8], cursor: &mut usize) -> io::Result<()> {
+    parse_anonymous_nbt_text(buf, cursor).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

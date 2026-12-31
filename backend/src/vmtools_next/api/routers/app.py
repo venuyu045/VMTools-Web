@@ -3697,6 +3697,11 @@ _APP_BOT_RPC_ALLOWLIST: set[str] = {
     "set_auto_attack", "combat_start", "set_combat_mode",
     "set_guard", "get_combat_status", "combat_status",
     "stop_combat", "combat_stop",
+    # 自动追随玩家并坐到头上（Rust Bot；兼容 follow_* 别名）
+    "follow_player_start", "follow_start",
+    "follow_player_stop", "follow_stop",
+    "follow_player_status", "follow_status",
+    "follow_player_update", "follow_update",
     # 背包 / 容器 / 窗口
     "get_inventory", "get_inventory_snapshot", "select_hotbar_slot",
     "select_hotbar_item", "set_quick_bar_slot", "drop_held_item",
@@ -3739,6 +3744,85 @@ class AppBotRpcRequest(BaseModel):
     timeout: float = Field(default=15.0, ge=1.0, le=60.0)
 
 
+_FOLLOW_START_METHODS = {"follow_player_start", "follow_start"}
+_FOLLOW_STOP_METHODS = {"follow_player_stop", "follow_stop"}
+_FOLLOW_STATUS_METHODS = {"follow_player_status", "follow_status"}
+_FOLLOW_METHODS = (
+    _FOLLOW_START_METHODS
+    | _FOLLOW_STOP_METHODS
+    | _FOLLOW_STATUS_METHODS
+    | {"follow_player_update", "follow_update"}
+)
+
+
+def _lookup_online_player_position(player: str) -> Optional[dict]:
+    """读取 BlueMap 监控缓存的在线玩家位置；不可用时返回 None（调用方继续用 Bot 实体追踪）。"""
+    try:
+        from vmtools_next.main import get_bluemap_monitor
+
+        monitor = get_bluemap_monitor()
+        if monitor is not None and hasattr(monitor, "get_player_position"):
+            pos = monitor.get_player_position(player)
+            if isinstance(pos, dict):
+                return pos
+    except Exception as exc:
+        logger.debug("lookup online player position failed: %s", exc)
+    return None
+
+
+def _update_follow_feeder(
+    instance_id: str,
+    bot_id: str,
+    pool: Any,
+    method: str,
+    params: dict,
+    resp: Any,
+) -> None:
+    """按追随 RPC 结果启动/停止 BlueMap 坐标喂送任务（仅 Rust Bot 支持 follow_* 方法）。"""
+    try:
+        from vmtools_next.core.follow_player_feeder import get_follow_feeder
+
+        feeder = get_follow_feeder()
+        if method in _FOLLOW_STOP_METHODS:
+            feeder.stop(instance_id)
+            return
+        is_start = method in _FOLLOW_START_METHODS
+        is_status = method in _FOLLOW_STATUS_METHODS
+        if not (is_start or is_status):
+            return
+        if not isinstance(resp, dict) or resp.get("success") is False or not resp.get("enabled"):
+            if feeder.is_running(instance_id):
+                feeder.stop(instance_id)
+            return
+        player = str(
+            resp.get("player")
+            or params.get("player")
+            or params.get("name")
+            or params.get("target")
+            or ""
+        ).strip()
+        if not player or not bot_id:
+            if is_start:
+                feeder.stop(instance_id)
+            return
+        # 状态轮询不重置已有同目标喂送任务的周期
+        if (
+            is_status
+            and feeder.is_running(instance_id)
+            and (feeder.target_of(instance_id) or "").strip().lower() == player.lower()
+        ):
+            return
+        feeder.start(
+            instance_id,
+            bot_id=bot_id,
+            player=player,
+            get_client=lambda: pool.get_client(bot_id),
+            get_position=_lookup_online_player_position,
+        )
+    except Exception as exc:
+        logger.debug("update follow feeder failed: %s", exc)
+
+
 @router.post("/bots/{instance_id}/rpc")
 async def app_bot_rpc(
     instance_id: str,
@@ -3775,7 +3859,23 @@ async def app_bot_rpc(
         raise HTTPException(status_code=503, detail="Bot 当前未连接 WS，请先启动实例")
 
     try:
-        resp = await client._send_request(method, body.params or {}, timeout=float(body.timeout))
+        params = dict(body.params or {})
+        if method in _FOLLOW_METHODS and bot_id:
+            params.setdefault("bot_id", bot_id)
+        if method in _FOLLOW_START_METHODS:
+            player_name = str(
+                params.get("player") or params.get("name") or params.get("target") or ""
+            ).strip()
+            if player_name and not all(k in params for k in ("x", "y", "z")):
+                pos = _lookup_online_player_position(player_name)
+                if pos:
+                    params["x"] = pos["x"]
+                    params["y"] = pos["y"]
+                    params["z"] = pos["z"]
+                    params.setdefault("world", pos.get("world") or "")
+        resp = await client._send_request(method, params, timeout=float(body.timeout))
+        if method in _FOLLOW_METHODS:
+            _update_follow_feeder(instance_id, bot_id, pool, method, params, resp)
         return {
             "ok": True,
             "success": True,

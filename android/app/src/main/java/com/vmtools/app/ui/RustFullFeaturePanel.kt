@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.MfBotItem
 import com.vmtools.app.data.RustBotApi
+import com.vmtools.app.data.RustFollowStatus
 import com.vmtools.app.data.RustMemoryInfo
 import com.vmtools.app.data.RustPrinterStatus
 import com.vmtools.app.data.RustServuxStatus
@@ -75,6 +76,7 @@ fun RustFullFeaturePanel(
     // 折叠展开状态（默认仅展开「内存与集群」，保证手机端整洁不杂乱）
     var expandSwarm by remember(instanceId) { mutableStateOf(true) }
     var expandMove by remember(instanceId) { mutableStateOf(false) }
+    var expandFollow by remember(instanceId) { mutableStateOf(false) }
     var expandBlock by remember(instanceId) { mutableStateOf(false) }
     var expandPrinter by remember(instanceId) { mutableStateOf(false) }
     var expandVillager by remember(instanceId) { mutableStateOf(false) }
@@ -91,6 +93,12 @@ fun RustFullFeaturePanel(
     var moveZ by remember(instanceId) { mutableStateOf(item.position?.z?.let { Math.round(it).toString() } ?: "") }
     var sneakOn by remember(instanceId) { mutableStateOf(false) }
     var moveResult by remember(instanceId) { mutableStateOf<String?>(null) }
+
+    // 2.5 自动追随玩家（坐到头上）
+    var followPlayer by remember(instanceId) { mutableStateOf("") }
+    var followDistance by remember(instanceId) { mutableStateOf("2.0") }
+    var followStatus by remember(instanceId) { mutableStateOf<RustFollowStatus?>(null) }
+    var followMsg by remember(instanceId) { mutableStateOf<String?>(null) }
 
     // 3. 方块与扫描
     var blkX by remember(instanceId) { mutableStateOf("") }
@@ -373,6 +381,152 @@ fun RustFullFeaturePanel(
             )
             if (!moveResult.isNullOrBlank()) {
                 ResultPreviewBox(moveResult.orEmpty())
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // ── 2.5 自动追随玩家（坐到头上） ──
+        VmExpandableCard(
+            title = "自动追随玩家（坐到头上）",
+            subtitle = "持续寻路靠近 · 两格内切空手右键目标 · 目标蹲下掉落后自动重新坐上去",
+            expanded = expandFollow,
+            onToggle = { expandFollow = !expandFollow },
+            badge = followStatus?.let { st ->
+                when {
+                    st.ridingTarget -> "坐在头上"
+                    st.enabled -> followStateLabel(st.state).ifBlank { "追寻中" }
+                    else -> "未开启"
+                }
+            },
+        ) {
+            OutlinedTextField(
+                value = followPlayer,
+                onValueChange = { followPlayer = it },
+                label = { Text("目标在线玩家名", fontSize = 11.sp) },
+                placeholder = { Text("例如 Steve（不区分大小写）", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = TextStyle(fontSize = 13.sp),
+                shape = RoundedCornerShape(12.dp),
+                colors = vmTextFieldColors(),
+            )
+            val onlineNames = followStatus?.onlinePlayers.orEmpty()
+            if (onlineNames.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("在线玩家（点击填入目标）", fontSize = 11.sp, color = VmColors.Muted)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    onlineNames.take(60).forEach { name ->
+                        VmFilterChip(
+                            text = name,
+                            selected = followPlayer.trim().equals(name, ignoreCase = true),
+                            onClick = { followPlayer = name },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RustCoordField("交互距离", followDistance, Modifier.weight(1f), allowDecimal = true) { followDistance = it }
+                OutlinedPillButton(
+                    text = "刷新状态",
+                    onClick = {
+                        runRpc("刷新追随状态", {
+                            RustBotApi.followPlayerStatus(session.baseUrl, session.token, instanceId)
+                        }) { st ->
+                            followStatus = st
+                            if (st.player.isNotBlank()) followPlayer = st.player
+                            followMsg = followStatusSummary(st)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    enabled = !busy,
+                    fontSize = 12,
+                    verticalPadding = 8.dp,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillButton(
+                    text = "开始追随",
+                    onClick = {
+                        val name = followPlayer.trim()
+                        if (name.isEmpty()) {
+                            showNotice("请填写目标在线玩家名", NoticeTone.Warning)
+                            return@PillButton
+                        }
+                        val dist = followDistance.trim().toDoubleOrNull()?.coerceIn(1.0, 6.0) ?: 2.0
+                        runRpc("开始追随", {
+                            RustBotApi.followPlayerStart(session.baseUrl, session.token, instanceId, name, dist)
+                        }) { st ->
+                            followStatus = st
+                            followPlayer = st.player.ifBlank { name }
+                            followMsg = followStatusSummary(st)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    bg = VmColors.Accent,
+                    fg = VmColors.White,
+                    enabled = !busy,
+                    fontSize = 12,
+                    verticalPadding = 8.dp,
+                )
+                SoftPillButton(
+                    text = "停止追随",
+                    onClick = {
+                        runRpc("停止追随", {
+                            RustBotApi.followPlayerStop(session.baseUrl, session.token, instanceId)
+                        }) { st ->
+                            followStatus = st
+                            followMsg = followStatusSummary(st)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    fg = VmColors.Danger,
+                    bg = VmColors.DangerBg,
+                    enabled = !busy,
+                    fontSize = 12,
+                )
+            }
+            val st = followStatus
+            if (st != null) {
+                Spacer(Modifier.height(10.dp))
+                ThinDivider()
+                Spacer(Modifier.height(4.dp))
+                InfoRow("追随状态", followStateLabel(st.state) + if (st.ridingTarget) "（已坐到目标头上）" else "")
+                InfoRow("目标玩家", st.player.ifBlank { "—" })
+                InfoRow(
+                    "目标距离",
+                    st.distance?.let { "${formatOneDecimal(it)} 格（阈值 ${formatOneDecimal(st.stopDistance)}）" } ?: "—",
+                )
+                InfoRow("坐标来源", followSourceLabel(st.targetSource))
+                if (st.targetX != null && st.targetY != null && st.targetZ != null) {
+                    InfoRow(
+                        "目标坐标",
+                        "(${Math.round(st.targetX)}, ${Math.round(st.targetY)}, ${Math.round(st.targetZ)})",
+                    )
+                }
+                InfoRow("右键/上车/掉落", "${st.interactAttempts} / ${st.mountCount} / ${st.dismountCount}")
+                if (st.lastError.isNotBlank()) {
+                    InfoRow("提示", st.lastError, valueColor = VmColors.Warning, maxLines = 3)
+                }
+                if (st.nearbyPlayers.isNotEmpty()) {
+                    InfoRow("附近玩家", st.nearbyPlayers.take(8).joinToString("、"), maxLines = 2)
+                }
+            } else {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "尚未读取追随状态：填写玩家名后点「开始追随」，或点「刷新状态」查看实时状态与在线玩家列表。",
+                    fontSize = 12.sp,
+                    color = VmColors.Muted,
+                )
+            }
+            if (!followMsg.isNullOrBlank()) {
+                ResultPreviewBox(followMsg.orEmpty())
             }
         }
 
@@ -966,6 +1120,56 @@ private fun ResultPreviewBox(text: String) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private fun followStateLabel(state: String): String = when (state.trim().lowercase()) {
+    "idle" -> "空闲"
+    "starting" -> "正在启动"
+    "waiting_target" -> "等待目标上线"
+    "target_offline" -> "目标已离开在线列表"
+    "target_out_of_range" -> "目标超出视野（等待外部坐标）"
+    "target_entity_missing" -> "等待目标实体进入视野"
+    "waiting_inventory" -> "等待背包同步"
+    "switching_hand" -> "切换空手"
+    "clearing_hand" -> "腾空主手"
+    "no_empty_slot" -> "背包已满，无法空手"
+    "in_range_waiting" -> "已到两格内，等待右键"
+    "interacting" -> "右键目标中"
+    "riding" -> "已坐在目标头上"
+    "dismounted" -> "掉落，重新追上去"
+    "waiting_world" -> "等待世界区块开关"
+    "waiting_chunks" -> "等待区块加载"
+    "pathing" -> "寻路中"
+    "pathing_partial" -> "部分寻路中"
+    "path_failed" -> "寻路失败"
+    "path_waiting" -> "等待重算路径"
+    "respawned" -> "重生恢复中"
+    "stopped" -> "已停止"
+    "reconnecting" -> "重连中"
+    "" -> "—"
+    else -> state
+}
+
+private fun followSourceLabel(source: String): String = when (source.trim().lowercase()) {
+    "entity" -> "目标实体实时坐标"
+    "external" -> "外部坐标（BlueMap）"
+    "last_known" -> "最后已知坐标"
+    "none", "" -> "—"
+    else -> source
+}
+
+private fun followStatusSummary(st: RustFollowStatus): String {
+    val sb = StringBuilder()
+    sb.append("玩家：").append(st.player.ifBlank { "—" })
+    sb.append(" · 状态：").append(followStateLabel(st.state))
+    if (st.ridingTarget) sb.append("（坐在头上）")
+    st.distance?.let { sb.append(" · 距离 ").append(formatOneDecimal(it)).append(" 格") }
+    sb.append("\n来源：").append(followSourceLabel(st.targetSource))
+    sb.append(" · 右键 ").append(st.interactAttempts)
+    sb.append(" 次 · 上车 ").append(st.mountCount)
+    sb.append(" 次 · 掉落 ").append(st.dismountCount).append(" 次")
+    if (st.lastError.isNotBlank()) sb.append("\n提示：").append(st.lastError)
+    return sb.toString()
 }
 
 private fun formatOneDecimal(v: Double): String =
