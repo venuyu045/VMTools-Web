@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
 /**
  * schematic.js — 打印机任务（投影）数据模型
  *
@@ -180,6 +182,151 @@ function directionYaw(facing) {
   return Object.prototype.hasOwnProperty.call(FACING_TO_YAW, n) ? FACING_TO_YAW[n] : null;
 }
 
+
+// ────────────────────────────── 轻松放置协议 V3（Accurate Block Placement）──────────────────────────────
+// 参考 Litematica 的 EasyPlaceUtils.applyPlacementProtocolV3 + PlacementHandler：
+//   1) 第一个 Direction 属性：protocolValue |= 方向 3D data value << 1（占 3 bit，bit0 留空）；
+//   2) 其余属性按「属性名」升序排序，白名单属性（且非黑名单 waterlogged/powered）按
+//      「可能值升序的索引」依次位打包（bits = ceil(log2(可能值数量))）；
+//   3) hitVec.x = 方块 x + relX + 2 + protocolValue → 服务端按
+//      (int)(hitVec.x - blockX) - 2 还原 protocolValue。
+//   本文件只做纯数值编码：返回 { eligible, protocolValue, cursorX, cursorXOffset }。
+//   cursorX = 2.5 + protocolValue（原始 hitVec 取方块中心 0.5）；
+//   cursorXOffset = 2 + protocolValue（相对中心的偏移）。
+// 说明：V3 需要服务端 Litemoretica 支持；默认关闭（accuratePlacementV3=false）。
+const V3_DIRECTION_3D = { down: 0, up: 1, north: 2, south: 3, west: 4, east: 5 };
+const V3_DIRECTION_ORDER = ['down', 'up', 'north', 'south', 'west', 'east'];
+// PlacementHandler.WHITELISTED_PROPERTIES（已按 26.3 方块状态 JSON 的实际属性名对齐）
+const V3_WHITELIST = new Set([
+  'inverted', 'open', 'attachment', 'axis', 'half', 'face', 'type', 'mode', 'hinge',
+  'facing', 'orientation', 'shape', 'copper_golem_pose', 'bites', 'delay', 'note', 'rotation',
+]);
+// PlacementHandler.BLACKLISTED_PROPERTIES：永远不进协议（避免把水浸/通电当状态编码）
+const V3_BLACKLIST = new Set(['waterlogged', 'powered']);
+const V3_DIRECTION_PROP_NAMES = ['facing', 'horizontal_facing', 'facing_hopper'];
+
+let _v3BlocksByName = null;
+function _v3Blocks() {
+  if (_v3BlocksByName !== null) return _v3BlocksByName;
+  _v3BlocksByName = new Map();
+  try {
+    const file = path.join(__dirname, '..', 'mc-data-26.3', 'data', 'pc', '26.3', 'blocks.json');
+    const arr = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(arr)) for (const b of arr) if (b && b.name) _v3BlocksByName.set(normId(b.name), b);
+  } catch (e) { /* 数据文件不在时用下面的静态兜底 */ }
+  return _v3BlocksByName;
+}
+
+const V3_FALLBACK_VALUES = {
+  half: ['top', 'bottom'],
+  type: ['top', 'bottom', 'double'],
+  axis: ['x', 'y', 'z'],
+  mode: ['compare', 'subtract'],
+  hinge: ['left', 'right'],
+  face: ['floor', 'wall', 'ceiling'],
+  attachment: ['floor', 'ceiling', 'single_wall', 'double_wall'],
+  shape: ['straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right'],
+  delay: ['1', '2', '3', '4'],
+  rotation: ['0','1','2','3','4','5','6','7','8','9','10','11','12','13','14','15'],
+};
+
+/** 取某方块某属性的「按 Comparable 排序后」的可能值列表（字符串小写）。 */
+function _v3PossibleValues(blockName, propName) {
+  const b = _v3Blocks().get(normId(blockName));
+  if (b && Array.isArray(b.states)) {
+    const st = b.states.find((x) => x && x.name === propName);
+    if (st) {
+      if (Array.isArray(st.values) && st.values.length) return st.values.map((v) => String(v).toLowerCase());
+      // blocks.json 的 bool 型不给 values（num_values=2）→ Comparable 排序后 false, true
+      if (st.type === 'bool' || st.num_values === 2) return ['false', 'true'];
+      if (st.type === 'int' && st.num_values > 0) {
+        const arr = []; for (let i = 0; i < st.num_values; i++) arr.push(String(i));
+        return arr;
+      }
+    }
+  }
+  if (V3_FALLBACK_VALUES[propName]) return V3_FALLBACK_VALUES[propName].slice();
+  if (propName === 'open' || propName === 'inverted') return ['false', 'true'];
+  return null;
+}
+
+function _v3DirectionValues(blockName, propName) {
+  const vals = _v3PossibleValues(blockName, propName) || V3_DIRECTION_ORDER;
+  // Direction 枚举 Comparable 顺序 = Direction 的枚举声明顺序（3D data value）
+  return V3_DIRECTION_ORDER.filter((d) => vals.includes(d));
+}
+
+/** 找「第一个 Direction 属性」：优先按方块状态定义顺序、再按常见属性名。 */
+function _v3FirstDirectionProp(blockName, state) {
+  const b = _v3Blocks().get(normId(blockName));
+  if (b && Array.isArray(b.states)) {
+    for (const st of b.states) {
+      if (!st || !Object.prototype.hasOwnProperty.call(state, st.name)) continue;
+      if (Array.isArray(st.values) && st.values.length && st.values.every((v) => V3_DIRECTION_3D[String(v).toLowerCase()] !== undefined)) {
+        return st.name;
+      }
+    }
+  }
+  for (const k of V3_DIRECTION_PROP_NAMES) if (state[k] !== undefined) return k;
+  return null;
+}
+
+function _v3Bits(n) {
+  if (n <= 1) return 0;
+  let bits = 0; let x = n - 1;
+  while (x > 0) { bits++; x >>= 1; }
+  return bits;
+}
+
+/**
+ * 轻松放置协议 V3 编码（纯函数，可单测）。
+ *
+ * @param {string} blockName 方块名（可带 minecraft:）
+ * @param {object|null} state 方块状态子集（如 { facing:'east', half:'bottom' }）
+ * @returns {{eligible:boolean, protocolValue:number, cursorX:number, cursorXOffset:number}|null}
+ *          null = 该方块没有可编码属性（调用方按原行为回退，不发送 cursorX 偏移）
+ */
+function encodeAccuratePlacementV3(blockName, state) {
+  if (!state || typeof state !== 'object') return null;
+  const dirProp = _v3FirstDirectionProp(blockName, state);
+  let protocolValue = 0;
+  let shiftAmount = 1;
+  let propCount = 0;
+
+  if (dirProp && dirProp !== 'vertical_direction') {
+    const d = String(state[dirProp] === undefined ? '' : state[dirProp]).toLowerCase();
+    const dv = V3_DIRECTION_3D[d];
+    if (dv === undefined) return null;
+    protocolValue |= (dv << shiftAmount);
+    shiftAmount += 3;
+    propCount++;
+  }
+
+  const propNames = Object.keys(state).sort();
+  for (const name of propNames) {
+    if (name === dirProp) continue;
+    if (!V3_WHITELIST.has(name) || V3_BLACKLIST.has(name)) continue;
+    const list = name === dirProp ? _v3DirectionValues(blockName, name) : _v3PossibleValues(blockName, name);
+    if (!list || !list.length) continue;
+    const v = String(state[name] === undefined ? '' : state[name]).toLowerCase();
+    const idx = list.indexOf(v);
+    if (idx < 0) continue;
+    const bits = _v3Bits(list.length);
+    protocolValue = (protocolValue | (idx << shiftAmount)) >>> 0;
+    shiftAmount += bits;
+    propCount++;
+  }
+
+  if (propCount <= 0) return null;
+  const pv = protocolValue >>> 0;
+  return {
+    eligible: true,
+    protocolValue: pv,
+    cursorXOffset: 2 + pv,
+    cursorX: 2.5 + pv,
+  };
+}
+
 module.exports = {
   PrinterJob,
   positionKey,
@@ -191,6 +338,7 @@ module.exports = {
   isFenceGateBlock,
   directionYaw,
   resolvePlacement,
+  encodeAccuratePlacementV3,
 };
 
 /**

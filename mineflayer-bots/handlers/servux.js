@@ -449,17 +449,24 @@ function createServuxHandlers(bot) {
             // 新版 Servux 在 gzip 数据前加了 4 字节大端长度前缀，跳过后再解压
             rest = zlib.gunzipSync(rest.subarray(4));
           }
-        } catch (e) {
-          console.error(`\x1b[31m[servux]\x1b[0m gunzip block nbt failed:`, e.message);
-        }
-        const parsed = await parseNbt(rest);
-        const compoundValue = getCompoundValue(parsed);
-        const items = extractItems(compoundValue);
-        const entry = pending.get(key);
-        if (entry) {
-          clearTimeout(entry.timer);
-          pending.delete(key);
-          entry.resolve({ success: true, items, source: 'servux' });
+          const parsed = await parseNbt(rest);
+          const compoundValue = getCompoundValue(parsed);
+          const items = extractItems(compoundValue);
+          const entry = pending.get(key);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pending.delete(key);
+            entry.resolve({ success: true, items, source: 'servux' });
+          }
+        } catch (nbtErr) {
+          // 及时释放 pending，避免单个畸形 NBT 导致并发扫描白等 5s 超时
+          const entry = pending.get(key);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pending.delete(key);
+            entry.resolve({ success: false, error: `Servux NBT parse failed: ${nbtErr.message}` });
+          }
+          console.error(`\x1b[31m[servux]\x1b[0m decode block nbt failed at (${key}):`, nbtErr.message);
         }
       } else if (type === TYPE_S2C_ENTITY_NBT_RESPONSE_SIMPLE) {
         // 实体响应：暂不处理（仓库扫描只用方块实体）

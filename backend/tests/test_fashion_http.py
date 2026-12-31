@@ -540,7 +540,10 @@ class TestPingTokenRejected(_HttpBase):
             "/api/fashion/wardrobe/me", headers=self.auth_headers(token)
         )
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json(), {"linked": False, "items": []})
+        body = response.json()
+        self.assertEqual(body["linked"], False)
+        self.assertEqual(body["items"], [])
+        self.assertEqual(body.get("boundUserId"), "")
 
 
 if __name__ == "__main__":  # pragma: no cover

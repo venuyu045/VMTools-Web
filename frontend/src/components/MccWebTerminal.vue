@@ -267,12 +267,21 @@ const MC_FORMAT_TO_ANSI: Record<string, string> = {
   l: '\x1b[1m', m: '\x1b[9m', n: '\x1b[4m', o: '\x1b[3m', r: '\x1b[0m',
 }
 
-function mcFormatToAnsi(text: string): string {
-  return text.replace(/[\u00a7§]([0-9a-fk-or])/gi, (_, code: string) => MC_FORMAT_TO_ANSI[code.toLowerCase()] ?? '')
+/** 折叠展示层中连续 >=3 个的 Unicode 替换字符（），避免乱码刷屏。 */
+function foldReplacementChars(text: string): string {
+  if (!text || !text.includes('\uFFFD')) return text
+  return text.replace(/\uFFFD{3,}/g, (m) => `[?×${m.length}]`)
 }
 
+function mcFormatToAnsi(text: string): string {
+  return foldReplacementChars(text).replace(/[\u00a7§]([0-9a-fk-or])/gi, (_, code: string) => MC_FORMAT_TO_ANSI[code.toLowerCase()] ?? '')
+}
+
+const CHAT_BOT_PREFIX_RE = /^\[chat\]\[[^\]]+\]\s*/
+
 function formatLine(line: MccTerminalLine): string {
-  const content = mcFormatToAnsi(line.content)
+  // 剥离历史或 Swarm 模式的 `[chat][bot-id] ` 路由前缀，避免误以为是当前 Bot 发的消息
+  const content = mcFormatToAnsi(line.content.replace(CHAT_BOT_PREFIX_RE, ''))
   if (line.stream === 'stdin') {
     // 输入行（仅其他观察者可见，本机已本地回显）：弱化前缀与时间戳
     return `\x1b[36m> ${content.replace(/^>\s*/, '')}\x1b[0m`
@@ -285,6 +294,10 @@ function formatLine(line: MccTerminalLine): string {
   //   统一走 parseApiDate（naive 补 'Z' 按 UTC 解析），两种来源都对。
   const d = parseApiDate(line.created_at)
   const time = d ? d.toLocaleTimeString() : '--:--:--'
+  // 隐藏冗余的 [stdout] 前缀，仅保留 stderr / system 等异常或系统流标签
+  if (!line.stream || line.stream === 'stdout') {
+    return `\x1b[90m[${time}]\x1b[0m ${content}`
+  }
   const streamColor = line.stream === 'stderr' ? '\x1b[31m' : '\x1b[90m'
   return `\x1b[90m[${time}]\x1b[0m ${streamColor}[${line.stream}]\x1b[0m ${content}`
 }

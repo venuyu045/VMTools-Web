@@ -59,8 +59,8 @@ export const useAuthStore = defineStore('auth', {
       localStorage.setItem('token', data.token)
       await this.getMe()
     },
-    async register(game_id: string, password: string, display_name?: string, qq_ticket?: string) {
-      const { data } = await authApi.register(game_id, password, display_name, qq_ticket)
+    async register(game_id: string, password: string, display_name?: string, qq_ticket?: string, organization_id?: string | null) {
+      const { data } = await authApi.register(game_id, password, display_name, qq_ticket, organization_id)
       // 注册成功直接返回登录 token（QQ 认证通过即 approved）
       if (data?.token) {
         this.token = data.token

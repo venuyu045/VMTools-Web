@@ -3,8 +3,11 @@
 公开读接口（访客免登录可浏览）：
     GET    /api/community/mango-links
     GET    /api/community/mods
-    GET    /api/community/mods/download/{filename}  （带单 IP 限流：每小时 3 次 / 每 24 小时 6 次）
     GET    /api/community/mod-announcements         （支持 ?mod_id= 可选过滤）
+
+登录接口（需已登录且账号已审批，未登录返回 401）：
+    GET    /api/community/mods/download/{filename}  （带单 IP 限流：每小时 3 次 / 每 24 小时 6 次）
+    HEAD   /api/community/mods/download/{filename}  （探活不计次，同样需登录）
 
 管理接口（仅 admin / site_admin，非管理员 403）：
     POST   /api/community/mango-links
@@ -36,7 +39,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from vmtools_next.api.deps import get_db, require_admin
+from vmtools_next.api.deps import get_current_user, get_db, require_admin
 from vmtools_next.data.models.community import (
     MangoLinkModel,
     ModAnnouncementModel,
@@ -490,9 +493,8 @@ async def upload_mod_file(
     }
 
 
-@router.api_route("/mods/download/{filename}", methods=["GET", "HEAD"])
-def download_mod_file(filename: str, request: Request):
-    """限流下载站内托管的 Mod 安装包（单 IP：每小时 3 次 / 每 24 小时 6 次）。"""
+def _serve_mod_download(filename: str, request: Request, *, count_rate_limit: bool) -> FileResponse:
+    """校验文件名并输出站内托管的 Mod 安装包（仅 GET 计入单 IP 限流）。"""
     if not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
         raise HTTPException(status_code=400, detail="非法文件名")
 
@@ -501,8 +503,7 @@ def download_mod_file(filename: str, request: Request):
     if target.parent != base_dir or not target.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
 
-    # 仅对 GET 计次，避免探活 HEAD 消耗用户配额
-    if request.method == "GET":
+    if count_rate_limit:
         client_ip = request.client.host if request.client else "unknown"
         _check_mod_download_rate_limit(client_ip)
 
@@ -515,6 +516,26 @@ def download_mod_file(filename: str, request: Request):
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.get("/mods/download/{filename}")
+def download_mod_file(
+    filename: str,
+    request: Request,
+    _user=Depends(get_current_user),
+):
+    """需登录下载站内托管的 Mod 安装包（单 IP：每小时 3 次 / 每 24 小时 6 次）。"""
+    return _serve_mod_download(filename, request, count_rate_limit=True)
+
+
+@router.head("/mods/download/{filename}")
+def head_mod_file(
+    filename: str,
+    request: Request,
+    _user=Depends(get_current_user),
+):
+    """需登录探活站内托管的 Mod 安装包（不消耗下载配额）。"""
+    return _serve_mod_download(filename, request, count_rate_limit=False)
 
 
 # ──────────────────────────────────────────────

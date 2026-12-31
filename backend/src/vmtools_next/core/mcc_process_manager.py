@@ -1111,16 +1111,25 @@ class MccProcessManager:
             await self._persist_rows(instance_id, rows)
 
     async def _persist_rows(self, instance_id: str, rows: list) -> None:
-        Session = get_session_factory()
-        db = Session()
-        try:
-            db.add_all(rows)
-            db.commit()
-        except Exception as exc:
-            db.rollback()
-            logger.debug("Failed to persist {} MCC terminal lines: {}", len(rows), exc)
-        finally:
-            db.close()
+        """批量落库终端日志。
+
+        2026-12-29 热路径审查：本函数是 async def，原实现直接在事件循环线程里
+        Session() + add_all + commit（同步 DB）→ 锁/连接池等待会冻住整个事件循环。
+        改为 asyncio.to_thread，并让 worker 线程内独立创建/关闭 Session（不跨线程共享）。
+        """
+        def _persist_sync() -> None:
+            Session = get_session_factory()
+            db = Session()
+            try:
+                db.add_all(rows)
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.debug("Failed to persist {} MCC terminal lines: {}", len(rows), exc)
+            finally:
+                db.close()
+
+        await asyncio.to_thread(_persist_sync)
 
     async def _append_line(
         self,
@@ -1528,10 +1537,15 @@ class MccProcessManager:
         Session = get_session_factory()
         db = Session()
         try:
-            # 只标记 MCC 实例；mineflayer 实例由 MineflayerProcessManager 管理
+            # 仅标记 MCC 实例；mineflayer / rust_afk 实例分别由各自 ProcessManager 管理
+            from sqlalchemy import or_
             for instance in db.query(MccInstanceModel).filter(
                 MccInstanceModel.status.in_(["starting", "running", "stopping"]),
-                MccInstanceModel.bot_engine != "mineflayer",
+                or_(
+                    MccInstanceModel.bot_engine.is_(None),
+                    MccInstanceModel.bot_engine == "",
+                    MccInstanceModel.bot_engine == "mcc",
+                ),
             ).all():
                 instance.status = "stopped"
                 instance.pid = None
@@ -1548,13 +1562,18 @@ class MccProcessManager:
         Session = get_session_factory()
         db = Session()
         try:
-            # 只恢复 MCC 实例；mineflayer 实例由 MineflayerProcessManager 恢复
+            # 仅恢复 MCC 实例；mineflayer / rust_afk 实例分别由各自 ProcessManager 恢复
+            from sqlalchemy import or_
             instance_ids = [
                 row.instance_id
                 for row in db.query(MccInstanceModel).filter(
                     MccInstanceModel.deleted_at.is_(None),
                     MccInstanceModel.desired_state == "running",
-                    MccInstanceModel.bot_engine != "mineflayer",
+                    or_(
+                        MccInstanceModel.bot_engine.is_(None),
+                        MccInstanceModel.bot_engine == "",
+                        MccInstanceModel.bot_engine == "mcc",
+                    ),
                 ).all()
             ]
         finally:

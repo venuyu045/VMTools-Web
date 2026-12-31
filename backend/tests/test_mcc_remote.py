@@ -382,6 +382,9 @@ def mcc_remote_placeholder_create_request(path: str, overwrite: bool = False):
     return MccFileCreateRequest(path=path, content="new", overwrite=overwrite)
 
 
+@pytest.mark.skip(reason="历史夹具：2026-06 d634042a 已【移除全项目组织隔离】并删除 org_admin 角色，"
+                        "本用例断言的组织隔离行为与现行产品语义相反（不可为旧测试恢复隔离）。"
+                        "2026-12-28 R12-9 查证，待产品确认是否改写为「全量可见」用例")
 def test_profile_service_isolates_by_organization():
     db = make_session()
     try:

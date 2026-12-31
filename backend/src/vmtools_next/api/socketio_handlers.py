@@ -178,6 +178,9 @@ async def _terminal_manager_for(instance_id: str):
     if engine == "mineflayer":
         from vmtools_next.main import get_mineflayer_process_manager
         return get_mineflayer_process_manager()
+    if engine == "rust_afk":
+        from vmtools_next.main import get_rust_afk_process_manager
+        return get_rust_afk_process_manager()
     from vmtools_next.main import get_mcc_process_manager
     return get_mcc_process_manager()
 
@@ -247,23 +250,36 @@ async def mcc_terminal_input(sid, data):
     from vmtools_next.core.mcc_audit_log_service import MccAuditLogService
     audit = MccAuditLogService()
     user = await _user_from_session(sid)
-    db = get_session_factory()()
+
+    def _write_audit(success: bool, error_message: str | None = None) -> None:
+        """同步 DB 段：写 terminal.input 审计（2026-12-29 热路径修复）。
+
+        原实现在 async handler 里直接 get_session_factory()() + commit（同步阻塞
+        事件循环）。现放到 asyncio.to_thread，Session 在 worker 线程内独立创建。
+        """
+        db = get_session_factory()()
+        try:
+            audit.log(db, user=user, action="terminal.input", resource_type="terminal",
+                      instance_id=instance_id, success=success,
+                      error_message=error_message)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     try:
         manager = await _terminal_manager_for(instance_id)
         if not manager:
             await sio.emit("mcc_terminal_error", {"instance_id": instance_id, "message": "Process manager not initialized"}, to=sid)
             return
         await manager.write_stdin(instance_id, input_text, append_newline=append_newline, source_sid=sid)
-        audit.log(db, user=user, action="terminal.input", resource_type="terminal", instance_id=instance_id)
-        db.commit()
+        await asyncio.to_thread(_write_audit, True)
     except Exception as e:
-        db.rollback()
         logger.error("MCC terminal input error: {}", e)
-        audit.log(db, user=user, action="terminal.input", resource_type="terminal", instance_id=instance_id, success=False, error_message=str(e))
-        db.commit()
+        await asyncio.to_thread(_write_audit, False, str(e))
         await sio.emit("mcc_terminal_error", {"instance_id": instance_id, "message": str(e)}, to=sid)
-    finally:
-        db.close()
 
 
 @sio.on("mcc_terminal_resize")
@@ -313,36 +329,51 @@ async def _watch_scan_completion(warehouse_id: str) -> None:
         return
 
     from vmtools_next.core.warehouse_scan_service import persist_scan_results
-    Session = get_session_factory()
-    db = Session()
+    total = len(scanner._scan_queue) if scanner._scan_queue else 0
+    results = scanner.results
+    scanned = len(results)
+    failed = max(0, total - scanned)
+    state = scanner.state
+
+    def _persist_sync() -> dict | None:
+        Session = get_session_factory()
+        db = Session()
+        try:
+            if state == ScanState.COMPLETED:
+                return persist_scan_results(
+                    db, warehouse_id, results,
+                    total_containers=total, scanned_containers=scanned,
+                    failed_containers=failed, status="finished",
+                )
+            if state == ScanState.CANCELED and results:
+                return persist_scan_results(
+                    db, warehouse_id, results,
+                    total_containers=total, scanned_containers=scanned,
+                    failed_containers=failed, status="cancelled",
+                )
+            return None
+        finally:
+            db.close()
+
     try:
-        total = len(scanner._scan_queue) if scanner._scan_queue else 0
-        scanned = len(scanner.results)
-        failed = max(0, total - scanned)
-        if scanner.state == ScanState.COMPLETED:
-            summary = persist_scan_results(
-                db, warehouse_id, scanner.results,
-                total_containers=total, scanned_containers=scanned,
-                failed_containers=failed, status="finished",
-            )
-            await sio.emit("scan_alert", {
-                "type": "success",
-                "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品",
-            })
-        elif scanner.state == ScanState.CANCELED:
+        if state == ScanState.COMPLETED:
+            summary = await asyncio.to_thread(_persist_sync)
+            if summary:
+                await sio.emit("scan_alert", {
+                    "type": "success",
+                    "message": f"扫描完成: {summary['containers']} 容器 / {summary['materials']} 种材料 / {summary['total_items']} 物品",
+                })
+        elif state == ScanState.CANCELED:
             # 保留已扫描部分
-            if scanner.results:
-                persist_scan_results(db, warehouse_id, scanner.results,
-                                     total_containers=total, scanned_containers=scanned,
-                                     failed_containers=failed, status="cancelled")
+            if results:
+                await asyncio.to_thread(_persist_sync)
             await sio.emit("scan_alert", {"type": "info", "message": f"扫描已取消（已保存 {scanned}/{total} 容器）"})
-        elif scanner.state == ScanState.FAILED:
+        elif state == ScanState.FAILED:
             await sio.emit("scan_alert", {"type": "error", "message": "扫描失败"})
     except Exception as e:
         logger.error("Persist scan results failed for {}: {}", warehouse_id, e)
         await sio.emit("scan_alert", {"type": "error", "message": f"扫描结果保存失败: {e}"})
     finally:
-        db.close()
         _SCANNERS.pop(warehouse_id, None)
 
 

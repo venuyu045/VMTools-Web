@@ -271,12 +271,13 @@ async def start_task(data: TaskStartRequest, db: Session = Depends(get_db), user
     if not t.enabled:
         raise HTTPException(400, "Template is disabled")
 
-    # 物流已转 MF：仅支持 mineflayer 引擎（MCC 挂机废弃）
+    # 物流支持 mineflayer / rust_afk 全功能引擎
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     engine = resolve_bot_engine(data.bot_id, db)
-    if engine != "mineflayer":
+    if not is_full_feature_engine(engine):
         raise HTTPException(
             status_code=400,
-            detail=f"物流任务仅支持 Mineflayer Bot：{data.bot_id} 的引擎为 {engine}",
+            detail=f"物流任务仅支持 Mineflayer / Rust Bot：{data.bot_id} 的引擎为 {engine}",
         )
     # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
     from vmtools_next.core.bot_work import ensure_available_for_work

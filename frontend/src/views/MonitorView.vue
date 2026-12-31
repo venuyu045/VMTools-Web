@@ -23,7 +23,7 @@
         <span class="stat-lbl mono">磁盘（{{ diskText }}）</span>
       </div>
       <div class="pixel-card stat-item">
-        <span class="stat-val" :style="{ color: 'var(--chart-1)' }">↑{{ netText.sent }} <span style="color:var(--chart-2)">↓{{ netText.recv }}</span></span>
+        <span class="stat-val net-val" :style="{ color: 'var(--chart-1)' }">↑{{ netText.sent }} <span style="color:var(--chart-2)">↓{{ netText.recv }}</span></span>
         <span class="stat-lbl mono">网络速率</span>
       </div>
     </div>
@@ -175,8 +175,10 @@ onBeforeUnmount(() => {
 .page-subtitle { color: var(--text-muted); font-size: 13px; margin: 0; }
 
 .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.stat-item { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; }
-.stat-val { font-family: var(--font-mono); font-size: 20px; font-weight: 700; white-space: nowrap; }
+.stat-item { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; min-width: 0; }
+.stat-val { font-family: var(--font-mono); font-size: 20px; font-weight: 700; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* 2026-12-28 R12-7：网络速率卡（↑… ↓…）在窄屏会溢出 → 允许换行并缩字号 */
+.stat-val.net-val { white-space: normal; word-break: break-word; line-height: 1.25; font-size: clamp(14px, 4.5vw, 20px); }
 .stat-lbl { color: var(--text-muted); font-size: 12px; }
 
 .content-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; align-items: start; }
@@ -250,6 +252,7 @@ onBeforeUnmount(() => {
 @media (max-width: 480px) {
   .stat-row { grid-template-columns: 1fr 1fr; gap: 8px; }
   .stat-val { font-size: 16px; }
+  .stat-val.net-val { font-size: 14px; }
 }
 /* 仅在真正超窄屏（≤360px，如 iPhone SE 一代）才降为单列：
    原阈值 400px 会把主流 390px 机型也变成单列，4 张统计卡纵向铺满一屏，

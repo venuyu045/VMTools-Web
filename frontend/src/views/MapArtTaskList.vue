@@ -211,12 +211,12 @@ async function loadBots() {
 }
 
 function filterMineflayerBots(bots: any[]): any[] {
-  const mfBotIds = new Set(
+  const fullBotIds = new Set(
     mccStore.instances
-      .filter(i => (i.bot_engine || '') === 'mineflayer' && i.bot_id)
+      .filter(i => ['mineflayer', 'rust_afk'].includes(i.bot_engine || '') && i.bot_id)
       .map(i => i.bot_id as string)
   )
-  return bots.filter(b => mfBotIds.has(b.bot_id))
+  return bots.filter(b => fullBotIds.has(b.bot_id))
 }
 
 function botStatus(bot: any): string {

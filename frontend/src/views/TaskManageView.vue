@@ -3,16 +3,13 @@
     <div class="page-header">
       <div>
         <h2 class="pixel page-title">任务管理</h2>
-        <div class="mono page-subtitle">
-          自定义 MF 正在干什么（工作名称 + 是否工作中）。手动标记的工作<strong>跨上下线保持</strong>；
-          被标记「工作中」的 bot <strong>不会被自动调度派活</strong>（地图画 / 物流 / 仓库扫描都会跳过它）。
-        </div>
+        <div class="mono page-subtitle">手动标记工作状态；标记「工作中」的 Bot 不参与自动调度。</div>
       </div>
       <button class="pixel-btn outline" :disabled="loading" @click="load">刷新</button>
     </div>
 
     <div v-loading="loading" class="bot-table-wrap">
-      <div v-if="bots.length === 0 && !loading" class="empty-text mono">-- 暂无 MF bot（需先在 MF 管理页创建实例并分配 bot_id）--</div>
+      <div v-if="bots.length === 0 && !loading" class="empty-text mono">暂无 MF bot</div>
       <table v-else class="bot-table">
         <thead>
           <tr>
@@ -37,8 +34,10 @@
               <span v-if="b.system_task" class="sys-task" :class="b.system_task.type">
                 <template v-if="b.system_task.type === 'logistics'">物流</template>
                 <template v-else-if="b.system_task.type === 'mapart'">地图画</template>
+                <template v-else-if="b.system_task.type === 'projection'">投影</template>
                 <template v-else-if="b.system_task.type === 'scan'">仓库扫描</template>
-                <template v-else>{{ b.system_task.name }}</template>
+                <template v-else-if="b.system_task.type === 'manual'">手动</template>
+                <template v-else>{{ b.system_task.type || '工作' }}</template>
                 <span class="sys-task-name">· {{ b.system_task.name }}</span>
               </span>
               <span v-else class="muted-text">空闲</span>
@@ -78,10 +77,7 @@
       <div class="sched-head">
         <div>
           <h3 class="pixel sched-title">定时任务</h3>
-          <div class="mono sched-sub">
-            自定义<b>何时</b>、哪些 <b>bot</b> 去完成什么<b>任务</b>，到点自动调度执行；
-            被标记「工作中」的 bot 会自动跳过（不派活）。记录只保留 7 天。
-          </div>
+          <div class="mono sched-sub">到点自动调度；被标记「工作中」的 bot 自动跳过，记录保留 7 天。</div>
         </div>
         <button class="pixel-btn" @click="openCreate">+ 新建定时任务</button>
       </div>
@@ -111,24 +107,29 @@
               <td><el-switch :model-value="t.auto_manage" size="small" @change="(v: string | number | boolean) => toggleAutoManage(t, !!v)" /></td>
               <td><el-switch :model-value="t.enabled" size="small" @change="(v: string | number | boolean) => toggleScheduled(t, !!v)" /></td>
               <td class="mono">{{ t.last_run_at ? fmtShort(t.last_run_at) : '—' }}</td>
-              <td><button class="pixel-btn mini danger" @click="delScheduled(t)">删除</button></td>
+              <td>
+                <div class="sched-actions">
+                  <button class="pixel-btn mini outline" @click="openEdit(t)">编辑</button>
+                  <button class="pixel-btn mini danger" @click="delScheduled(t)">删除</button>
+                </div>
+              </td>
             </tr>
             <tr v-if="!scheduled.length && !schedLoading">
-              <td colspan="9" class="empty-text">-- 暂无定时任务，点击右上角「+ 新建定时任务」创建 --</td>
+              <td colspan="9" class="empty-text">暂无定时任务</td>
             </tr>
           </tbody>
         </table>
       </div>
     </div>
 
-    <!-- 新建定时任务对话框 -->
-    <el-dialog v-model="dialogVisible" title="新建定时任务" width="520px" :close-on-click-modal="false">
+    <!-- 新建 / 编辑定时任务对话框 -->
+    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑定时任务' : '新建定时任务'" width="520px" :close-on-click-modal="false">
       <el-form label-width="90px" label-position="left">
         <el-form-item label="任务名称" required>
           <el-input v-model="form.name" placeholder="如：每日 14:30 扫描主仓库" />
         </el-form-item>
         <el-form-item label="任务类型" required>
-          <el-select v-model="form.task_type" style="width: 100%" @change="onTypeChange">
+          <el-select v-model="form.task_type" style="width: 100%" @change="() => onTypeChange(false)">
             <el-option label="仓库扫描" value="scan" />
             <el-option label="物流任务" value="logistics" />
             <el-option label="地图画（启动已建任务）" value="map_art" />
@@ -177,12 +178,12 @@
         </el-form-item>
         <el-form-item label="自动上下线">
           <el-switch v-model="form.auto_manage" />
-          <span class="auto-manage-tip">开启后：到点自动启动离线 bot 上线执行，任务全部完成且空闲后自动下线（bot 另有任务/被标记「工作中」则保持在线）</span>
+          <span class="auto-manage-tip">开启后到点自动上下线；bot 另有任务或标记「工作中」则保持在线。</span>
         </el-form-item>
       </el-form>
       <template #footer>
         <button class="pixel-btn outline" @click="dialogVisible = false">取消</button>
-        <button class="pixel-btn" :disabled="savingSched" @click="submitScheduled">创建</button>
+        <button class="pixel-btn" :disabled="savingSched" @click="submitScheduled">{{ editingId ? '保存' : '创建' }}</button>
       </template>
     </el-dialog>
   </div>
@@ -220,6 +221,9 @@ interface ScheduledRow {
   target_name: string
   bot_ids: string[]
   schedule_kind: string
+  run_at?: string | null
+  schedule_time?: string
+  schedule_weekday?: number
   schedule_text: string
   enabled: boolean
   auto_manage: boolean
@@ -233,6 +237,7 @@ const bots = ref<ManualWorkRow[]>([])
 const schedLoading = ref(false)
 const scheduled = ref<ScheduledRow[]>([])
 const dialogVisible = ref(false)
+const editingId = ref<string | null>(null)
 const savingSched = ref(false)
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const targetOptions = ref<{ value: string; label: string }[]>([])
@@ -341,8 +346,8 @@ async function loadScheduled() {
   }
 }
 
-async function onTypeChange() {
-  form.value.target_id = ''
+async function onTypeChange(preserveTarget = false) {
+  if (!preserveTarget) form.value.target_id = ''
   targetOptions.value = []
   try {
     if (form.value.task_type === 'scan') {
@@ -373,6 +378,7 @@ async function onTypeChange() {
 }
 
 function openCreate() {
+  editingId.value = null
   form.value = {
     name: '',
     task_type: 'scan',
@@ -388,6 +394,23 @@ function openCreate() {
   onTypeChange()
 }
 
+function openEdit(t: ScheduledRow) {
+  editingId.value = t.id
+  form.value = {
+    name: t.name || '',
+    task_type: t.task_type || 'scan',
+    target_id: t.target_id || '',
+    bot_ids: Array.isArray(t.bot_ids) ? [...t.bot_ids] : [],
+    schedule_kind: t.schedule_kind || 'daily',
+    run_at: t.run_at ? String(t.run_at).slice(0, 19) : null,
+    schedule_time: t.schedule_time || '14:30',
+    schedule_weekday: typeof t.schedule_weekday === 'number' ? t.schedule_weekday : 0,
+    auto_manage: !!t.auto_manage,
+  }
+  dialogVisible.value = true
+  onTypeChange(true)
+}
+
 async function submitScheduled() {
   const f = form.value
   if (!(f.name || '').trim()) return ElMessage.warning('请填写任务名称')
@@ -396,23 +419,30 @@ async function submitScheduled() {
   if (f.schedule_kind === 'once' && !f.run_at) return ElMessage.warning('请选择一次性执行时间')
   if (f.schedule_kind !== 'once' && !f.schedule_time) return ElMessage.warning('请选择执行时间')
   savingSched.value = true
+  const payload = {
+    name: f.name.trim(),
+    task_type: f.task_type,
+    target_id: f.target_id,
+    bot_ids: f.bot_ids,
+    schedule_kind: f.schedule_kind,
+    run_at: f.schedule_kind === 'once' ? f.run_at : null,
+    schedule_time: f.schedule_kind === 'once' ? '' : f.schedule_time,
+    schedule_weekday: f.schedule_weekday,
+    auto_manage: f.auto_manage,
+  }
   try {
-    await tasksApi.createScheduled({
-      name: f.name.trim(),
-      task_type: f.task_type,
-      target_id: f.target_id,
-      bot_ids: f.bot_ids,
-      schedule_kind: f.schedule_kind,
-      run_at: f.run_at,
-      schedule_time: f.schedule_kind === 'once' ? '' : f.schedule_time,
-      schedule_weekday: f.schedule_weekday,
-      auto_manage: f.auto_manage,
-    })
-    ElMessage.success('定时任务已创建')
+    if (editingId.value) {
+      await tasksApi.updateScheduled(editingId.value, payload)
+      ElMessage.success('定时任务已更新')
+    } else {
+      await tasksApi.createScheduled(payload)
+      ElMessage.success('定时任务已创建')
+    }
     dialogVisible.value = false
+    editingId.value = null
     await loadScheduled()
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.detail || '创建失败')
+    ElMessage.error(e?.response?.data?.detail || (editingId.value ? '更新失败' : '创建失败'))
   } finally {
     savingSched.value = false
   }
@@ -454,11 +484,10 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.task-manage { display: flex; flex-direction: column; gap: 16px; }
+.task-manage { display: flex; flex-direction: column; gap: 14px; }
 .page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.page-title { color: var(--green-primary); font-size: 16px; margin-bottom: 4px; }
+.page-title { color: var(--accent); font-family: var(--font-display); font-size: 22px; font-weight: 400; letter-spacing: -0.5px; margin: 0 0 2px; }
 .page-subtitle { color: var(--text-muted); font-size: 13px; line-height: 1.6; }
-.page-subtitle strong { color: var(--accent); }
 
 .bot-table-wrap { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-card); }
 .bot-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -467,20 +496,22 @@ onMounted(() => {
 .bot-table tr:last-child td { border-bottom: none; }
 .bot-id { font-weight: 600; color: var(--text-primary); }
 .bot-name { font-size: 11px; color: var(--text-muted); }
-.status-badge { font-size: 11px; padding: 1px 8px; border-radius: 999px; }
-/* 状态/类型徽标统一走主题语义 Token：原 #67c23a/#909399/#e6a23c/#f56c6c/#409eff 为
-   Element Plus 冷色，落在暖墨深色底上发青、与全站暖橙体系割裂，且亮色下对比不足。 */
+.status-badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; }
+/* 状态/类型徽标统一走主题语义 Token：原 Element Plus 冷色与全站暖橙体系割裂，且亮色下对比不足。 */
 .status-badge.online { background: var(--success-bg); color: var(--success); }
 .status-badge.offline { background: var(--info-bg); color: var(--info); }
 .status-badge.connecting { background: var(--warning-bg); color: var(--warning); }
 .status-badge.error { background: var(--danger-bg); color: var(--danger); }
-.sys-task { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--info-bg); color: var(--info); }
+.sys-task { font-size: 12px; padding: 1px 6px; border-radius: 3px; background: var(--info-bg); color: var(--info); }
+.sys-task.projection { background: var(--warning-bg); color: var(--warning); }
+.sys-task.mapart { background: var(--accent-soft); color: var(--accent); }
+.sys-task.manual { background: var(--success-bg); color: var(--success); }
 .sys-task-name { margin-left: 4px; }
-/* 深色下 --text-disabled(#6A675F) 在卡片底仅 2.9:1，辅助文字提一级到 --text-muted */
+/* 深色下辅助文字提一级到 --text-muted，保证对比度 */
 .muted-text { color: var(--text-muted); font-size: 12px; }
 .empty-text { text-align: center; padding: 24px; color: var(--text-muted); font-size: 14px; }
 .pixel-btn.mini { padding: 3px 10px; font-size: 12px; }
-.pixel-btn.danger { color: var(--danger); border-color: var(--danger-bg); }
+.pixel-btn.danger { color: var(--danger); border: 1px solid var(--danger); background: transparent; box-shadow: none; }
 .pixel-btn.danger:hover { background: var(--danger-bg); }
 
 /* 定时任务（2026-08-13） */
@@ -491,11 +522,12 @@ onMounted(() => {
 .sched-sub b { color: var(--text-primary); }
 .sched-wrap { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-card); }
 .sched-table td { font-size: 12px; }
-.sched-type { font-size: 10px; font-weight: 700; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.sched-type { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 3px; white-space: nowrap; }
 .sched-type.scan { background: var(--info-bg); color: var(--info); }
 .sched-type.logistics { background: var(--bg-active); color: var(--text-secondary); }
-.sched-type.map_art { background: rgba(217, 119, 87, 0.15); color: var(--accent); }
+.sched-type.map_art { background: var(--accent-soft); color: var(--accent); }
 .sched-bots { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-actions { display: flex; align-items: center; gap: 6px; }
 .auto-manage-tip { margin-left: 10px; font-size: 11px; color: var(--text-muted); line-height: 1.5; }
 
 /* ============ 移动端适配 ============ */
@@ -504,6 +536,7 @@ onMounted(() => {
   .sched-head { flex-direction: column; align-items: stretch; gap: 10px; }
   .page-header .pixel-btn,
   .sched-head .pixel-btn { align-self: flex-start; }
+  .page-title { font-size: 20px; }
   .bot-table-wrap,
   .sched-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   /* 降低强制最小宽度：640/900px 在 390px 屏上要横滑近两屏才能看到操作列。

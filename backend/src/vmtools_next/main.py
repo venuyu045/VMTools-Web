@@ -21,6 +21,7 @@ from vmtools_next.data.db import init_db, sio
 from vmtools_next.api.routers.health import router as health_router
 from vmtools_next.api.routers.auth import router as auth_router
 from vmtools_next.api.routers.admin_users import router as admin_users_router
+from vmtools_next.api.routers.admin_organizations import router as admin_organizations_router
 from vmtools_next.api.routers.warehouse import router as warehouse_router, materials_router
 from vmtools_next.api.routers.mcc_bot import router as mcc_bot_router
 from vmtools_next.api.routers.mcc_instances import router as mcc_instances_router
@@ -36,11 +37,20 @@ from vmtools_next.api.routers.build_map_art import router as map_art_router
 from vmtools_next.api.routers.lixiangxiang import router as lixiangxiang_router
 from vmtools_next.api.routers.tasks import router as tasks_router
 from vmtools_next.api.routers.access import router as access_router
+# 安卓 APP 只读 BFF 聚合接口（/api/app/*）
+from vmtools_next.api.routers.app import router as app_router
 # 2026-12-11 调度中心（服务器维护状态机 / Bot 队列 / AFK / 状态快照）
 from vmtools_next.api.routers.dispatch import router as dispatch_router
 from vmtools_next.api.routers.fashion import router as fashion_router
 from vmtools_next.api.routers.ping import router as ping_router
 from vmtools_next.api.routers.container_debug import router as container_debug_router
+# 合作房间（R3 合作标记区）：独立「标记区」页面 + 单机无上限 / 合作房间绑定与密码
+from vmtools_next.api.routers.coop_room import router as coop_room_router
+# Mod 设置多设备同步（R10）：/api/mod/settings
+from vmtools_next.api.routers.mod_settings import router as mod_settings_router
+# 综合物资中心（ACE-C）：/api/material-center
+from vmtools_next.api.routers.material_center import router as material_center_router
+from vmtools_next.api.routers.app_update import router as app_update_router
 # 2026-12-08 打印机（投影自动建造）控制面
 from vmtools_next.api.routers.printer import router as printer_router
 # 2026-12-16 投影建造 2.0（3D 多层 + blockstate）控制面
@@ -54,6 +64,7 @@ from vmtools_next.adapters.mineflayer.mineflayer_session_pool import MineflayerS
 from vmtools_next.core.task_engine import TaskEngine
 from vmtools_next.core.mcc_process_manager import MccProcessManager
 from vmtools_next.core.mineflayer_process_manager import MineflayerProcessManager
+from vmtools_next.core.rust_afk_process_manager import RustAfkProcessManager
 from vmtools_next.plugins.base import PluginContext
 from vmtools_next.plugins.manager import PluginManager
 from vmtools_next.infra.monitor import MonitorCollector
@@ -74,6 +85,7 @@ _monitor: MonitorCollector = None
 _alert_engine: AlertEngine = None
 _mcc_process_manager: MccProcessManager = None
 _mineflayer_process_manager: MineflayerProcessManager = None
+_rust_afk_process_manager: RustAfkProcessManager = None
 _bluemap_monitor: "BlueMapMonitor" = None
 _scan_queue_manager: "ScanQueueManager" = None
 
@@ -130,8 +142,8 @@ def get_pool() -> MccSessionPool | MineflayerSessionPool:
 
 
 def get_pool_for_engine(engine: str) -> MccSessionPool | MineflayerSessionPool | None:
-    """Return the session pool matching the given bot engine ('mcc' | 'mineflayer')."""
-    if engine == "mineflayer":
+    """Return the session pool matching the given bot engine ('mcc' | 'mineflayer' | 'rust_afk')."""
+    if engine in ("mineflayer", "rust_afk"):
         return _mineflayer_pool if _mineflayer_pool is not None else _pool
     if engine == "mcc":
         return _mcc_pool if _mcc_pool is not None else _pool
@@ -187,6 +199,10 @@ def get_mineflayer_process_manager() -> MineflayerProcessManager:
     return _mineflayer_process_manager
 
 
+def get_rust_afk_process_manager() -> RustAfkProcessManager:
+    return _rust_afk_process_manager
+
+
 def get_bluemap_monitor() -> "BlueMapMonitor":
     return _bluemap_monitor
 
@@ -199,7 +215,7 @@ def get_scan_queue_manager() -> "ScanQueueManager":
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup & shutdown lifecycle."""
-    global _pool, _task_engine, _plugin_manager, _monitor, _alert_engine, _mcc_process_manager, _mineflayer_process_manager, _bluemap_monitor, _mcc_pool, _mineflayer_pool, _mcc_task_engine, _mineflayer_task_engine
+    global _pool, _task_engine, _plugin_manager, _monitor, _alert_engine, _mcc_process_manager, _mineflayer_process_manager, _rust_afk_process_manager, _bluemap_monitor, _mcc_pool, _mineflayer_pool, _mcc_task_engine, _mineflayer_task_engine
     config = get_config()
 
     # 1. Logging
@@ -247,6 +263,9 @@ async def lifespan(app: FastAPI):
     _mineflayer_process_manager = MineflayerProcessManager()
     await _mineflayer_process_manager.start()  # 恢复 desired_state=running 的 MF 实例
     logger.info("Mineflayer Process Manager started")
+    _rust_afk_process_manager = RustAfkProcessManager()
+    await _rust_afk_process_manager.start()  # 恢复 desired_state=running 的 Rust AFK 实例
+    logger.info("Rust AFK Process Manager started")
 
     # 4. Task Engine — one per engine; each TaskEngine's pool is fixed at
     #    construction, so it can only ever see clients of one engine.
@@ -317,9 +336,11 @@ async def lifespan(app: FastAPI):
 
     # 7.6 任务调度器（地图画自动排队执行，2026-08-12 实施计划阶段 2）
     from vmtools_next.core.task_scheduler import TaskScheduler, set_task_scheduler, get_task_scheduler
+    _dq_cfg = bool(getattr(config.mineflayer, "dispatch_queue_enabled", False))
     set_task_scheduler(TaskScheduler(
         max_concurrent_build=getattr(config.mineflayer, "task_max_concurrent_build", 1),
         poll_interval=getattr(config.mineflayer, "task_poll_interval", 2.0),
+        dispatch_queue_enabled=True if _dq_cfg else None,
     ))
     await get_task_scheduler().start()
     logger.info("Task Scheduler started")
@@ -384,6 +405,8 @@ async def lifespan(app: FastAPI):
         await _mcc_process_manager.stop()
     if _mineflayer_process_manager:
         await _mineflayer_process_manager.stop_all()
+    if _rust_afk_process_manager:
+        await _rust_afk_process_manager.stop_all()
     if _scan_queue_manager:
         await _scan_queue_manager.stop()
     from vmtools_next.core.warehouse_auto_rescan import get_warehouse_auto_rescan_scheduler
@@ -475,9 +498,13 @@ async def _mcp_reconcile_loop(interval: float = 30.0):
                         continue
                     logger.info("MCP reconcile: connecting running instance {} bot={} engine={}",
                                 instance_id[:8], bot_id, engine)
-                    if engine == "mineflayer":
-                        from vmtools_next.main import get_mineflayer_process_manager
-                        mgr = get_mineflayer_process_manager()
+                    if engine in ("mineflayer", "rust_afk"):
+                        if engine == "mineflayer":
+                            from vmtools_next.main import get_mineflayer_process_manager
+                            mgr = get_mineflayer_process_manager()
+                        else:
+                            from vmtools_next.main import get_rust_afk_process_manager
+                            mgr = get_rust_afk_process_manager()
                         ws_port = mgr.get_ws_port(instance_id) if mgr else None
                         if ws_port:
                             await pool.connect_bot(bot_id, port=ws_port)
@@ -609,6 +636,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(admin_users_router)
+    app.include_router(admin_organizations_router)
     app.include_router(warehouse_router)
     app.include_router(materials_router)
     app.include_router(mcc_bot_router)
@@ -625,6 +653,7 @@ def create_app() -> FastAPI:
     app.include_router(lixiangxiang_router)
     app.include_router(tasks_router)
     app.include_router(access_router)
+    app.include_router(app_router)
     # 调度中心（服务器维护状态机 / Bot 状态 / 队列 / AFK）
     app.include_router(dispatch_router)
     # 打印机控制面（依赖 printer 插件已加载）
@@ -643,6 +672,14 @@ def create_app() -> FastAPI:
     if getattr(getattr(config, "ping", None), "enabled", True):
         app.include_router(ping_router)
         app.include_router(container_debug_router)
+    # 合作房间（R3）：独立「标记区」页面后端（token 鉴权，不依赖 ping 开关）
+    if getattr(getattr(config, "coop_room", None), "enabled", True):
+        app.include_router(coop_room_router)
+    # Mod 设置多设备同步（R10）
+    app.include_router(mod_settings_router)
+    # 综合物资中心（ACE-C）
+    app.include_router(material_center_router)
+    app.include_router(app_update_router)
 
     # Static files (Web UI — will be populated in phase 6)
     static_dir = BASE_DIR.parent.parent / "static"

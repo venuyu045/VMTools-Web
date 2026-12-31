@@ -498,7 +498,9 @@ class MangoApiCase(unittest.TestCase):
             "items": [{"slot": "cape", "cosmeticId": CID_PAID, "scale": 1.0}],
         })
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(resp.json()["warnings"], [])
+        # v1.2 起：未绑定账号写付费时装虽然仍兼容放行，但必须带明确 warning
+        # （防「未绑定者白嫖/误穿付费时装」无感知）
+        self.assertEqual([w["code"] for w in resp.json()["warnings"]], ["unbound_paid_skipped"])
         self.assertEqual(len(self.rows(FashionLoadoutModel)), 1)
 
     # ── 管理端 ──────────────────────────────────────────────────────────

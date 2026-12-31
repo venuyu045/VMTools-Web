@@ -50,9 +50,9 @@ const instanceId = computed(() => String(route.params.id || ''))
 const instance = computed(() => store.instances.find(item => item.instance_id === instanceId.value) || null)
 const isBusy = computed(() => instance.value ? !!store.actionLoading[instance.value.instance_id] : false)
 const instanceLabel = computed(() => instance.value ? `${instance.value.display_name || instance.value.slug}` : instanceId.value)
-/** MF 实例返回 MF 管理列表，MCC 实例返回 MCC 管理列表（不再硬编码 /mcc-instances） */
-const isMineflayer = computed(() => instance.value?.bot_engine === 'mineflayer')
-const engineLabel = computed(() => (isMineflayer.value ? 'MF' : 'MCC'))
+/** MF/Rust 实例返回 MF 管理列表，MCC 实例返回 MCC 管理列表（不再硬编码 /mcc-instances） */
+const isMineflayer = computed(() => ['mineflayer', 'rust_afk'].includes(instance.value?.bot_engine || ''))
+const engineLabel = computed(() => (instance.value?.bot_engine === 'rust_afk' ? 'RUST' : (isMineflayer.value ? 'MF' : 'MCC')))
 const backPath = computed(() => (isMineflayer.value ? '/mf-instances' : '/mcc-instances'))
 const serverLabel = computed(() => {
   if (!instance.value?.mc_server_host) return '--'

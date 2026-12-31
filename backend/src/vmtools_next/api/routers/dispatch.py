@@ -61,6 +61,10 @@ class QueueUpdate(BaseModel):
     bot_id: Optional[str] = None
 
 
+class QueueReorderBody(BaseModel):
+    queue_ids: list[int]
+
+
 class BotStatusBody(BaseModel):
     model_config = ConfigDict(extra="allow")
     connected: Optional[bool] = None
@@ -114,10 +118,89 @@ def _engine_map(db: Session, bot_ids) -> dict[str, str]:
         return {bid: "mineflayer" for bid in bot_ids}
 
 
+def _resolve_queue_names_map(db: Session, rows) -> dict[tuple[str, str], str]:
+    """批量解析队列项展示名（支持 map_art / scan / logistics）。"""
+    name_map: dict[tuple[str, str], str] = {}
+    map_task_ids = {r.task_id for r in rows if r.task_type == "map_art" and r.task_id}
+    scan_ids = {r.task_id for r in rows if r.task_type == "scan" and r.task_id}
+    logistics_ids = {r.task_id for r in rows if r.task_type == "logistics" and r.task_id}
+
+    if map_task_ids:
+        try:
+            from vmtools_next.data.models.build_map_art import MapArtTask
+            for tid, tname in db.query(MapArtTask.task_id, MapArtTask.name).filter(
+                    MapArtTask.task_id.in_(map_task_ids)).all():
+                if tid and tname:
+                    name_map[("map_art", tid)] = tname
+        except Exception:
+            pass
+
+    if scan_ids:
+        try:
+            from vmtools_next.data.models.warehouse import ScanQueueModel, WarehouseModel
+            wh_rows = db.query(WarehouseModel.warehouse_id, WarehouseModel.name).filter(
+                WarehouseModel.warehouse_id.in_(scan_ids)).all()
+            wh_names = {wid: wname for wid, wname in wh_rows if wid and wname}
+            for wid, wname in wh_names.items():
+                name_map[("scan", wid)] = wname
+            # 兼容 task_id 存的是 ScanQueueModel.queue_id 的情况
+            missing = scan_ids - set(wh_names.keys())
+            if missing:
+                q_rows = db.query(ScanQueueModel.queue_id, ScanQueueModel.warehouse_id).filter(
+                    ScanQueueModel.queue_id.in_(missing)).all()
+                extra_wh_ids = {wr[1] for wr in q_rows if wr[1]}
+                extra_names = {}
+                if extra_wh_ids:
+                    for wid, wname in db.query(WarehouseModel.warehouse_id, WarehouseModel.name).filter(
+                            WarehouseModel.warehouse_id.in_(extra_wh_ids)).all():
+                        if wid and wname:
+                            extra_names[wid] = wname
+                for qid, wid in q_rows:
+                    if qid and wid in extra_names:
+                        name_map[("scan", qid)] = extra_names[wid]
+        except Exception:
+            pass
+
+    if logistics_ids:
+        try:
+            from vmtools_next.data.models.logistics import (
+                LogisticsTaskRunModel,
+                LogisticsTaskTemplateModel,
+            )
+            tpl_rows = db.query(
+                LogisticsTaskTemplateModel.template_id,
+                LogisticsTaskTemplateModel.name,
+            ).filter(LogisticsTaskTemplateModel.template_id.in_(logistics_ids)).all()
+            tpl_names = {tid: tname for tid, tname in tpl_rows if tid and tname}
+            for tid, tname in tpl_names.items():
+                name_map[("logistics", tid)] = tname
+            missing = logistics_ids - set(tpl_names.keys())
+            if missing:
+                r_rows = db.query(
+                    LogisticsTaskRunModel.run_id,
+                    LogisticsTaskRunModel.template_id,
+                ).filter(LogisticsTaskRunModel.run_id.in_(missing)).all()
+                extra_tpl_ids = {rr[1] for rr in r_rows if rr[1]}
+                extra_names = {}
+                if extra_tpl_ids:
+                    for tid, tname in db.query(
+                        LogisticsTaskTemplateModel.template_id,
+                        LogisticsTaskTemplateModel.name,
+                    ).filter(LogisticsTaskTemplateModel.template_id.in_(extra_tpl_ids)).all():
+                        if tid and tname:
+                            extra_names[tid] = tname
+                for rid, tid in r_rows:
+                    if rid and tid in extra_names:
+                        name_map[("logistics", rid)] = extra_names[tid]
+        except Exception:
+            pass
+
+    return name_map
+
+
 def _queue_items_by_bot(db: Session, bot_ids) -> dict[str, list[dict]]:
     """批量取每个 bot 的队列项（含 task name）。"""
     from vmtools_next.data.models.dispatch import DispatchTaskQueue
-    from vmtools_next.data.models.build_map_art import MapArtTask
 
     out: dict[str, list[dict]] = {bid: [] for bid in bot_ids}
     if not bot_ids:
@@ -125,19 +208,13 @@ def _queue_items_by_bot(db: Session, bot_ids) -> dict[str, list[dict]]:
     rows = db.query(DispatchTaskQueue).filter(
         DispatchTaskQueue.bot_id.in_(list(bot_ids)),
     ).order_by(DispatchTaskQueue.seq.asc(), DispatchTaskQueue.id.asc()).all()
-    # 名称批量解析（map_art）
-    map_task_ids = {r.task_id for r in rows if r.task_type == "map_art" and r.task_id}
-    name_map: dict[str, str] = {}
-    if map_task_ids:
-        for t in db.query(MapArtTask.task_id, MapArtTask.name).filter(
-                MapArtTask.task_id.in_(map_task_ids)).all():
-            name_map[t[0]] = t[1] or t[0]
+    name_map = _resolve_queue_names_map(db, rows)
     for r in rows:
         out.setdefault(r.bot_id, []).append({
             "id": r.id,
             "task_type": r.task_type,
             "task_id": r.task_id,
-            "name": name_map.get(r.task_id, r.task_id),
+            "name": name_map.get((r.task_type, r.task_id), r.task_id),
             "priority": int(r.priority or 0),
             "seq": int(r.seq or 0),
             "status": r.status,
@@ -157,13 +234,14 @@ def list_dispatch_bots(db: Session = Depends(get_db), user=Depends(require_admin
 
     result = []
     seen = set()
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     for b in bots:
         if not b.bot_id:
             continue
         engine = engine_map.get(b.bot_id, "mineflayer")
         snap = snap_map.get(b.bot_id)
-        # 只展示 mineflayer 引擎的 bot，或已有状态快照的 bot（避免 MCC bot 混入调度中心）
-        if engine != "mineflayer" and snap is None:
+        # 展示 mineflayer / rust_afk 全功能引擎 bot，或已有状态快照的 bot（避免纯 MCC 混入）
+        if not is_full_feature_engine(engine) and snap is None:
             continue
         seen.add(b.bot_id)
         status = _snapshot_to_status(snap)
@@ -254,17 +332,8 @@ async def post_bot_status(bot_id: str, data: BotStatusBody,
 # ──────────────────────────────────────────────
 
 def _queue_to_dict(db: Session, row) -> dict:
-    name = row.task_id
-    if row.task_type == "map_art" and row.task_id:
-        try:
-            from vmtools_next.data.models.build_map_art import MapArtTask
-
-            t = db.query(MapArtTask.name).filter(
-                MapArtTask.task_id == row.task_id).first()
-            if t and t[0]:
-                name = t[0]
-        except Exception:
-            pass
+    name_map = _resolve_queue_names_map(db, [row])
+    name = name_map.get((row.task_type, row.task_id), row.task_id)
     return {
         "id": row.id,
         "bot_id": row.bot_id,
@@ -338,6 +407,38 @@ async def update_queue(queue_id: int, data: QueueUpdate, db: Session = Depends(g
     db.commit()
     await _trigger_scheduler()
     return {"ok": True}
+
+
+@router.put("/bots/{bot_id}/queue/reorder")
+async def reorder_bot_queue(bot_id: str, data: QueueReorderBody, db: Session = Depends(get_db),
+                            user=Depends(require_admin)):
+    """单事务原子重排指定 Bot 的任务队列顺序（避免并发 PUT 交换 seq 冲突）。"""
+    from vmtools_next.data.models.dispatch import DispatchTaskQueue
+
+    rows = db.query(DispatchTaskQueue).filter(
+        DispatchTaskQueue.bot_id == bot_id,
+    ).order_by(DispatchTaskQueue.seq.asc(), DispatchTaskQueue.id.asc()).all()
+    row_by_id = {r.id: r for r in rows}
+    ordered = [int(qid) for qid in (data.queue_ids or []) if int(qid) in row_by_id]
+    # 保留未出现在请求列表中的尾部项（防止并发新增项被遗漏）
+    seen = set(ordered)
+    for r in rows:
+        if r.id not in seen:
+            ordered.append(r.id)
+    for idx, qid in enumerate(ordered):
+        row_by_id[qid].seq = idx
+    db.commit()
+    await _trigger_scheduler()
+    try:
+        from vmtools_next.data.db import sio
+        from vmtools_next.core.dispatch_contract import SocketEvent
+
+        await sio.emit(SocketEvent.DISPATCH_QUEUE_UPDATE,
+                       {"bot_id": bot_id,
+                        "queue": _queue_items_by_bot(db, [bot_id]).get(bot_id, [])})
+    except Exception:
+        pass
+    return {"ok": True, "queue": _queue_items_by_bot(db, [bot_id]).get(bot_id, [])}
 
 
 @router.delete("/queue/{queue_id}")

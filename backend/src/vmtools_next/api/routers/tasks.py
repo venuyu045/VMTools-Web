@@ -47,6 +47,13 @@ class ScheduledTaskCreate(BaseModel):
 class ScheduledTaskUpdate(BaseModel):
     enabled: Optional[bool] = None
     name: Optional[str] = None
+    task_type: Optional[str] = None
+    target_id: Optional[str] = None
+    bot_ids: Optional[list[str]] = None
+    schedule_kind: Optional[str] = None
+    run_at: Optional[str] = None
+    schedule_time: Optional[str] = None
+    schedule_weekday: Optional[int] = None
     auto_manage: Optional[bool] = None
 
 
@@ -95,6 +102,17 @@ _SCAN_STATUS_LABEL = {
     "paused": "已暂停",
     "completed": "已完成",
     "failed": "失败",
+    "cancelled": "已取消",
+}
+
+_PROJECTION_STATUS_LABEL = {
+    "draft": "草稿",
+    "pending": "排队中",
+    "running": "运行中",
+    "paused": "已暂停",
+    "completed": "已完成",
+    "failed": "失败",
+    "stopped": "已停止",
     "cancelled": "已取消",
 }
 
@@ -173,9 +191,10 @@ def _resolve_engines_bulk(db: Session, bot_ids) -> dict[str, str]:
             if bot_id and engine and bot_id not in found:
                 found[bot_id] = engine
 
+    from vmtools_next.core.bot_engine import ALL_BOT_ENGINES
     mf_cfg = get_config().mineflayer
     default_engine = getattr(mf_cfg, "default_engine", "mcc") or "mcc"
-    if default_engine not in ("mcc", "mineflayer"):
+    if default_engine not in ALL_BOT_ENGINES:
         default_engine = "mcc"
     return {bid: found.get(bid, default_engine) for bid in ids}
 
@@ -269,6 +288,26 @@ def _batch_current_tasks(db: Session) -> dict[str, dict]:
                 "type": "mapart", "name": f"地图画·{task.name}",
                 "status": "running", "progress": progress,
             }
+
+    # 2.5) 投影建造 2.0（仅 running/paused，优先级高于仓库扫描）
+    try:
+        from vmtools_next.data.models.projection_build import ProjectionBuildTask
+        proj_tasks = db.query(ProjectionBuildTask).filter(
+            ProjectionBuildTask.status.in_(["running", "paused"]),
+        ).order_by(ProjectionBuildTask.updated_at.desc()).all()
+        for pt in proj_tasks:
+            if pt.bot_id and pt.bot_id not in task_by_bot:
+                pct = None
+                if pt.total_blocks:
+                    pct = round((pt.placed_blocks or 0) / pt.total_blocks * 100, 1)
+                task_by_bot[pt.bot_id] = {
+                    "type": "projection",
+                    "name": f"投影·{pt.name}",
+                    "status": pt.status,
+                    "progress": pct,
+                }
+    except Exception:
+        pass
 
     # 3) 仓库扫描
     scans = db.query(ScanQueueModel).filter(
@@ -364,9 +403,75 @@ def tasks_overview(
                 WarehouseModel.warehouse_id.in_(wh_ids)).all():
             wh_name_map[w.warehouse_id] = w.name or w.warehouse_id
 
+    # 投影建造 2.0 任务（2026-12-24 补：此前任务中心漏掉投影建造与自动交易）
+    proj_tasks = []
+    try:
+        from vmtools_next.data.models.projection_build import ProjectionBuildTask
+        proj_tasks = db.query(ProjectionBuildTask).order_by(
+            ProjectionBuildTask.created_at.desc()
+        ).limit(100).all()
+    except Exception as e:
+        logger.debug("overview projection_build query failed: {}", e)
+        proj_tasks = []
+
     tasks: list[dict] = []
     for t in map_art_tasks:
         tasks.append(_map_art_to_task(t, assignments_by_task.get(t.task_id, [])))
+    for pt in proj_tasks:
+        bid = str(pt.bot_id or "").strip()
+        tasks.append({
+            "type": "projection",
+            "id": pt.task_id,
+            "name": pt.name or "未命名投影建造",
+            "status": pt.status,
+            "status_label": _PROJECTION_STATUS_LABEL.get(pt.status, pt.status),
+            "progress": {
+                "placed": pt.placed_blocks or 0,
+                "total": pt.total_blocks or 0,
+            },
+            "bots": [{"bot_id": bid, "bot_name": bid, "state": pt.status}] if bid else [],
+            "engine": "mineflayer",
+            "detail_url": "/projection-build",
+            "pause_reason": None,
+            "error_message": pt.error_message or None,
+            "created_at": _iso(pt.created_at),
+            "started_at": _iso(pt.started_at),
+            "finished_at": _iso(pt.completed_at),
+            "duration_seconds": _duration_seconds(pt.started_at, pt.completed_at),
+        })
+    # 内存中运行中的村民自动交易（villager_trade）
+    try:
+        from vmtools_next.api.routers.app import _get_villager_trade_plugin
+        vt_plugin = _get_villager_trade_plugin()
+        vt_tasks = getattr(vt_plugin, "_tasks", None) if vt_plugin is not None else None
+        if isinstance(vt_tasks, dict):
+            vt_bought = getattr(vt_plugin, "_total_bought", None) or {}
+            vt_dropped = getattr(vt_plugin, "_total_dropped", None) or {}
+            for bid, t_obj in list(vt_tasks.items()):
+                if t_obj is None or t_obj.done() or not bid:
+                    continue
+                bought = int(vt_bought.get(bid) or 0) if isinstance(vt_bought, dict) else 0
+                dropped = int(vt_dropped.get(bid) or 0) if isinstance(vt_dropped, dict) else 0
+                tasks.append({
+                    "type": "auto_trade",
+                    "id": str(bid),
+                    "name": f"自动交易·{bid}",
+                    "status": "running",
+                    "status_label": "交易中",
+                    "progress": {"percent": 0},
+                    "bots": [{"bot_id": str(bid), "bot_name": str(bid), "state": "running"}],
+                    "engine": "mineflayer",
+                    "detail_url": "/auto-trade",
+                    "pause_reason": None,
+                    "total_bought": bought,
+                    "total_dropped": dropped,
+                    "created_at": None,
+                    "started_at": None,
+                    "finished_at": None,
+                    "duration_seconds": None,
+                })
+    except Exception as e:
+        logger.debug("overview auto_trade query failed: {}", e)
     # 性能（2026-12-06 审查修复）：物流任务的引擎此前逐条 ``_resolve_engine_safe``
     # 查询 DB（每次一条 SQL）→ 100 条 run 即 100 次。改为一次性批量解析。
     logistics_engine_map = _resolve_engines_bulk(db, [r.bot_id for r in logistics_runs])
@@ -417,9 +522,10 @@ def tasks_overview(
         if tk["status"] == "running":
             for b in tk["bots"]:
                 running_bot_ids.add(b["bot_id"])
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     for b in bots:
         engine = bot_engine_map.get(b.bot_id, "unknown")
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             continue
         manual = manual_map.get(b.bot_id)
         bot_list.append({
@@ -516,11 +622,12 @@ def list_manual_work(
 
     task_by_bot = _batch_current_tasks(db)
 
+    from vmtools_next.core.bot_engine import is_full_feature_engine
     result = []
     for b in bots:
         inst = inst_by_bot.get(b.bot_id)
         engine = (getattr(inst, "bot_engine", None) or "mcc") if inst else "mcc"
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             continue
         sys_task = task_by_bot.get(b.bot_id)
         manual = (
@@ -530,6 +637,7 @@ def list_manual_work(
         result.append({
             "bot_id": b.bot_id,
             "name": b.name or b.bot_id,
+            "engine": engine,
             "status": b.status,  # online/offline/connecting/error
             "manual": manual,
             "system_task": sys_task,
@@ -621,6 +729,58 @@ def list_scheduled_tasks(
     return {"tasks": [_scheduled_to_dict(t) for t in rows]}
 
 
+def _validate_schedule_params(
+    name: str,
+    task_type: str,
+    target_id: str,
+    bot_ids: list[str],
+    schedule_kind: str,
+    run_at_raw: Optional[str],
+    schedule_time: str,
+    schedule_weekday: int,
+):
+    """校验并规范化定时任务参数（create / update 共用）。"""
+    from datetime import datetime as _dt
+
+    n = (name or "").strip()
+    if not n:
+        raise HTTPException(status_code=400, detail="任务名称不能为空")
+    if task_type not in ("scan", "logistics", "map_art"):
+        raise HTTPException(status_code=400, detail="不支持的任务类型")
+    tid = (target_id or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="请选择任务目标")
+    clean_bots = [str(b).strip() for b in (bot_ids or []) if str(b).strip()]
+    if not clean_bots:
+        raise HTTPException(status_code=400, detail="请至少选择一个 bot")
+    if schedule_kind not in ("once", "daily", "weekly"):
+        raise HTTPException(status_code=400, detail="不支持的调度方式")
+
+    parsed_run_at = None
+    clean_time = (schedule_time or "").strip()
+    clean_weekday = int(schedule_weekday or 0)
+    if schedule_kind == "once":
+        if not run_at_raw:
+            raise HTTPException(status_code=400, detail="一次性任务必须指定执行时间")
+        try:
+            parsed_run_at = _dt.fromisoformat(str(run_at_raw).strip().replace("Z", "+00:00"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="执行时间格式不正确") from e
+        clean_time = ""
+    else:
+        if len(clean_time) != 5 or clean_time[2] != ":":
+            raise HTTPException(status_code=400, detail="请选择执行时间（HH:MM）")
+        try:
+            hh, mm = clean_time.split(":")
+            if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+                raise ValueError
+        except Exception as e:
+            raise HTTPException(status_code=400, detail="执行时间格式不正确") from e
+        if schedule_kind == "weekly" and not (0 <= clean_weekday <= 6):
+            raise HTTPException(status_code=400, detail="星期取值 0~6（周一到周日）")
+    return n, tid, clean_bots, parsed_run_at, clean_time, clean_weekday
+
+
 @router.post("/scheduled")
 def create_scheduled_task(
     data: ScheduledTaskCreate,
@@ -629,50 +789,29 @@ def create_scheduled_task(
 ):
     """创建定时任务。校验调度参数合法性。"""
     from vmtools_next.data.models.scheduled_task import ScheduledTaskModel
-    from datetime import datetime as _dt
 
-    name = (data.name or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="任务名称不能为空")
-    if data.task_type not in ("scan", "logistics", "map_art"):
-        raise HTTPException(status_code=400, detail="不支持的任务类型")
-    if not data.bot_ids:
-        raise HTTPException(status_code=400, detail="请至少选择一个 bot")
-    if data.schedule_kind not in ("once", "daily", "weekly"):
-        raise HTTPException(status_code=400, detail="不支持的调度方式")
+    name, target_id, bot_ids, run_at, schedule_time, schedule_weekday = _validate_schedule_params(
+        data.name,
+        data.task_type,
+        data.target_id,
+        data.bot_ids,
+        data.schedule_kind,
+        data.run_at,
+        data.schedule_time,
+        data.schedule_weekday,
+    )
 
-    run_at = None
-    if data.schedule_kind == "once":
-        if not data.run_at:
-            raise HTTPException(status_code=400, detail="一次性任务必须指定执行时间")
-        try:
-            run_at = _dt.fromisoformat(data.run_at.replace("Z", "+00:00"))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail="执行时间格式不正确") from e
-    else:
-        if not data.schedule_time or len(data.schedule_time) != 5 or data.schedule_time[2] != ":":
-            raise HTTPException(status_code=400, detail="请选择执行时间（HH:MM）")
-        try:
-            hh, mm = data.schedule_time.split(":")
-            int(hh), int(mm)
-            if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
-                raise ValueError
-        except Exception as e:
-            raise HTTPException(status_code=400, detail="执行时间格式不正确") from e
-        if data.schedule_kind == "weekly" and not (0 <= data.schedule_weekday <= 6):
-            raise HTTPException(status_code=400, detail="星期取值 0~6（周一到周日）")
-
-    target_name = _resolve_target_name(db, data.task_type, data.target_id)
+    target_name = _resolve_target_name(db, data.task_type, target_id)
     task = ScheduledTaskModel(
         name=name,
         task_type=data.task_type,
-        target_id=data.target_id,
+        target_id=target_id,
         target_name=target_name,
-        bot_ids=_json.dumps(data.bot_ids, ensure_ascii=False),
+        bot_ids=_json.dumps(bot_ids, ensure_ascii=False),
         schedule_kind=data.schedule_kind,
         run_at=run_at,
-        schedule_time=data.schedule_time,
-        schedule_weekday=data.schedule_weekday,
+        schedule_time=schedule_time,
+        schedule_weekday=schedule_weekday,
         enabled=True,
         auto_manage=data.auto_manage,
     )
@@ -690,18 +829,54 @@ def update_scheduled_task(
     db: Session = Depends(get_db),
     user=Depends(require_admin),
 ):
-    """启用/停用或改名定时任务。"""
+    """启用/停用、改名或完整编辑定时任务（类型/目标/Bot/调度时间/自动上下线）。"""
     from vmtools_next.data.models.scheduled_task import ScheduledTaskModel
     t = db.query(ScheduledTaskModel).filter(ScheduledTaskModel.id == task_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="定时任务不存在")
-    if data.enabled is not None:
-        t.enabled = data.enabled
-    if data.name is not None:
+
+    # 判断是否包含结构性字段编辑；仅改 enabled/auto_manage/name 时保留局部快速更新语义
+    has_struct_edit = any(
+        getattr(data, f) is not None
+        for f in ("task_type", "target_id", "bot_ids", "schedule_kind", "run_at", "schedule_time", "schedule_weekday")
+    )
+    if has_struct_edit:
+        merged_name = data.name if data.name is not None else t.name
+        merged_type = data.task_type if data.task_type is not None else t.task_type
+        merged_target = data.target_id if data.target_id is not None else t.target_id
+        merged_bots = data.bot_ids if data.bot_ids is not None else _json.loads(t.bot_ids or "[]")
+        merged_kind = data.schedule_kind if data.schedule_kind is not None else t.schedule_kind
+        merged_run_at = data.run_at if data.run_at is not None else (_iso(t.run_at) if merged_kind == "once" else None)
+        merged_time = data.schedule_time if data.schedule_time is not None else (t.schedule_time or "")
+        merged_weekday = data.schedule_weekday if data.schedule_weekday is not None else (t.schedule_weekday or 0)
+
+        name, target_id, bot_ids, run_at, schedule_time, schedule_weekday = _validate_schedule_params(
+            merged_name,
+            merged_type,
+            merged_target,
+            merged_bots,
+            merged_kind,
+            merged_run_at,
+            merged_time,
+            merged_weekday,
+        )
+        t.name = name
+        t.task_type = merged_type
+        t.target_id = target_id
+        t.target_name = _resolve_target_name(db, merged_type, target_id)
+        t.bot_ids = _json.dumps(bot_ids, ensure_ascii=False)
+        t.schedule_kind = merged_kind
+        t.run_at = run_at
+        t.schedule_time = schedule_time
+        t.schedule_weekday = schedule_weekday
+    elif data.name is not None:
         n = data.name.strip()
         if not n:
             raise HTTPException(status_code=400, detail="任务名称不能为空")
         t.name = n
+
+    if data.enabled is not None:
+        t.enabled = data.enabled
     if data.auto_manage is not None:
         t.auto_manage = data.auto_manage
     db.commit()

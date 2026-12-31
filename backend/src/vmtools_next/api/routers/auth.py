@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from vmtools_next.api.deps import get_db, get_current_user
 from vmtools_next.config import get_config
-from vmtools_next.data.models.auth import UserModel
+from vmtools_next.data.models.auth import OrganizationModel, UserModel
 from vmtools_next.infra.logging import get_logger
 
 logger = get_logger("auth")
@@ -56,6 +56,16 @@ def _reset_login_rate_limit(key: str) -> None:
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+@router.get("/organizations")
+def list_public_organizations(db: Session = Depends(get_db)):
+    """公开轻量组织列表（注册页「绑定现有组织」下拉用）。
+
+    只返回 id 与 name，绝不暴露 description / 成员列表等内部信息。
+    """
+    orgs = db.query(OrganizationModel).order_by(OrganizationModel.name.asc()).all()
+    return [{"id": o.id, "name": o.name} for o in orgs]
+
+
 class LoginRequest(BaseModel):
     game_id: str
     password: str
@@ -73,6 +83,9 @@ class RegisterRequest(BaseModel):
     password: str
     display_name: str = ""
     qq_ticket: str = ""  # QQ 互联认证后签发的一次性 ticket（注册必须携带）
+    # R6：可选「绑定现有组织」——只写入 requested_organization_id（待管理员审核），
+    # 绝不直接写入 organization_id（防越权）。
+    organization_id: str | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -178,6 +191,13 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
     if db.query(UserModel).filter(UserModel.qq_openid == openid).first():
         raise HTTPException(400, "该 QQ 已注册过账号（一个 QQ 只能注册一个账号）")
 
+    # 2.5) R6：可选「绑定现有组织」——校验存在性，只记录申请（requested_organization_id）。
+    #      严禁直接写入 organization_id：必须等 site_admin 在成员管理里显式 org_action=approve。
+    requested_org_id = (data.organization_id or "").strip()
+    if requested_org_id:
+        if not db.query(OrganizationModel).filter(OrganizationModel.id == requested_org_id).first():
+            raise HTTPException(400, "所选组织不存在")
+
     # 3) 创建账号：approved + user（game_id 存 strip 后的规范值）
     password_hash = bcrypt.hashpw(data.password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
     user = UserModel(
@@ -190,11 +210,17 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
         approved_at=datetime.now(timezone.utc),
         qq_openid=openid,
         qq_nickname=qq_info.get("nickname") or "",
+        requested_organization_id=requested_org_id or None,
     )
     db.add(user)
     db.commit()
 
-    return {"status": "approved", "message": "注册成功", "token": _make_token(user)}
+    return {
+        "status": "approved",
+        "message": "注册成功",
+        "token": _make_token(user),
+        "requested_organization_id": user.requested_organization_id,
+    }
 
 
 @router.get("/qq/login")

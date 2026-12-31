@@ -11,6 +11,10 @@
           <el-radio-button label="approved">已批准</el-radio-button>
           <el-radio-button label="rejected">已拒绝</el-radio-button>
           <el-radio-button label="banned">已封禁</el-radio-button>
+          <el-radio-button label="org_pending">
+            待审组织
+            <span v-if="orgPendingCount > 0" class="pending-count">{{ orgPendingCount }}</span>
+          </el-radio-button>
         </el-radio-group>
         <el-button size="small" class="refresh-btn" @click="loadUsers">刷新</el-button>
       </div>
@@ -24,6 +28,17 @@
       >
         <el-table-column label="Game ID" prop="game_id" min-width="120" />
         <el-table-column label="显示名" prop="display_name" min-width="120" />
+        <el-table-column label="组织 / 申请组织" min-width="210">
+          <template #default="{ row }">
+            <div v-if="row.organization_id" class="org-assigned">
+              已归属：{{ row.organization_name || row.organization_id }}
+            </div>
+            <div v-else class="org-none mono">未归属组织</div>
+            <div v-if="row.requested_organization_id" class="org-requested">
+              申请加入：{{ row.requested_organization_name || row.requested_organization_id }}（待审）
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column label="角色" min-width="120">
           <template #default="{ row }">
             <el-select
@@ -49,7 +64,7 @@
             <span class="mono time-text">{{ formatTime(row.last_seen_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="390" fixed="right">
           <template #default="{ row }">
             <template v-if="row.status === 'pending'">
               <el-button size="small" type="success" plain @click="setStatus(row, 'approved')">通过</el-button>
@@ -58,6 +73,10 @@
             <template v-else>
               <el-button size="small" @click="setStatus(row, 'approved')" :disabled="row.status === 'approved'">启用</el-button>
               <el-button size="small" type="warning" plain @click="setStatus(row, 'banned')" :disabled="row.status === 'banned'">封禁</el-button>
+            </template>
+            <template v-if="row.requested_organization_id">
+              <el-button size="small" type="success" plain @click="handleOrgAction(row, 'approve')">通过组织</el-button>
+              <el-button size="small" type="danger" plain @click="handleOrgAction(row, 'reject')">拒绝组织</el-button>
             </template>
             <el-button size="small" type="primary" plain @click="openEdit(row)">编辑</el-button>
           </template>
@@ -89,6 +108,14 @@
               <el-option label="已封禁" value="banned" />
             </el-select>
           </el-form-item>
+          <el-form-item label="所属组织">
+            <el-select v-model="editForm.organization_id" placeholder="未归属" clearable filterable style="width: 100%">
+              <el-option v-for="org in organizations" :key="org.id" :label="org.name" :value="org.id" />
+            </el-select>
+            <div v-if="editRow.requested_organization_id" class="pending-request">
+              当前待审申请：申请加入「{{ editRow.requested_organization_name || editRow.requested_organization_id }}」（待审）
+            </div>
+          </el-form-item>
           <el-form-item label="注册时间">
             <span class="mono time-text">{{ formatTime(editRow.created_at) }}</span>
           </el-form-item>
@@ -109,18 +136,21 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { membersApi, type MemberUser } from '@/api/members'
+import { membersApi, type MemberUser, type MemberUpdatePayload } from '@/api/members'
+import { authApi, type OrganizationOption } from '@/api/auth'
 import { parseApiDate } from '@/utils/time'
 
 const loading = ref(false)
 const users = ref<MemberUser[]>([])
 const statusFilter = ref('')
+const orgPendingCount = ref(0)
+const organizations = ref<OrganizationOption[]>([])
 
 // ── 编辑成员弹窗 ──
 const editOpen = ref(false)
 const editSaving = ref(false)
 const editRow = ref<MemberUser | null>(null)
-const editForm = reactive({ role: 'user', status: 'approved' })
+const editForm = reactive({ role: 'user', status: 'approved', organization_id: '' })
 
 const STATUS_LABELS: Record<string, string> = {
   pending: '待审批',
@@ -132,12 +162,30 @@ const STATUS_LABELS: Record<string, string> = {
 async function loadUsers() {
   loading.value = true
   try {
-    const { data } = await membersApi.list(statusFilter.value || undefined)
+    const { data } = statusFilter.value === 'org_pending'
+      ? await membersApi.list(undefined, true)
+      : await membersApi.list(statusFilter.value || undefined)
     users.value = data
   } catch (e: any) {
     ElMessage.error(e.response?.data?.detail || '加载成员列表失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function loadOrgPendingCount() {
+  try {
+    const { data } = await membersApi.list(undefined, true)
+    orgPendingCount.value = data.length
+  } catch { /* ignore */ }
+}
+
+async function loadOrganizations() {
+  try {
+    const { data } = await authApi.listOrganizations()
+    organizations.value = data || []
+  } catch {
+    organizations.value = []
   }
 }
 
@@ -188,6 +236,7 @@ function openEdit(row: MemberUser) {
   editRow.value = row
   editForm.role = row.role
   editForm.status = row.status
+  editForm.organization_id = row.organization_id || ''
   editOpen.value = true
 }
 
@@ -197,9 +246,12 @@ async function saveEdit() {
   const row = editRow.value
   editSaving.value = true
   try {
-    const patch: { role?: string; status?: string } = {}
+    const patch: MemberUpdatePayload = {}
     if (editForm.role !== row.role) patch.role = editForm.role
     if (editForm.status !== row.status) patch.status = editForm.status
+    if ((editForm.organization_id || '') !== (row.organization_id || '')) {
+      patch.organization_id = editForm.organization_id || null
+    }
     if (!Object.keys(patch).length) { editOpen.value = false; return }
     const { data } = await membersApi.update(row.id, patch)
     Object.assign(row, data)
@@ -209,6 +261,29 @@ async function saveEdit() {
     ElMessage.error(e.response?.data?.detail || '保存失败')
   } finally {
     editSaving.value = false
+  }
+}
+
+// ── 组织申请：通过 / 拒绝（独立于账号 status） ──
+async function handleOrgAction(row: MemberUser, action: 'approve' | 'reject') {
+  const label = action === 'approve' ? '通过' : '拒绝'
+  try {
+    await ElMessageBox.confirm(
+      `确认${label}成员「${row.game_id}」的组织申请「${row.requested_organization_name || row.requested_organization_id}」？`,
+      '确认操作',
+      { confirmButtonText: '确认', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const { data } = await membersApi.update(row.id, { org_action: action })
+    Object.assign(row, data)
+    ElMessage.success(`已${label} ${row.game_id} 的组织申请`)
+    await loadUsers()
+    await loadOrgPendingCount()
+  } catch (e: any) {
+    ElMessage.error(e.response?.data?.detail || '操作失败')
   }
 }
 
@@ -235,7 +310,11 @@ async function removeUser() {
   }
 }
 
-onMounted(loadUsers)
+onMounted(() => {
+  loadUsers()
+  loadOrgPendingCount()
+  loadOrganizations()
+})
 </script>
 
 <style scoped>
@@ -256,6 +335,24 @@ onMounted(loadUsers)
 .refresh-btn { margin-left: auto; }
 
 .role-select { width: 130px; }
+
+.pending-count {
+  display: inline-block;
+  min-width: 16px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border-radius: 8px;
+  background: var(--color-warning);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.org-assigned { color: var(--success); font-size: 12px; }
+.org-none { color: var(--text-muted); font-size: 12px; }
+.org-requested { color: var(--color-warning); font-size: 12px; margin-top: 2px; }
+.pending-request { color: var(--color-warning); font-size: 12px; margin-top: 4px; }
 
 .status-tag {
   display: inline-block;

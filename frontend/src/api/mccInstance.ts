@@ -6,7 +6,7 @@ export interface MccInstanceCreatePayload {
   bot_id?: string | null
   account_profile_id?: string | null
   binary_mode?: 'symlink' | 'copy' | 'external'
-  bot_engine?: 'mcc' | 'mineflayer'
+  bot_engine?: 'mcc' | 'mineflayer' | 'rust_afk'
   mc_username?: string
   mc_server_host?: string
   mc_server_port?: number

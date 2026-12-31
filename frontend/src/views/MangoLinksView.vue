@@ -1,18 +1,21 @@
 <template>
+  <!--
+    依据生产构建产物 MangoLinksView-DMtfHGGz.js / MangoLinksView-BvQu0hXc.css（2026-12-27 09:34）
+    1:1 还原为干净 Vue 3 + TypeScript 源码；若原部署设备后续推送原始源码，可按需核对覆盖。
+  -->
   <div class="mango-links-page">
     <div class="page-header">
       <div>
         <h2 class="page-title">芒果方块链接导航</h2>
-        <p class="page-subtitle">汇总与芒果方块服务器相关的官网、地图、百科、工具与社区入口</p>
+        <p class="page-subtitle">服务器相关站点入口</p>
       </div>
       <div class="header-actions">
-        <el-button v-if="canEdit" type="primary" @click="openCreateDialog">
+        <el-button v-if="isAdmin" type="primary" @click="openCreate">
           + 新增链接
         </el-button>
       </div>
     </div>
 
-    <!-- 筛选栏 -->
     <div class="filter-bar">
       <el-input
         v-model="keyword"
@@ -20,22 +23,24 @@
         clearable
         class="search-input"
       />
-      <div class="category-chips">
+      <div class="category-filter">
         <button
-          class="chip-btn"
-          :class="{ active: selectedCategory === '' }"
-          @click="selectedCategory = ''"
+          type="button"
+          class="category-filter-btn"
+          :class="{ active: activeCategory === '' }"
+          @click="activeCategory = ''"
         >
           全部 ({{ links.length }})
         </button>
         <button
           v-for="cat in categories"
           :key="cat"
-          class="chip-btn"
-          :class="{ active: selectedCategory === cat }"
-          @click="selectedCategory = cat"
+          type="button"
+          class="category-filter-btn"
+          :class="{ active: activeCategory === cat }"
+          @click="activeCategory = cat"
         >
-          {{ cat }} ({{ categoryCount(cat) }})
+          {{ cat }} ({{ countByCategory(cat) }})
         </button>
       </div>
     </div>
@@ -43,27 +48,27 @@
     <div v-if="loading" class="state-box">正在加载链接…</div>
 
     <div v-else-if="groupedLinks.length === 0" class="state-box">
-      <p class="empty-title">{{ links.length === 0 ? '暂未添加任何芒果方块链接' : '没有匹配的链接' }}</p>
-      <p v-if="links.length === 0 && canEdit" class="empty-hint">
-        点击右上角「新增链接」添加官网、BlueMap、Wiki、Mod 仓库等常用地址。
+      <p class="empty-title">
+        {{ links.length === 0 ? '暂未添加任何芒果方块链接' : '没有匹配的链接' }}
       </p>
-      <el-button v-if="links.length === 0 && canEdit" type="primary" @click="openCreateDialog">
+      <p v-if="links.length === 0 && isAdmin" class="empty-hint">
+        点击「新增链接」添加。
+      </p>
+      <el-button v-if="links.length === 0 && isAdmin" type="primary" @click="openCreate">
         立即添加
       </el-button>
     </div>
 
-    <!-- 分类卡片网格 -->
     <div v-else class="groups-wrap">
       <section v-for="group in groupedLinks" :key="group.category" class="link-group">
         <div class="group-header">
           <h3 class="group-title">{{ group.category }}</h3>
-          <span class="group-count">{{ group.items.length }}</span>
+          <span class="group-count">{{ group.items.length }} 条</span>
         </div>
-
         <div class="cards-grid">
           <div v-for="item in group.items" :key="item.id" class="link-card">
             <a
-              :href="item.url"
+              :href="safeHref(item.url)"
               target="_blank"
               rel="noopener noreferrer"
               class="card-main"
@@ -78,12 +83,11 @@
                 <span class="url-arrow">↗</span>
               </div>
             </a>
-
-            <div v-if="canEdit" class="card-admin-bar">
+            <div v-if="isAdmin" class="card-admin-bar">
               <span class="sort-badge">排序 {{ item.sort_order }}</span>
               <div class="admin-btns">
-                <el-button size="small" text type="primary" @click="openEditDialog(item)">编辑</el-button>
-                <el-button size="small" text type="danger" @click="removeLink(item)">删除</el-button>
+                <el-button size="small" text type="primary" @click="openEdit(item)">编辑</el-button>
+                <el-button size="small" text type="danger" @click="handleDelete(item)">删除</el-button>
               </div>
             </div>
           </div>
@@ -91,19 +95,26 @@
       </section>
     </div>
 
-    <!-- 新增/编辑弹窗（仅管理员） -->
     <el-dialog
       v-model="dialogVisible"
       :title="editingId ? '编辑链接' : '新增链接'"
       width="500px"
       destroy-on-close
     >
-      <el-form :model="form" label-width="84px" @submit.prevent="submitForm">
+      <el-form :model="form" label-width="84px" @submit.prevent="handleSave">
         <el-form-item label="名称" required>
-          <el-input v-model="form.title" maxlength="100" placeholder="例如：芒果方块官网" />
+          <el-input
+            v-model="form.title"
+            maxlength="100"
+            placeholder="例如：芒果方块官网"
+          />
         </el-form-item>
         <el-form-item label="链接地址" required>
-          <el-input v-model="form.url" maxlength="1000" placeholder="https://..." />
+          <el-input
+            v-model="form.url"
+            maxlength="1000"
+            placeholder="https://..."
+          />
         </el-form-item>
         <el-form-item label="分类">
           <el-select
@@ -114,11 +125,20 @@
             placeholder="选择或输入新分类"
             style="width: 100%"
           >
-            <el-option v-for="c in suggestedCategories" :key="c" :label="c" :value="c" />
+            <el-option
+              v-for="cat in categoryOptions"
+              :key="cat"
+              :label="cat"
+              :value="cat"
+            />
           </el-select>
         </el-form-item>
         <el-form-item label="标签">
-          <el-input v-model="form.tag" maxlength="32" placeholder="可选，如 官方 / 地图 / 开源" />
+          <el-input
+            v-model="form.tag"
+            maxlength="32"
+            placeholder="可选，如 官方 / 地图 / 开源"
+          />
         </el-form-item>
         <el-form-item label="简介">
           <el-input
@@ -137,7 +157,7 @@
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="submitForm">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="handleSave">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -146,22 +166,24 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { communityApi, type MangoLink, type MangoLinkPayload } from '@/api/community'
 import { useAuthStore } from '@/stores/auth'
 import { errMsg } from '@/utils/error'
+import { communityApi, type MangoLinkItem } from '@/api/community'
+
+const DEFAULT_CATEGORIES = ['常用站点', '地图与百科', '工具与Mod', '社区与反馈'] as const
 
 const authStore = useAuthStore()
-const canEdit = computed(() => authStore.isAdmin)
+const isAdmin = computed(() => authStore.isAdmin)
 
 const loading = ref(false)
 const saving = ref(false)
-const links = ref<MangoLink[]>([])
+const links = ref<MangoLinkItem[]>([])
 const keyword = ref('')
-const selectedCategory = ref('')
+const activeCategory = ref('')
 
 const dialogVisible = ref(false)
 const editingId = ref<string | null>(null)
-const form = reactive<MangoLinkPayload>({
+const form = reactive({
   title: '',
   url: '',
   category: '常用站点',
@@ -170,48 +192,44 @@ const form = reactive<MangoLinkPayload>({
   sort_order: 0,
 })
 
-const DEFAULT_CATEGORIES = ['常用站点', '地图与百科', '工具与Mod', '社区与反馈']
-
 const categories = computed(() => {
   const seen = new Set<string>()
-  const out: string[] = []
+  const list: string[] = []
   for (const item of links.value) {
-    const c = (item.category || '常用站点').trim() || '常用站点'
-    if (!seen.has(c)) {
-      seen.add(c)
-      out.push(c)
+    const cat = (item.category || '常用站点').trim() || '常用站点'
+    if (!seen.has(cat)) {
+      seen.add(cat)
+      list.push(cat)
     }
   }
-  return out
+  return list
 })
 
-const suggestedCategories = computed(() => {
-  const set = new Set<string>([...DEFAULT_CATEGORIES, ...categories.value])
-  return Array.from(set)
+const categoryOptions = computed(() => {
+  return Array.from(new Set<string>([...DEFAULT_CATEGORIES, ...categories.value]))
 })
 
-function categoryCount(cat: string): number {
-  return links.value.filter(i => (i.category || '常用站点') === cat).length
+function countByCategory(cat: string): number {
+  return links.value.filter((item) => ((item.category || '常用站点').trim() || '常用站点') === cat).length
 }
 
 const filteredLinks = computed(() => {
-  const q = keyword.value.trim().toLowerCase()
-  return links.value.filter(item => {
-    if (selectedCategory.value && (item.category || '常用站点') !== selectedCategory.value) {
-      return false
-    }
-    if (!q) return true
+  const kw = keyword.value.trim().toLowerCase()
+  return links.value.filter((item) => {
+    const cat = (item.category || '常用站点').trim() || '常用站点'
+    if (activeCategory.value && cat !== activeCategory.value) return false
+    if (!kw) return true
     return (
-      item.title.toLowerCase().includes(q)
-      || (item.description || '').toLowerCase().includes(q)
-      || (item.tag || '').toLowerCase().includes(q)
-      || item.url.toLowerCase().includes(q)
+      item.title.toLowerCase().includes(kw)
+      || (item.description || '').toLowerCase().includes(kw)
+      || (item.tag || '').toLowerCase().includes(kw)
+      || item.url.toLowerCase().includes(kw)
     )
   })
 })
 
 const groupedLinks = computed(() => {
-  const map = new Map<string, MangoLink[]>()
+  const map = new Map<string, MangoLinkItem[]>()
   for (const item of filteredLinks.value) {
     const cat = (item.category || '常用站点').trim() || '常用站点'
     if (!map.has(cat)) map.set(cat, [])
@@ -228,12 +246,17 @@ function extractHost(url: string): string {
   }
 }
 
-async function loadLinks() {
+/** 前端兜底校验协议，防止异常数据渲染 javascript: 伪协议链接 */
+function safeHref(url: string): string {
+  return /^https?:\/\//i.test(url.trim()) ? url.trim() : '#'
+}
+
+async function fetchLinks() {
   loading.value = true
   try {
     const { data } = await communityApi.listMangoLinks()
     links.value = data.items || []
-  } catch (e: any) {
+  } catch (e) {
     ElMessage.error(errMsg(e, '加载链接失败'))
   } finally {
     loading.value = false
@@ -243,19 +266,19 @@ async function loadLinks() {
 function resetForm() {
   form.title = ''
   form.url = ''
-  form.category = selectedCategory.value || '常用站点'
+  form.category = activeCategory.value || '常用站点'
   form.description = ''
   form.tag = ''
   form.sort_order = 0
 }
 
-function openCreateDialog() {
+function openCreate() {
   editingId.value = null
   resetForm()
   dialogVisible.value = true
 }
 
-function openEditDialog(item: MangoLink) {
+function openEdit(item: MangoLinkItem) {
   editingId.value = item.id
   form.title = item.title
   form.url = item.url
@@ -266,7 +289,7 @@ function openEditDialog(item: MangoLink) {
   dialogVisible.value = true
 }
 
-async function submitForm() {
+async function handleSave() {
   const title = form.title.trim()
   const url = form.url.trim()
   if (!title) {
@@ -277,9 +300,10 @@ async function submitForm() {
     ElMessage.warning('链接地址必须以 http:// 或 https:// 开头')
     return
   }
+
   saving.value = true
   try {
-    const payload: MangoLinkPayload = {
+    const payload = {
       title,
       url,
       category: (form.category || '').trim() || '常用站点',
@@ -295,15 +319,15 @@ async function submitForm() {
       ElMessage.success('已新增链接')
     }
     dialogVisible.value = false
-    await loadLinks()
-  } catch (e: any) {
+    await fetchLinks()
+  } catch (e) {
     ElMessage.error(errMsg(e, '保存失败'))
   } finally {
     saving.value = false
   }
 }
 
-async function removeLink(item: MangoLink) {
+async function handleDelete(item: MangoLinkItem) {
   try {
     await ElMessageBox.confirm(`确定删除链接「${item.title}」吗？`, '删除确认', {
       type: 'warning',
@@ -316,111 +340,120 @@ async function removeLink(item: MangoLink) {
   try {
     await communityApi.deleteMangoLink(item.id)
     ElMessage.success('已删除链接')
-    await loadLinks()
-  } catch (e: any) {
+    await fetchLinks()
+  } catch (e) {
     ElMessage.error(errMsg(e, '删除失败'))
   }
 }
 
-onMounted(loadLinks)
+onMounted(fetchLinks)
 </script>
 
 <style scoped>
 .mango-links-page {
-  max-width: 1120px;
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
+  max-width: 1120px;
+  margin: 0 auto;
 }
 
 .page-header {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
   flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
 }
 
 .page-title {
   color: var(--text-primary);
   font-family: var(--font-display);
+  letter-spacing: -0.6px;
+  margin: 0 0 4px;
   font-size: 24px;
   font-weight: 400;
-  letter-spacing: -0.6px;
-  margin: 0 0 6px;
 }
 
 .page-subtitle {
   color: var(--text-secondary);
-  font-size: 13px;
   margin: 0;
+  font-size: 13px;
 }
 
 .filter-bar {
   display: flex;
-  align-items: center;
-  gap: 12px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
 }
 
 .search-input {
   max-width: 300px;
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
-.category-chips {
+.category-filter {
   display: flex;
-  gap: 8px;
   flex-wrap: wrap;
-}
-
-.chip-btn {
+  gap: 2px;
+  padding: 2px;
   border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
   background: var(--bg-card);
-  color: var(--text-secondary);
-  border-radius: 999px;
-  padding: 5px 12px;
-  font-size: 12px;
-  cursor: pointer;
-  transition: all 150ms var(--ease-out);
 }
 
-.chip-btn:hover {
-  border-color: var(--accent);
+.category-filter-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease-out), border-color 0.15s var(--ease-out),
+    color 0.15s var(--ease-out);
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.category-filter-btn:hover {
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
-.chip-btn.active {
+.category-filter-btn.active {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+  font-weight: 600;
 }
 
 .state-box {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 40px 20px;
   text-align: center;
   color: var(--text-secondary);
+  padding: 28px 16px;
 }
 
 .empty-title {
+  color: var(--text-primary);
   margin: 0 0 8px;
   font-size: 15px;
-  color: var(--text-primary);
 }
 
 .empty-hint {
+  color: var(--text-muted);
   margin: 0 0 16px;
   font-size: 13px;
-  color: var(--text-muted);
 }
 
 .groups-wrap {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .link-group {
@@ -436,87 +469,87 @@ onMounted(loadLinks)
 }
 
 .group-title {
+  color: var(--text-primary);
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-  color: var(--text-primary);
 }
 
 .group-count {
-  font-size: 12px;
   color: var(--text-muted);
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 1px 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
 }
 
 .link-card {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+  transition: border-color 0.15s var(--ease-out);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: border-color 150ms var(--ease-out), transform 150ms var(--ease-out);
 }
 
 .link-card:hover {
   border-color: var(--accent);
-  transform: translateY(-1px);
 }
 
 .card-main {
-  flex: 1;
+  color: inherit;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px 16px;
+  flex: 1;
+  gap: 6px;
+  padding: 12px 14px;
   text-decoration: none;
-  color: inherit;
+  min-width: 0;
 }
 
 .card-top {
   display: flex;
-  align-items: center;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
 }
 
 .card-title {
+  color: var(--text-primary);
   font-size: 15px;
   font-weight: 600;
-  color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .card-desc {
+  color: var(--text-secondary);
+  flex: 1;
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--text-secondary);
-  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 .card-url {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
   color: var(--text-muted);
-  padding-top: 4px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+  font-size: 12px;
 }
 
 .url-host {
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
 }
 
 .url-arrow {
@@ -525,17 +558,17 @@ onMounted(loadLinks)
 }
 
 .card-admin-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 12px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-hover);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 12px;
 }
 
 .sort-badge {
-  font-size: 12px;
   color: var(--text-muted);
+  font-size: 12px;
 }
 
 .admin-btns {
@@ -545,8 +578,36 @@ onMounted(loadLinks)
 }
 
 .field-hint {
+  color: var(--text-muted);
   margin-left: 10px;
   font-size: 12px;
-  color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .mango-links-page {
+    gap: 12px;
+  }
+  .page-title {
+    font-size: 22px;
+  }
+  .filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .search-input {
+    max-width: none;
+    width: 100%;
+    flex: none;
+  }
+  .category-filter {
+    width: 100%;
+  }
+  .category-filter-btn {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+  .cards-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

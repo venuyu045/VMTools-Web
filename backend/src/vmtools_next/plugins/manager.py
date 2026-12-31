@@ -19,8 +19,9 @@ from vmtools_next.plugins.base import IPlugin, PluginContext
 
 logger = get_logger("plugins")
 
-# 插件体系仅服务 mineflayer 引擎；非该引擎的插件一律跳过。
+# 插件体系服务全功能引擎（mineflayer / rust_afk）；非该范围的插件一律跳过。
 SUPPORTED_ENGINE = "mineflayer"
+SUPPORTED_ENGINES = ("mineflayer", "rust_afk")
 
 
 def _deep_merge(base: dict, overlay: dict) -> dict:
@@ -132,10 +133,10 @@ class PluginManager:
                     continue
                 plugin_cls = module.Plugin
                 plugin = plugin_cls()
-                if getattr(plugin, "engine", "mineflayer") != SUPPORTED_ENGINE:
+                if getattr(plugin, "engine", "mineflayer") not in SUPPORTED_ENGINES:
                     logger.info("Skip plugin {}: engine={} (only {} supported)",
                                 getattr(plugin, "name", module_path.stem),
-                                getattr(plugin, "engine", "?"), SUPPORTED_ENGINE)
+                                getattr(plugin, "engine", "?"), SUPPORTED_ENGINES)
                     continue
                 await plugin.load(self._context)
                 # 配置注入：默认配置 + 持久化配置深合并 → apply_config
@@ -423,12 +424,13 @@ class PluginManager:
         return result
 
     def _list_mf_bot_ids(self) -> list[str]:
-        """Query all mineflayer-engine bot ids (mcc_bots + mcc_instances mapping).
+        """Query all full-feature engine bot ids (mineflayer + rust_afk).
 
         Engine 判定与 mcc_bot.py overview 一致：优先实例声明的 bot_engine，
-        无实例时回退 'mcc'。插件体系仅服务 mineflayer，故只列 MF bot。
+        无实例时回退 'mcc'。插件体系（含自动交易/永昼/挂机）同时服务 mineflayer 与 rust_afk。
         """
         try:
+            from vmtools_next.core.bot_engine import is_full_feature_engine
             from vmtools_next.data.db import get_session_factory
             from vmtools_next.data.models.logistics import MccBotModel
             from vmtools_next.data.models.mcc_remote import MccInstanceModel
@@ -442,17 +444,17 @@ class PluginManager:
             finally:
                 db.close()
             inst_by_bot: dict[str, str] = {i.bot_id: i.bot_engine for i in inst_rows if i.bot_id}
-            mf_bots = set()
+            full_bots = set()
             for (bid,) in bot_rows:
-                if (inst_by_bot.get(bid) or "mcc") == "mineflayer":
-                    mf_bots.add(bid)
-            # 实例声明 mineflayer 但 mcc_bots 尚无记录（bot 未注册/未拉起）也列出
+                if is_full_feature_engine(inst_by_bot.get(bid) or "mcc"):
+                    full_bots.add(bid)
+            # 实例声明 mineflayer / rust_afk 但 mcc_bots 尚无记录（bot 未注册/未拉起）也列出
             for i in inst_rows:
-                if i.bot_id and (i.bot_engine or "mcc") == "mineflayer":
-                    mf_bots.add(i.bot_id)
-            return sorted(mf_bots)
+                if i.bot_id and is_full_feature_engine(i.bot_engine or "mcc"):
+                    full_bots.add(i.bot_id)
+            return sorted(full_bots)
         except Exception as e:
-            logger.warning("Failed to list MF bot ids: {}", e)
+            logger.warning("Failed to list full-feature bot ids: {}", e)
             return []
 
     def get_plugin_bot_overview(self) -> list[dict]:

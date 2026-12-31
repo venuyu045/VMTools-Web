@@ -5,7 +5,7 @@
     <div class="login-card pixel-card">
       <div class="login-header">
         <h1 class="pixel">注册账号</h1>
-        <p>使用 QQ 认证注册，注册后直接生效</p>
+        <p>使用 QQ 认证注册，注册后直接生效；如选择现有组织，需等待管理员审核确认</p>
       </div>
       <el-button
         class="qq-btn"
@@ -58,6 +58,22 @@
             show-password
             autocomplete="new-password"
           />
+        </el-form-item>
+        <el-form-item label="绑定现有组织（可选）">
+          <el-select
+            v-model="form.organization_id"
+            placeholder="不绑定组织，直接注册"
+            clearable
+            filterable
+            :loading="orgLoading"
+            no-data-text="暂无可选组织，可直接注册"
+            style="width: 100%"
+          >
+            <el-option v-for="org in organizations" :key="org.id" :label="org.name" :value="org.id" />
+          </el-select>
+          <div v-if="!orgLoading && organizations.length === 0" class="org-empty-hint">
+            暂无可选组织，可直接注册（不影响注册）
+          </div>
         </el-form-item>
         <el-button
           type="primary"
@@ -118,6 +134,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { ElMessage } from 'element-plus'
 import ThemeSwitch from '@/components/ThemeSwitch.vue'
+import { authApi, type OrganizationOption } from '@/api/auth'
 
 const router = useRouter()
 const route = useRoute()
@@ -127,7 +144,9 @@ const qqLoading = ref(false)
 const qqVerified = ref(false)
 const qqTicket = ref('')
 const qqNickname = ref('')
-const form = reactive({ game_id: '', password: '', confirm_password: '' })
+const form = reactive({ game_id: '', password: '', confirm_password: '', organization_id: '' })
+const organizations = ref<OrganizationOption[]>([])
+const orgLoading = ref(false)
 // QQ 认证后两种落地方式：注册新账号 / 绑定已有账号
 const mode = ref<'register' | 'bind'>('register')
 const binding = ref(false)
@@ -186,9 +205,15 @@ async function handleRegister() {
   }
   loading.value = true
   try {
-    const data = await authStore.register(form.game_id.trim(), form.password, qqNickname.value || form.game_id.trim(), qqTicket.value)
+    const data = await authStore.register(
+      form.game_id.trim(),
+      form.password,
+      qqNickname.value || form.game_id.trim(),
+      qqTicket.value,
+      form.organization_id || null,
+    )
     if (data?.token) {
-      ElMessage.success('注册成功，已自动登录')
+      ElMessage.success(form.organization_id ? '注册成功，已自动登录；组织申请已提交，等待管理员审核' : '注册成功，已自动登录')
       router.push('/dashboard')
     } else {
       ElMessage.success('注册成功')
@@ -238,7 +263,21 @@ onMounted(() => {
   if (ticket) {
     handleQqTicket(ticket)
   }
+  loadOrganizations()
 })
+
+async function loadOrganizations() {
+  orgLoading.value = true
+  try {
+    const { data } = await authApi.listOrganizations()
+    organizations.value = data || []
+  } catch {
+    // 公开组织列表不可用时不影响注册（空态友好提示）
+    organizations.value = []
+  } finally {
+    orgLoading.value = false
+  }
+}
 </script>
 
 <style scoped>
@@ -290,6 +329,13 @@ onMounted(() => {
 .back-login {
   text-align: center;
   margin-top: 16px;
+}
+
+.org-empty-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
 }
 
 .mode-switch {

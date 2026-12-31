@@ -618,15 +618,20 @@ def my_wardrobe_for_client(
     - mod token 对应的 MC 身份还没绑定网站账号（``identity.user_id`` 为空）；
     - 网页 JWT 指向的账号没有任何绑定身份。
 
-    客户端必须把 ``linked=false`` 理解成「没有衣柜可参照」→ 退回显示本地已装全部，
-    而不是当成"衣柜是空的"，否则没绑定的玩家打开衣柜会一片空白。
+    客户端必须把 ``linked=false`` 显示成「请先绑定网站账号后在时装中心选择/收藏
+    时装」的空态 + 绑定入口，**绝不能退回显示本地已装全部**（本地 packs/ 里
+    有别人穿戴触发下载的包，不等于"我可选"的时装）。
+
+    另返回 ``boundUserId``（未绑定为空串）：mod 用它拼本地 wardrobe.json 的
+    归属键 ``<mcUuid>|<apiBaseUrl>|<boundUserId>``，解绑/换绑后旧缓存自动作废。
     """
     user_id = getattr(principal, "user_id", None)
     if not user_id:
-        return WardrobeMeResponse(linked=False, items=[])
+        return WardrobeMeResponse(linked=False, items=[], bound_user_id="")
     items = svc.list_wardrobe(db, str(user_id))
     return WardrobeMeResponse(
         linked=True,
+        bound_user_id=str(user_id),
         items=[
             WardrobeMeItemOut(
                 cosmetic_id=item.get("cosmeticId", "") or "",

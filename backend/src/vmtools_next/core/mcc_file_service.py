@@ -6,6 +6,7 @@ import configparser
 import difflib
 import hashlib
 import re
+import tomllib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -229,7 +230,17 @@ class MccFileService:
 
     def read_account_config(self, instance: MccInstanceModel) -> dict[str, Any]:
         ini_path = self._minecraft_ini(instance)
-        parser = self._read_ini(ini_path)
+        try:
+            parser = self._read_ini(ini_path)
+        except configparser.Error as exc:
+            # 兼容新版 MCC 的 TOML 格式 MinecraftClient.ini（只读提取，避免直接 HTTP 500）
+            toml_cfg = self._read_toml_account_config(ini_path, instance)
+            if toml_cfg is not None:
+                return toml_cfg
+            raise HTTPException(
+                status_code=400,
+                detail=f"账号配置文件格式异常，无法解析 MinecraftClient.ini：{exc}",
+            ) from exc
         main = parser["Main"] if parser.has_section("Main") else {}
         auth = parser["Authentication"] if parser.has_section("Authentication") else {}
         mcp = parser["MCP"] if parser.has_section("MCP") else {}
@@ -242,9 +253,15 @@ class MccFileService:
             "auth_api_path": auth.get("auth_api_path", "") if hasattr(auth, "get") else "",
             "authlib_injector_path": auth.get("authlib_injector_path", "") if hasattr(auth, "get") else "",
             "mc_server_host": main.get("serverip", instance.mc_server_host) if hasattr(main, "get") else instance.mc_server_host,
-            "mc_server_port": int(main.get("serverport", instance.mc_server_port) or 25565) if hasattr(main, "get") else instance.mc_server_port,
+            "mc_server_port": self._safe_int(
+                main.get("serverport", instance.mc_server_port) if hasattr(main, "get") else instance.mc_server_port,
+                self._safe_int(instance.mc_server_port, 25565),
+            ),
             "mc_version": main.get("mcversion", instance.mc_version) if hasattr(main, "get") else instance.mc_version,
-            "mcp_port": int(mcp.get("port", instance.mcp_port) or instance.mcp_port) if hasattr(mcp, "get") else instance.mcp_port,
+            "mcp_port": self._safe_int(
+                mcp.get("port", instance.mcp_port) if hasattr(mcp, "get") else instance.mcp_port,
+                self._safe_int(instance.mcp_port, 0),
+            ),
             "mcp_auth_token_env": mcp.get("auth_token_env", instance.mcp_auth_token_env) if hasattr(mcp, "get") else instance.mcp_auth_token_env,
         }
 
@@ -256,8 +273,20 @@ class MccFileService:
         data: MccAccountConfigUpdate,
     ) -> dict[str, Any]:
         ini_path = self._minecraft_ini(instance)
-        before = ini_path.read_text(encoding="utf-8") if ini_path.exists() else ""
-        parser = self._read_ini(ini_path)
+        before = ini_path.read_text(encoding="utf-8-sig") if ini_path.exists() else ""
+        try:
+            parser = self._read_ini(ini_path)
+        except configparser.Error as exc:
+            # 新版 MCC TOML 配置绝不能用 ConfigParser.write 覆盖，否则会破坏整个配置文件
+            if self._read_toml_account_config(ini_path, instance) is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前实例使用新版 MCC TOML 配置格式，暂不支持通过账号表单直接覆盖写入，请在「文件」页直接编辑 MinecraftClient.ini",
+                ) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=f"账号配置文件格式异常，无法写入 MinecraftClient.ini：{exc}",
+            ) from exc
         for section in ("Main", "Authentication", "MCP"):
             if not parser.has_section(section):
                 parser.add_section(section)
@@ -410,8 +439,50 @@ class MccFileService:
         return self._resolve(root, "MinecraftClient.ini", allow_missing=True)
 
     def _read_ini(self, path: Path) -> configparser.ConfigParser:
-        parser = configparser.ConfigParser()
+        # 禁用插值：密码等字段常包含 '%'，默认 BasicInterpolation 会抛 InterpolationSyntaxError 导致 HTTP 500
+        parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str.lower
         if path.exists():
-            parser.read(path, encoding="utf-8")
+            parser.read(path, encoding="utf-8-sig")
         return parser
+
+    def _safe_int(self, value: Any, fallback: int) -> int:
+        try:
+            text = str(value).strip() if value is not None else ""
+            return int(text) if text else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    def _read_toml_account_config(self, path: Path, instance: MccInstanceModel) -> dict[str, Any] | None:
+        """尝试按新版 MCC TOML 格式只读解析 MinecraftClient.ini，失败返回 None。"""
+        if not path.exists():
+            return None
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return None
+        main = raw.get("Main") if isinstance(raw.get("Main"), dict) else {}
+        general = main.get("General") if isinstance(main.get("General"), dict) else {}
+        advanced = main.get("Advanced") if isinstance(main.get("Advanced"), dict) else {}
+        account = general.get("Account") if isinstance(general.get("Account"), dict) else {}
+        server = general.get("Server") if isinstance(general.get("Server"), dict) else {}
+        chatbot = raw.get("ChatBot") if isinstance(raw.get("ChatBot"), dict) else {}
+        mcp_server = chatbot.get("McpServer") if isinstance(chatbot.get("McpServer"), dict) else {}
+        mcp_transport = mcp_server.get("Transport") if isinstance(mcp_server.get("Transport"), dict) else {}
+
+        raw_type = str(general.get("AccountType") or "offline").strip().lower()
+        auth_type = raw_type if raw_type in {"offline", "microsoft", "mojang", "yggdrasil", "custom"} else "custom"
+        password = str(account.get("Password") or "")
+        return {
+            "auth_type": auth_type,
+            "username": str(account.get("Login") or instance.mc_username or ""),
+            "password_set": bool(password),
+            "auth_server_url": str(general.get("AuthServerUrl") or ""),
+            "auth_api_path": "",
+            "authlib_injector_path": "",
+            "mc_server_host": str(server.get("Host") or instance.mc_server_host or ""),
+            "mc_server_port": self._safe_int(server.get("Port"), self._safe_int(instance.mc_server_port, 25565)),
+            "mc_version": str(advanced.get("MinecraftVersion") or instance.mc_version or ""),
+            "mcp_port": self._safe_int(mcp_transport.get("Port"), self._safe_int(instance.mcp_port, 0)),
+            "mcp_auth_token_env": str(instance.mcp_auth_token_env or ""),
+        }

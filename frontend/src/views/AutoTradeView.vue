@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2 class="pixel page-title">自动交易</h2>
-        <p class="page-subtitle mono">村民自动交易（villager_trade）· 坐矿车经过村民时自动买青金石 · 开启 auto_drop 后每次村民交易后会就地丢出目标输出物（默认青金石，配套自动收集装置）</p>
+        <p class="page-subtitle">村民自动交易（villager_trade）配置与运行状态</p>
       </div>
       <el-button :loading="loading" @click="refreshAll">刷新</el-button>
     </div>
@@ -13,7 +13,7 @@
       type="warning"
       :closable="false"
       show-icon
-      title="此插件默认全局关闭（default_enabled=False，部署安全）。请确认配置后再为单个 bot 或全局启用。"
+      title="插件默认全局关闭，请确认配置后再启用。"
     />
 
     <el-alert v-if="pageError" class="hint-alert" type="error" :closable="false" show-icon :title="pageError" />
@@ -23,7 +23,7 @@
       <div class="panel-head">
         <div>
           <div class="panel-title">全局启用</div>
-          <div class="panel-desc">所有 mineflayer bot 的默认开关；未单独设置的 bot 跟随全局。</div>
+          <div class="panel-desc">所有 bot 的默认开关；未单独设置的 bot 跟随全局。</div>
         </div>
         <div class="panel-actions">
           <el-tag :type="plugin?.enabled ? 'success' : 'info'" effect="plain">
@@ -44,7 +44,7 @@
       <div class="panel-head">
         <div>
           <div class="panel-title">按 Bot 启用</div>
-          <div class="panel-desc">每个 bot 单独开关（写入 plugin_bot_states，仅对该 bot 生效）。</div>
+          <div class="panel-desc">每个 bot 单独开关。</div>
         </div>
       </div>
       <div v-loading="loading" class="bot-list">
@@ -65,7 +65,7 @@
             />
           </div>
         </div>
-        <el-empty v-if="!botRows.length" :image-size="60" description="暂无 mineflayer bot（需先在 MF 管理页创建实例）" />
+        <el-empty v-if="!botRows.length" :image-size="60" description="暂无可用 Bot（需先在 MF 或 Rust 管理页创建实例）" />
       </div>
     </section>
 
@@ -74,7 +74,7 @@
       <div class="panel-head">
         <div>
           <div class="panel-title">运行状态</div>
-          <div class="panel-desc">每 5 秒自动刷新；显示插件轮询 loop 是否在跑、累计买入与最近一次交易结果。</div>
+          <div class="panel-desc">每 5 秒自动刷新。</div>
         </div>
         <el-button size="small" :loading="statusLoading" @click="loadStatus()">刷新状态</el-button>
       </div>
@@ -122,7 +122,7 @@
       <div class="panel-head">
         <div>
           <div class="panel-title">配置</div>
-          <div class="panel-desc">保存后立即生效（PUT /api/plugins/villager_trade/config）。</div>
+          <div class="panel-desc">保存后立即生效。</div>
         </div>
         <div class="panel-actions">
           <el-button :disabled="saving || configLoading" @click="resetConfig">恢复默认</el-button>
@@ -163,7 +163,7 @@
           <div class="field">
             <label class="field-label">scan_interval_ms（轮询间隔，毫秒）</label>
             <el-input-number v-model="form.scan_interval_ms" :min="10" :max="5000" :step="10" />
-            <span class="field-hint">默认 20；矿车窗口很短，≤20 才稳</span>
+            <span class="field-hint">默认 20</span>
           </div>
           <div class="field">
             <label class="field-label">auto_mount（不在矿车时自动上最近矿车）</label>
@@ -201,7 +201,7 @@
           <div class="field">
             <label class="field-label">auto_drop（每次交易后就地丢出目标输出物，默认青金石）</label>
             <el-switch v-model="form.auto_drop" active-text="开" inactive-text="关" />
-            <span class="field-hint">默认关；开启后每次村民交易后会就地丢出背包里该物品的全部持有量（含原有剩余，配套自动收集装置）</span>
+            <span class="field-hint">默认关；开启后每次交易后丢出该物品全部持有量</span>
           </div>
         </div>
 
@@ -624,26 +624,30 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  margin-bottom: 12px;
 }
 .page-title {
-  color: var(--green-primary);
-  font-size: 16px;
-  margin-bottom: 4px;
+  color: var(--accent);
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: -0.4px;
+  margin: 0 0 2px;
 }
 .page-subtitle {
   color: var(--text-muted);
   font-size: 13px;
-  margin: 0 0 12px;
+  margin: 0;
 }
 .hint-alert {
   margin-bottom: 12px;
 }
 .panel {
-  background: var(--bg-card, #f5f3ec);
-  border: 1px solid var(--border-subtle, #d8d5cc);
-  border-radius: var(--radius-lg, 10px);
-  padding: 14px 16px;
-  margin-top: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  margin-top: 12px;
 }
 .panel-head {
   display: flex;
@@ -668,19 +672,21 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .bot-list {
-  margin-top: 10px;
+  margin-top: 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
 }
 .bot-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  border: 1px solid var(--border-subtle, #d8d5cc);
-  border-radius: 8px;
-  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 8px 2px;
+}
+.bot-row:last-child {
+  border-bottom: none;
 }
 .bot-main {
   display: flex;
@@ -706,6 +712,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--text-secondary);
   margin-left: 6px;
+  overflow-wrap: anywhere;
 }
 .muted {
   color: var(--text-muted);
@@ -714,9 +721,9 @@ onBeforeUnmount(() => {
 .sub-title {
   font-size: 13px;
   font-weight: 600;
-  margin: 14px 0 8px;
+  margin: 12px 0 6px;
   padding-bottom: 4px;
-  border-bottom: 1px solid var(--border-subtle, #d8d5cc);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .target-list {
   display: flex;
@@ -739,7 +746,7 @@ onBeforeUnmount(() => {
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px 18px;
+  gap: 10px 14px;
 }
 .field {
   display: flex;
@@ -758,6 +765,10 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 768px) {
+  .page-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
   .panel-head {
     flex-direction: column;
   }

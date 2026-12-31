@@ -848,6 +848,20 @@ class MapArtSweeperCoordinator:
                 item = RestockPlanner.normalize(t.get("item") or t.get("block") or "")
                 if item:
                     counts[item] = counts.get(item, 0) + 1
+        # 2026-12-28 R12-6：「剩余需求」口径 —— 扣掉已 placed 的方块（原 `_region_materials`
+        # 是全场原始需求，把已完工颜色也算缺料 → 全量补货永远凑不齐）。查询失败回退旧口径，
+        # 不阻断 runtime 构造。
+        try:
+            from vmtools_next.core.map_art.stream_targets import count_unplaced_need
+            from vmtools_next.data.db import get_session_factory
+            _sess = get_session_factory()()
+            try:
+                _rem = count_unplaced_need(_sess, self.task_id)
+            finally:
+                _sess.close()
+            counts = _rem
+        except Exception as _rem_err:
+            logger.debug("[%s] count_unplaced_need 失败，回退原始需求: %s", self.task_id, _rem_err)
         rt._region_materials = counts
         self._runtime = rt
         return rt
@@ -4833,17 +4847,19 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     strip_mode = path_mode in ("strip_sweep", "strip_band")
 
     # ── 流式判定（§4.2）：仅 strip_sweep 且超阈值时启用；否则走旧全量快速路径（零回归） ──
-    stream = bool(strip_mode and _st.should_stream(db, task_id))
+    # 2026-12-23 v0.4.0 P0-2：start_map_art_task 从 async 路由被 await，原先这里的 count/build_targets
+    # 都是同步全表查询（470k 行 .all() 秒级）→ 主事件循环被冻。全部放 asyncio.to_thread 走线程池。
+    stream = bool(strip_mode and await asyncio.to_thread(_st.should_stream, db, task_id))
     targets = None
     total_targets = 0
     if stream:
-        total_targets = _st.count_targets(db, task_id)
+        total_targets = await asyncio.to_thread(_st.count_targets, db, task_id)
         if total_targets <= 0:
             return False, "任务无方块数据（投影解析结果缺失），无法启动"
         logger.info("[%s] 流式 targets 已启用：total=%d（阈值=%d, 模式=%s）",
                     task_id, total_targets, _st.stream_threshold(), _st.stream_mode())
     else:
-        targets = build_targets(db, task_id)
+        targets = await asyncio.to_thread(build_targets, db, task_id)
         if not targets:
             return False, "任务无方块数据（投影解析结果缺失），无法启动"
         total_targets = len(targets)
@@ -4859,11 +4875,12 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
     else:
         # 非 strip：引擎需要完整 targets 数组。流式下临时用生成器喂料（仍会全量，仅降低瞬时峰值），
         # 并告警：超大任务应改用 strip_sweep，否则整幅单作业仍可能 OOM。
-        _feed = targets if targets is not None else list(_st.iter_targets_stream(db, task_id))
+        _feed = targets if targets is not None else await asyncio.to_thread(
+            lambda: list(_st.iter_targets_stream(db, task_id)))
         # 修正（Lead 复核·中-1）：非 strip 时 stream 恒 False，原 `if stream:` 告警是死代码、永不触发。
         # 真正的判据是「非 strip 且行数超阈值」——此时引擎仍需整幅 targets 数组、内存风险未缓解，必须告警。
         try:
-            _nonstrip_big = _st.count_rows(db, task_id) > _st.stream_threshold()
+            _nonstrip_big = await asyncio.to_thread(_st.count_rows, db, task_id) > _st.stream_threshold()
         except Exception:
             _nonstrip_big = False
         if _nonstrip_big:
@@ -4937,12 +4954,15 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
             })
             region_size = _to_int(_sget("strip_region_size", "VMT_MAPART_STRIP_REGION_SIZE", 16), 16)
             workers = [{"bot_id": bid, "bot_name": nm, "client": cl} for bid, nm, cl in use]
-            coord = MapArtMultiStripCoordinator(
-                task_id=task_id, task=task, targets=targets, workers=workers,
-                plugin=plugin,
-                region_size=region_size, strip_engine_config=strip_cfg,
-                poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 400), settings=settings, persist=True,
-                task_total=total_targets, streaming=stream,
+            # 2026-12-23 v0.4.0 P0-2：构造含 plan_regions/全量拷贝等重活 → 走线程池
+            coord = await asyncio.to_thread(
+                lambda: MapArtMultiStripCoordinator(
+                    task_id=task_id, task=task, targets=targets, workers=workers,
+                    plugin=plugin,
+                    region_size=region_size, strip_engine_config=strip_cfg,
+                    poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 400), settings=settings, persist=True,
+                    task_total=total_targets, streaming=stream,
+                )
             )
             try:
                 if hasattr(plugin, "bind_task"):
@@ -4969,19 +4989,23 @@ async def start_map_art_task(task_id: str, db, bot_mcps: dict) -> tuple[bool, st
         except Exception:
             return dflt
 
-    coord = MapArtSweeperCoordinator(
-        task_id=task_id, task=task, targets=targets,
-        bot_id=bot_id, bot_name=bot_name, client=client, plugin=plugin,
-        settings=settings, supply_config=supply_config, supply_boxes=supply_boxes,
-        food_config=food_config, food_boxes=food_boxes,
-        sleep_point=sleep_point,
-        # 寻路推进模式：region（现有）/ strip_sweep（逐区 strip）；strip_engine_config 为逐区下发配置
-        path_mode=path_mode,
-        strip_engine_config=(engine_config if strip_mode else None),
-        # 前沿爬行节拍：默认 450ms（旧 1200ms 过慢），仍可通过环境变量覆盖
-        move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 450),
-        poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 500),
-        task_total=total_targets, streaming=stream,
+    # 2026-12-23 v0.4.0 P0-2：构造里 _compute_bounds 会扫 DB（streaming 时 stream_targets.bounds 全表）
+    # 且非流式复制 targets → 全套走线程池，避免主事件循环被冻。
+    coord = await asyncio.to_thread(
+        lambda: MapArtSweeperCoordinator(
+            task_id=task_id, task=task, targets=targets,
+            bot_id=bot_id, bot_name=bot_name, client=client, plugin=plugin,
+            settings=settings, supply_config=supply_config, supply_boxes=supply_boxes,
+            food_config=food_config, food_boxes=food_boxes,
+            sleep_point=sleep_point,
+            # 寻路推进模式：region（现有）/ strip_sweep（逐区 strip）；strip_engine_config 为逐区下发配置
+            path_mode=path_mode,
+            strip_engine_config=(engine_config if strip_mode else None),
+            # 前沿爬行节拍：默认 450ms（旧 1200ms 过慢），仍可通过环境变量覆盖
+            move_interval_ms=_env_i("VMT_MAPART_PRINTER_MOVE_MS", 450),
+            poll_ms=_env_i("VMT_MAPART_PRINTER_POLL_MS", 500),
+            task_total=total_targets, streaming=stream,
+        )
     )
     await coord.start(bot_mcps)
     register_coordinator(task_id, coord)

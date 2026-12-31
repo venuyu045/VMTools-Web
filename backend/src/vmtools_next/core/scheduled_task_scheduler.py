@@ -140,9 +140,8 @@ class ScheduledTaskScheduler:
         UTC 比较，同样偏移 8 小时。三者统一改为【本地时间】语义。
         """
         kind = task.schedule_kind
-        # now 为 aware UTC → 转成本地 naive 时间（与前端提交的 schedule_time /
-        # run_at 的本地时间语义一致）
-        now_local = now.astimezone().replace(tzinfo=None)
+        # now 为 aware UTC → 转成业务配置时区的 naive 时间（与 _to_local_naive 统一）
+        now_local = ScheduledTaskScheduler._to_local_naive(now)
         # 2026-10-15 审查修复：同一分钟去重。tick 间隔 60s 且 `_is_due` 按 HH:MM
         # 匹配，若两次 tick 落在同一分钟内（间隔抖动/执行耗时短于 1s）→ 同一
         # daily/weekly 任务会被触发两次（重复派活、重复自动上下线）。以
@@ -225,8 +224,9 @@ class ScheduledTaskScheduler:
                         if err:
                             results.append(f"{bid}: 跳过（{err}）")
                             continue
-                        if resolve_bot_engine(bid, db) != "mineflayer":
-                            results.append(f"{bid}: 非 MF 引擎，跳过")
+                        from vmtools_next.core.bot_engine import is_full_feature_engine
+                        if not is_full_feature_engine(resolve_bot_engine(bid, db)):
+                            results.append(f"{bid}: 非全功能引擎（仅支持 MF / Rust），跳过")
                             continue
                         active = db.query(LogisticsTaskRunModel).filter(
                             LogisticsTaskRunModel.bot_id == bid,

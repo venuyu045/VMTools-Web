@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from vmtools_next.api.deps import get_db
 from vmtools_next.api.routers.ping import PingPrincipal, get_ping_principal
+from vmtools_next.core.coop_room_access import ensure_coop_room_access
 from vmtools_next.core.ping_relay import PingRelayError, normalize_room_id, validate_dimension
 from vmtools_next.data.models.container_debug import ContainerDebugStateModel
 
@@ -166,6 +167,8 @@ def get_container_debug_state(
     db: Session = Depends(get_db),
 ) -> ContainerDebugStateResponse:
     clean_room, clean_dim = _normalize_inputs(room_id, dimension)
+    # 同前缀旧接口边界：已存在的 coop_room（密码房）必须校验成员身份；旧公开房原行为
+    ensure_coop_room_access(db, clean_room, principal.mc_uuid)
     row = db.scalars(
         select(ContainerDebugStateModel).where(
             ContainerDebugStateModel.room_id == clean_room,
@@ -186,6 +189,8 @@ def apply_container_debug_op(
     db: Session = Depends(get_db),
 ) -> ContainerDebugStateResponse:
     clean_room, clean_dim = _normalize_inputs(room_id, body.dimension)
+    # 同前缀旧接口边界：已存在的 coop_room（密码房）必须校验成员身份；旧公开房原行为
+    ensure_coop_room_access(db, clean_room, principal.mc_uuid)
     if len(body.coords) > MAX_COORDS_PER_OP:
         raise _error("bad_request", f"单次操作坐标数不能超过 {MAX_COORDS_PER_OP}", 400)
 

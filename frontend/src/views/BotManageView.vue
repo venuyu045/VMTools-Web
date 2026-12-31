@@ -87,7 +87,11 @@
         <el-form-item label="MC 用户名"><el-input v-model="createForm.mc_username" placeholder="离线名/账号名" /></el-form-item>
         <el-form-item label="服务器地址"><el-input v-model="createForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
         <el-form-item label="服务器端口"><el-input-number v-model="createForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-        <el-form-item label="游戏版本"><el-input v-model="createForm.mc_version" placeholder="1.21.1" /></el-form-item>
+        <el-form-item label="游戏版本">
+          <el-select v-model="createForm.mc_version" filterable placeholder="选择游戏版本">
+            <el-option v-for="v in mcVersionOptions" :key="v" :label="v" :value="v" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="程序模式">
           <el-select v-model="createForm.binary_mode">
             <el-option label="符号链接（推荐）" value="symlink" />
@@ -104,256 +108,123 @@
 
     <!-- Detail drawer (Terminal / Account / Files) -->
     <el-drawer v-model="detailOpen" size="92%" :title="drawerTitle">
-      <div v-if="selectedInstance" class="detail-panel" :class="{ split: isMf && showMfPreview }">
-        <!-- MF 分栏布局：左=实时3D预览，右=信息+控制台+背包 -->
-        <template v-if="isMf && showMfPreview">
-          <div v-if="!previewCollapsed" class="detail-left">
-            <div class="preview-head">
-              <span class="preview-title">实时 3D 预览</span>
-              <span class="preview-hint">坐标变化实时跟随</span>
-              <button class="pixel-btn mini outline preview-toggle" @click="togglePreview">折叠</button>
-              <a
-                v-if="viewerSrc"
-                class="preview-new"
-                :href="viewerSrc.split('?')[0]"
-                target="_blank"
-                rel="noopener"
-              >新窗口打开</a>
-            </div>
-            <iframe
-              v-if="viewerSrc"
-              :src="viewerSrc"
-              class="preview-frame"
-              allowfullscreen
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+      <div v-if="selectedInstance" class="detail-panel">
+        <div class="terminal-meta mono">
+          <span>{{ selectedInstance.display_name }}</span>
+          <span>PID: {{ selectedInstance.pid || '--' }}</span>
+          <span>PORT: {{ selectedInstance.mcp_port }}</span>
+          <span v-if="isMf" class="live-coord" :title="'实时坐标'">{{ liveCoord }}</span>
+          <span class="latency-badge" :class="latencyCls" :title="'浏览器→后端延迟（RTT），5 秒刷新一次'">{{ latencyMs === null ? '—' : latencyMs + 'ms' }}</span>
+        </div>
+        <el-tabs v-model="activeTab" class="mcc-tabs" @tab-change="handleTabChange">
+          <el-tab-pane label="终端" name="terminal">
+            <MccWebTerminal
+              v-if="selectedInstance"
+              :instance-id="selectedInstance.instance_id"
+              :slug="selectedInstance.slug"
+              :title="selectedInstance.display_name || selectedInstance.slug"
+              height="480px"
+              embedded
             />
-            <div v-else class="preview-loading">预览加载中…</div>
-          </div>
+          </el-tab-pane>
 
-          <div class="detail-right">
-            <div class="terminal-meta mono">
-              <button v-if="previewCollapsed" class="pixel-btn mini outline preview-expand" @click="togglePreview">展开 3D 预览</button>
-              <span>{{ selectedInstance.display_name }}</span>
-              <span>PID: {{ selectedInstance.pid || '--' }}</span>
-              <span>PORT: {{ selectedInstance.mcp_port }}</span>
-              <span v-if="isMf" class="live-coord" :title="'实时坐标'">{{ liveCoord }}</span>
-              <span class="latency-badge" :class="latencyCls" :title="'浏览器→后端延迟（RTT），5 秒刷新一次'">{{ latencyMs === null ? '—' : latencyMs + 'ms' }}</span>
+          <el-tab-pane label="账号" name="account">
+            <div class="account-toolbar">
+              <el-select v-model="selectedProfileId" clearable placeholder="选择账号模板应用到此实例">
+                <el-option v-for="profile in mccStore.accountProfiles" :key="profile.profile_id" :label="`${profile.name} · ${profile.username}`" :value="profile.profile_id" />
+              </el-select>
+              <button class="pixel-btn outline" :disabled="!selectedProfileId" @click="applySelectedProfile">应用模板</button>
+              <button class="pixel-btn outline" @click="showProfileCreate = true">新建模板</button>
             </div>
-            <el-tabs v-model="activeTab" class="mcc-tabs" @tab-change="handleTabChange">
-              <el-tab-pane label="终端" name="terminal">
-                <MccWebTerminal
-                  v-if="selectedInstance"
-                  :instance-id="selectedInstance.instance_id"
-                  :slug="selectedInstance.slug"
-                  :title="selectedInstance.display_name || selectedInstance.slug"
-                  height="480px"
-                  embedded
-                />
-              </el-tab-pane>
-
-              <el-tab-pane label="账号" name="account">
-                <div class="account-toolbar">
-                  <el-select v-model="selectedProfileId" clearable placeholder="选择账号模板应用到此实例">
-                    <el-option v-for="profile in mccStore.accountProfiles" :key="profile.profile_id" :label="`${profile.name} · ${profile.username}`" :value="profile.profile_id" />
-                  </el-select>
-                  <button class="pixel-btn outline" :disabled="!selectedProfileId" @click="applySelectedProfile">应用模板</button>
-                  <button class="pixel-btn outline" @click="showProfileCreate = true">新建模板</button>
-                </div>
-                <el-form :model="accountForm" label-width="130px" class="account-form">
-                  <el-form-item label="登录方式">
-                    <el-select v-model="accountForm.auth_type">
-                      <el-option label="离线模式" value="offline" />
-                      <el-option label="Microsoft 正版" value="microsoft" />
-                      <el-option label="Mojang" value="mojang" />
-                      <el-option label="Yggdrasil / 皮肤站" value="yggdrasil" />
-                      <el-option label="自定义认证" value="custom" />
-                    </el-select>
-                  </el-form-item>
-                  <el-form-item label="用户名/邮箱"><el-input v-model="accountForm.username" /></el-form-item>
-                  <el-form-item label="密码"><el-input v-model="accountForm.password" type="password" show-password :placeholder="accountForm.password_set ? '已保存；留空则不修改' : '可选'" /></el-form-item>
-                  <el-form-item label="认证服务器"><el-input v-model="accountForm.auth_server_url" placeholder="https://auth.example.com" /></el-form-item>
-                  <el-form-item label="API Path"><el-input v-model="accountForm.auth_api_path" placeholder="/api/yggdrasil" /></el-form-item>
-                  <el-form-item label="Authlib Injector"><el-input v-model="accountForm.authlib_injector_path" placeholder="authlib-injector.jar 路径" /></el-form-item>
-                  <el-form-item label="MC 服务器"><el-input v-model="accountForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
-                  <el-form-item label="服务器端口"><el-input-number v-model="accountForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-                  <el-form-item label="游戏版本"><el-input v-model="accountForm.mc_version" /></el-form-item>
-                  <el-form-item label="MCP 端口"><el-input :model-value="accountForm.mcp_port" disabled /></el-form-item>
-                  <el-form-item>
-                    <button class="pixel-btn" type="button" @click="saveAccountConfig">保存 MinecraftClient.ini</button>
-                    <button class="pixel-btn warning" type="button" :disabled="selectedInstance.status !== 'running'" @click="handleRestart(selectedInstance)">保存后重启</button>
-                  </el-form-item>
-                </el-form>
-              </el-tab-pane>
-
-              <el-tab-pane label="文件" name="files">
-                <MccFileManagerPanel
-                  v-if="selectedInstance"
-                  :instance-id="selectedInstance.instance_id"
-                  :slug="selectedInstance.slug"
-                  embedded
-                />
-              </el-tab-pane>
-
-              <el-tab-pane label="背包" name="inventory">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <!-- MF 移动控制台：前后左右/跳/蹲/视角摇杆 -->
-                  <MoveControlPad
-                    v-if="isMf && selectedInstance.bot_id"
-                    :bot-id="selectedInstance.bot_id"
-                  />
-                  <InventoryGrid
-                    :bot-id="selectedInstance.bot_id || ''"
-                    :inventory="inventoryData"
-                    :loading="inventoryLoading"
-                    :clickable="selectedInstance.bot_engine !== 'mineflayer'"
-                    @refresh="fetchInventory"
-                    @action="handleInventoryAction"
-                    @drop="handleInventoryDrop"
-                    @select-hotbar="handleSelectHotbar"
-                    @move="handleInventoryMove"
-                    @use="handleInventoryUse"
-                  />
-                  <!-- 附加箱子：大箱子 UI + 扫描/前往（mineflayer only，2026-08-11） -->
-                  <ContainerPanel
-                    v-if="isMf && selectedInstance.bot_id"
-                    :key="selectedInstance.bot_id"
-                    :bot-id="selectedInstance.bot_id"
-                  />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看背包</div>
-              </el-tab-pane>
-
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="攻击" name="combat">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <CombatPanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看攻击</div>
-              </el-tab-pane>
-
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="功能" name="features">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <FeaturePanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看功能</div>
-              </el-tab-pane>
-
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="插件" name="plugins">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <PluginPanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看插件</div>
-              </el-tab-pane>
-            </el-tabs>
-          </div>
-        </template>
-
-        <!-- 非 MF / 预览不可用：单栏布局 -->
-        <template v-else>
-          <div class="terminal-meta mono">
-            <span>{{ selectedInstance.display_name }}</span>
-            <span>PID: {{ selectedInstance.pid || '--' }}</span>
-            <span>PORT: {{ selectedInstance.mcp_port }}</span>
-            <span v-if="isMf" class="live-coord" :title="'实时坐标'">{{ liveCoord }}</span>
-            <span class="latency-badge" :class="latencyCls" :title="'浏览器→后端延迟（RTT），5 秒刷新一次'">{{ latencyMs === null ? '—' : latencyMs + 'ms' }}</span>
-          </div>
-          <el-tabs v-model="activeTab" class="mcc-tabs" @tab-change="handleTabChange">
-            <el-tab-pane label="终端" name="terminal">
-              <MccWebTerminal
-                v-if="selectedInstance"
-                :instance-id="selectedInstance.instance_id"
-                :slug="selectedInstance.slug"
-                :title="selectedInstance.display_name || selectedInstance.slug"
-                height="480px"
-                embedded
-              />
-            </el-tab-pane>
-
-            <el-tab-pane label="账号" name="account">
-              <div class="account-toolbar">
-                <el-select v-model="selectedProfileId" clearable placeholder="选择账号模板应用到此实例">
-                  <el-option v-for="profile in mccStore.accountProfiles" :key="profile.profile_id" :label="`${profile.name} · ${profile.username}`" :value="profile.profile_id" />
+            <el-form :model="accountForm" label-width="130px" class="account-form">
+              <el-form-item label="登录方式">
+                <el-select v-model="accountForm.auth_type">
+                  <el-option label="离线模式" value="offline" />
+                  <el-option label="Microsoft 正版" value="microsoft" />
+                  <el-option label="Mojang" value="mojang" />
+                  <el-option label="Yggdrasil / 皮肤站" value="yggdrasil" />
+                  <el-option label="自定义认证" value="custom" />
                 </el-select>
-                <button class="pixel-btn outline" :disabled="!selectedProfileId" @click="applySelectedProfile">应用模板</button>
-                <button class="pixel-btn outline" @click="showProfileCreate = true">新建模板</button>
-              </div>
-              <el-form :model="accountForm" label-width="130px" class="account-form">
-                <el-form-item label="登录方式">
-                  <el-select v-model="accountForm.auth_type">
-                    <el-option label="离线模式" value="offline" />
-                    <el-option label="Microsoft 正版" value="microsoft" />
-                    <el-option label="Mojang" value="mojang" />
-                    <el-option label="Yggdrasil / 皮肤站" value="yggdrasil" />
-                    <el-option label="自定义认证" value="custom" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="用户名/邮箱"><el-input v-model="accountForm.username" /></el-form-item>
-                <el-form-item label="密码"><el-input v-model="accountForm.password" type="password" show-password :placeholder="accountForm.password_set ? '已保存；留空则不修改' : '可选'" /></el-form-item>
-                <el-form-item label="认证服务器"><el-input v-model="accountForm.auth_server_url" placeholder="https://auth.example.com" /></el-form-item>
-                <el-form-item label="API Path"><el-input v-model="accountForm.auth_api_path" placeholder="/api/yggdrasil" /></el-form-item>
-                <el-form-item label="Authlib Injector"><el-input v-model="accountForm.authlib_injector_path" placeholder="authlib-injector.jar 路径" /></el-form-item>
-                <el-form-item label="MC 服务器"><el-input v-model="accountForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
-                <el-form-item label="服务器端口"><el-input-number v-model="accountForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-                <el-form-item label="游戏版本"><el-input v-model="accountForm.mc_version" /></el-form-item>
-                <el-form-item label="MCP 端口"><el-input :model-value="accountForm.mcp_port" disabled /></el-form-item>
-                <el-form-item>
-                  <button class="pixel-btn" type="button" @click="saveAccountConfig">保存 MinecraftClient.ini</button>
-                  <button class="pixel-btn warning" type="button" :disabled="selectedInstance.status !== 'running'" @click="handleRestart(selectedInstance)">保存后重启</button>
-                </el-form-item>
-              </el-form>
-            </el-tab-pane>
+              </el-form-item>
+              <el-form-item label="用户名/邮箱"><el-input v-model="accountForm.username" /></el-form-item>
+              <el-form-item label="密码"><el-input v-model="accountForm.password" type="password" show-password :placeholder="accountForm.password_set ? '已保存；留空则不修改' : '可选'" /></el-form-item>
+              <el-form-item label="认证服务器"><el-input v-model="accountForm.auth_server_url" placeholder="https://auth.example.com" /></el-form-item>
+              <el-form-item label="API Path"><el-input v-model="accountForm.auth_api_path" placeholder="/api/yggdrasil" /></el-form-item>
+              <el-form-item label="Authlib Injector"><el-input v-model="accountForm.authlib_injector_path" placeholder="authlib-injector.jar 路径" /></el-form-item>
+              <el-form-item label="MC 服务器"><el-input v-model="accountForm.mc_server_host" placeholder="play.example.com" /></el-form-item>
+              <el-form-item label="服务器端口"><el-input-number v-model="accountForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
+              <el-form-item label="游戏版本">
+                <el-select v-model="accountForm.mc_version" filterable placeholder="选择游戏版本">
+                  <el-option v-for="v in mcVersionOptions" :key="v" :label="v" :value="v" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="MCP 端口"><el-input :model-value="accountForm.mcp_port" disabled /></el-form-item>
+              <el-form-item>
+                <button class="pixel-btn" type="button" @click="saveAccountConfig">保存 MinecraftClient.ini</button>
+                <button class="pixel-btn warning" type="button" :disabled="selectedInstance.status !== 'running'" @click="handleRestart(selectedInstance)">保存后重启</button>
+              </el-form-item>
+            </el-form>
+          </el-tab-pane>
 
-            <el-tab-pane label="文件" name="files">
-              <MccFileManagerPanel
-                v-if="selectedInstance"
-                :instance-id="selectedInstance.instance_id"
-                :slug="selectedInstance.slug"
-                embedded
+          <el-tab-pane label="文件" name="files">
+            <MccFileManagerPanel
+              v-if="selectedInstance"
+              :instance-id="selectedInstance.instance_id"
+              :slug="selectedInstance.slug"
+              embedded
+            />
+          </el-tab-pane>
+
+          <el-tab-pane label="背包" name="inventory">
+            <div v-if="selectedInstance" class="inventory-tab">
+              <!-- MF 移动控制台：前后左右/跳/蹲/视角摇杆 -->
+              <MoveControlPad
+                v-if="isMf && selectedInstance.bot_id"
+                :bot-id="selectedInstance.bot_id"
               />
-            </el-tab-pane>
+              <InventoryGrid
+                :bot-id="selectedInstance.bot_id || ''"
+                :inventory="inventoryData"
+                :loading="inventoryLoading"
+                :clickable="!['mineflayer', 'rust_afk'].includes(selectedInstance.bot_engine || '')"
+                @refresh="fetchInventory"
+                @action="handleInventoryAction"
+                @drop="handleInventoryDrop"
+                @select-hotbar="handleSelectHotbar"
+                @move="handleInventoryMove"
+                @use="handleInventoryUse"
+              />
+              <!-- 附加箱子：大箱子 UI + 扫描/前往（mineflayer only） -->
+              <ContainerPanel
+                v-if="isMf && selectedInstance.bot_id"
+                :key="selectedInstance.bot_id"
+                :bot-id="selectedInstance.bot_id"
+              />
+            </div>
+            <div v-else class="empty-state">选择 Bot 实例查看背包</div>
+          </el-tab-pane>
 
-            <el-tab-pane label="背包" name="inventory">
-              <div v-if="selectedInstance" class="inventory-tab">
-                <MoveControlPad
-                  v-if="isMf && selectedInstance.bot_id"
-                  :bot-id="selectedInstance.bot_id"
-                />
-                <InventoryGrid
-                  :bot-id="selectedInstance.bot_id || ''"
-                  :inventory="inventoryData"
-                  :loading="inventoryLoading"
-                  :clickable="selectedInstance.bot_engine !== 'mineflayer'"
-                  @refresh="fetchInventory"
-                  @action="handleInventoryAction"
-                  @drop="handleInventoryDrop"
-                  @select-hotbar="handleSelectHotbar"
-                  @move="handleInventoryMove"
-                  @use="handleInventoryUse"
-                />
-              </div>
-              <div v-else class="empty-state">选择 Bot 实例查看背包</div>
-            </el-tab-pane>
+          <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="攻击" name="combat">
+            <div v-if="selectedInstance" class="inventory-tab">
+              <CombatPanel :bot-id="selectedInstance.bot_id" />
+            </div>
+            <div v-else class="empty-state">选择 Bot 实例查看攻击</div>
+          </el-tab-pane>
 
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="攻击" name="combat">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <CombatPanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看攻击</div>
-              </el-tab-pane>
+          <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="功能" name="features">
+            <div v-if="selectedInstance" class="inventory-tab">
+              <FeaturePanel :bot-id="selectedInstance.bot_id" />
+            </div>
+            <div v-else class="empty-state">选择 Bot 实例查看功能</div>
+          </el-tab-pane>
 
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="功能" name="features">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <FeaturePanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看功能</div>
-              </el-tab-pane>
-              <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="插件" name="plugins">
-                <div v-if="selectedInstance" class="inventory-tab">
-                  <PluginPanel :bot-id="selectedInstance.bot_id" />
-                </div>
-                <div v-else class="empty-state">选择 Bot 实例查看插件</div>
-              </el-tab-pane>
-            </el-tabs>
-        </template>
+          <el-tab-pane v-if="isMf && selectedInstance?.bot_id" label="插件" name="plugins">
+            <div v-if="selectedInstance" class="inventory-tab">
+              <PluginPanel :bot-id="selectedInstance.bot_id" />
+            </div>
+            <div v-else class="empty-state">选择 Bot 实例查看插件</div>
+          </el-tab-pane>
+        </el-tabs>
       </div>
     </el-drawer>
 
@@ -376,7 +247,11 @@
         <el-form-item label="API Path"><el-input v-model="profileForm.auth_api_path" /></el-form-item>
         <el-form-item label="MC 服务器"><el-input v-model="profileForm.mc_server_host" /></el-form-item>
         <el-form-item label="服务器端口"><el-input-number v-model="profileForm.mc_server_port" :min="1" :max="65535" /></el-form-item>
-        <el-form-item label="游戏版本"><el-input v-model="profileForm.mc_version" /></el-form-item>
+        <el-form-item label="游戏版本">
+                <el-select v-model="profileForm.mc_version" filterable placeholder="选择游戏版本">
+                  <el-option v-for="v in mcVersionOptions" :key="v" :label="v" :value="v" />
+                </el-select>
+              </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showProfileCreate = false">取消</el-button>
@@ -405,6 +280,7 @@ import api from '@/api/client'
 import type { MccAccountConfig, MccAuthType, MccInstance } from '@/api/mccInstance'
 import { mccInstanceApi } from '@/api/mccInstance'
 import { errMsg } from '@/utils/error'
+import { MF_MC_VERSIONS, MCC_MC_VERSIONS } from '@/utils/mcVersions'
 
 const route = useRoute()
 const mccStore = useMccInstanceStore()
@@ -415,6 +291,7 @@ const botStore = useBotStore()
  *  因此必须用 computed 保持响应式，否则切换后仍显示旧引擎的列表 */
 const engine = computed(() => (route.meta.engine as 'mcc' | 'mineflayer') || 'mcc')
 const engineName = computed(() => (engine.value === 'mcc' ? 'MCC' : 'MF'))
+const mcVersionOptions = computed(() => (engine.value === 'mcc' ? MCC_MC_VERSIONS : MF_MC_VERSIONS))
 const pageTitle = computed(() => (engine.value === 'mcc' ? 'MCC 管理' : 'MF 管理'))
 const emptyText = computed(() =>
   engine.value === 'mcc'
@@ -434,47 +311,27 @@ const showProfileCreate = ref(false)
 const detailOpen = ref(false)
 const activeTab = ref<'terminal' | 'account' | 'files' | 'inventory' | 'combat' | 'features' | 'plugins'>('terminal')
 
-// ── MF 实时预览 + 实时坐标（实例详情抽屉顶部） ──
+// ── MF 实时坐标（实例详情抽屉顶部；3D 实时预览已弃用移除） ──
 const isMf = computed(() => engine.value === 'mineflayer')
-const showMfPreview = ref(false)
-const previewCollapsed = ref(true) // 3D 预览默认折叠（需要时展开，省流量/省资源）
-const viewerSrc = ref('')
 const liveCoord = ref('—')
 let coordTimer: number | undefined
-let viewerLoadSeq = 0
+let coordLoadSeq = 0
 
-function viewerBase(botId: string): string {
-  // 每实例独立 viewer 路径：/viewer/<slug>/（反代按 slug 分流到对应端口，2026-08-10）
-  return `${window.location.protocol}//${window.location.hostname}/viewer/${encodeURIComponent(botId)}/`
-}
-
-/** 打开抽屉时：MF 在线实例检测 viewer 可用性（预览保持默认折叠，需要时手动展开） */
-async function setupMfPreview(instance: MccInstance) {
-  showMfPreview.value = false
-  // 预览默认折叠（2026-08-11 需求）：不在此强制展开，仅检测可用性；
-  // 用户点「展开 3D 预览」时才加载 iframe，省流量/省资源。
-  viewerSrc.value = ''
+/** 打开抽屉时：MF 在线实例拉取并轮询实时坐标 */
+async function setupMfCoord(instance: MccInstance) {
   liveCoord.value = '—'
   if (!isMf.value || instance.status !== 'running' || !instance.bot_id) return
-  const seq = ++viewerLoadSeq
+  const seq = ++coordLoadSeq
   try {
-    // 从 MF 状态概览取 viewer_port（实时）与当前坐标
-    const resp = await api.get('/mcc-bots/status/overview?engine=mineflayer')
-    if (seq !== viewerLoadSeq) return
-    const bot = (resp.data?.items || []).find((b: any) => b.bot_id === instance.bot_id)
-    if (!bot) return
-    if (bot.current_location) {
-      liveCoord.value = `x ${Math.round(bot.current_location.x)} y ${Math.round(bot.current_location.y)} z ${Math.round(bot.current_location.z)}`
+    const r = await botApi.getState(instance.bot_id)
+    if (seq !== coordLoadSeq) return
+    const loc = r.data?.result?.location
+    if (loc) {
+      liveCoord.value = `x ${Math.round(loc.x)} y ${Math.round(loc.y)} z ${Math.round(loc.z)}`
     }
-    if (!bot.viewer_port) return
-    showMfPreview.value = true
-    // 仅当用户展开过预览时预加载 src；默认折叠不加载 iframe
-    if (!previewCollapsed.value) await loadPreviewSrc(instance)
   } catch {
-    /* 预览失败不阻塞抽屉 */
+    /* 坐标获取失败不阻塞抽屉 */
   }
-  // 坐标轮询（5s）——viewer iframe 内世界实时，这里只刷新顶部坐标文字。
-  // 用轻量 /state 接口（单 bot），避免每 5s 拉全量 status/overview（含领地/工作计算）。
   if (coordTimer) window.clearInterval(coordTimer)
   coordTimer = window.setInterval(async () => {
     if (!selectedInstance.value?.bot_id || !isMf.value) return
@@ -488,34 +345,8 @@ async function setupMfPreview(instance: MccInstance) {
   }, 5000)
 }
 
-/** 换 viewer token 并加载 iframe（折叠展开时重新加载，token 10 分钟过期） */
-async function loadPreviewSrc(instance: MccInstance) {
-  if (!instance.bot_id) return
-  try {
-    const tokenResp = await api.get('/auth/viewer-token')
-    const token = tokenResp.data?.token
-    viewerSrc.value = token ? `${viewerBase(instance.bot_id)}?t=${encodeURIComponent(token)}` : viewerBase(instance.bot_id)
-  } catch {
-    viewerSrc.value = viewerBase(instance.bot_id)
-  }
-}
-
-/** 折叠 / 展开 3D 预览小窗口（折叠时卸载 iframe 停止连接） */
-async function togglePreview() {
-  if (previewCollapsed.value) {
-    // 展开：重新加载（token 可能已过期）
-    previewCollapsed.value = false
-    if (selectedInstance.value) await loadPreviewSrc(selectedInstance.value)
-  } else {
-    previewCollapsed.value = true
-    viewerSrc.value = ''
-  }
-}
-
-function clearMfPreview() {
-  viewerLoadSeq++
-  showMfPreview.value = false
-  viewerSrc.value = ''
+function clearMfCoord() {
+  coordLoadSeq++
   if (coordTimer) {
     window.clearInterval(coordTimer)
     coordTimer = undefined
@@ -552,7 +383,7 @@ const createForm = reactive({
   mc_username: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.1',
 })
 
 const accountForm = reactive<MccAccountConfig>({
@@ -565,7 +396,7 @@ const accountForm = reactive<MccAccountConfig>({
   authlib_injector_path: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.1',
   mcp_port: 0,
   mcp_auth_token_env: 'MCC_MCP_AUTH_TOKEN',
 })
@@ -580,7 +411,7 @@ const profileForm = reactive({
   authlib_injector_path: '',
   mc_server_host: '',
   mc_server_port: 25565,
-  mc_version: '1.21.1',
+  mc_version: '26.1',
 })
 
 const drawerTitle = computed(() => selectedInstance.value ? `Bot · ${selectedInstance.value.display_name || selectedInstance.value.slug}` : 'Bot')
@@ -656,7 +487,7 @@ async function handleCreate() {
     if (!payload.bot_id) delete payload.bot_id
     await mccStore.createInstance(payload)
     showCreate.value = false
-    Object.assign(createForm, { slug: '', display_name: '', bot_id: '', account_profile_id: null, binary_mode: 'symlink', mc_username: '', mc_server_host: '', mc_server_port: 25565, mc_version: '1.21.1' })
+    Object.assign(createForm, { slug: '', display_name: '', bot_id: '', account_profile_id: null, binary_mode: 'symlink', mc_username: '', mc_server_host: '', mc_server_port: 25565, mc_version: '26.1' })
     ElMessage.success('实例已创建')
   } catch (e: any) {
     ElMessage.error(errMsg(e, '创建实例失败'))
@@ -769,8 +600,8 @@ async function openInstance(instance: MccInstance, tab: 'terminal' | 'account' |
   activeTab.value = tab
   detailOpen.value = true
   await loadActiveTab()
-  // MF 实例：抽屉顶部加载实时 3D 预览 + 坐标
-  await setupMfPreview(instance)
+  // MF 实例：抽屉顶部加载并轮询实时坐标
+  await setupMfCoord(instance)
 }
 
 async function loadActiveTab() {
@@ -897,7 +728,7 @@ async function createProfile() {
   const profile = await mccStore.createProfile({ ...profileForm })
   selectedProfileId.value = profile.profile_id
   showProfileCreate.value = false
-  Object.assign(profileForm, { name: '', auth_type: 'offline', username: '', password: '', auth_server_url: '', auth_api_path: '', authlib_injector_path: '', mc_server_host: '', mc_server_port: 25565, mc_version: '1.21.1' })
+  Object.assign(profileForm, { name: '', auth_type: 'offline', username: '', password: '', auth_server_url: '', auth_api_path: '', authlib_injector_path: '', mc_server_host: '', mc_server_port: 25565, mc_version: '26.1' })
   ElMessage.success('账号模板已创建')
 }
 
@@ -912,7 +743,7 @@ async function applySelectedProfile() {
 watch(detailOpen, (open) => {
   if (!open) {
     selectedInstance.value = null
-    clearMfPreview()
+    clearMfCoord()
   }
 })
 
@@ -947,9 +778,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (latencyTimer) clearInterval(latencyTimer)
   // ⚠️ 2026-10-30 审查修复（中等·定时器泄漏）：
-  //   MF 坐标轮询（coordTimer）原先只在「抽屉关闭」时清（watch(detailOpen) → clearMfPreview）；
+  //   MF 坐标轮询（coordTimer）原先只在「抽屉关闭」时清（watch(detailOpen) → clearMfCoord）；
   //   若用户开着抽屉直接切路由，定时器会常驻并每 5s 继续请求 /mcc-bots/{id}/state。
-  clearMfPreview()
+  clearMfCoord()
 })
 
 // 同一组件在 /mcc-instances 与 /mf-instances 间切换时（组件复用、不重新挂载），
@@ -1059,43 +890,12 @@ watch(
   .live-coord { font-size: 12px; }
   /* 详情抽屉移动端全宽 */
   :deep(.el-drawer) { width: 100% !important; }
-  /* MF 分栏移动端上下堆叠：预览在上，控制台+背包在下 */
-  .detail-panel.split { flex-direction: column; overflow: auto; }
-  .detail-left { min-height: 260px; flex: none; }
-  .preview-frame, .preview-loading { min-height: 240px; }
 }
 @media (max-width: 480px) {
   .actions .pixel-btn { flex: none; font-size: 11px; padding: 4px 8px; }
   .header-actions .pixel-btn { font-size: 11px; padding: 4px 8px; }
   .instance-dir { font-size: 10px; }
 }
-
-/* ── MF 分栏布局：左=实时预览，右=信息+控制台+背包 ── */
-.detail-panel.split {
-  flex-direction: row;
-  gap: 14px;
-  overflow: hidden;
-}
-.detail-left {
-  flex: 1 1 50%;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  background: var(--bg-card);
-}
-.detail-right {
-  flex: 1 1 50%;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: auto;
-}
-.detail-right .mcc-tabs { flex: 1; min-height: 0; }
-.detail-right .mcc-tabs :deep(.el-tabs__content) { overflow: auto; }
 
 .live-coord { color: var(--success); font-size: 13px; }
 /* 延迟指示（详情坐标旁） */
@@ -1112,41 +912,4 @@ watch(
 .latency-mid { color: var(--warning); }
 .latency-bad { color: var(--danger); }
 .latency-off { color: var(--text-muted); }
-.preview-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.preview-title { font-size: 13px; color: var(--accent); font-weight: 600; }
-.preview-hint { font-size: 11px; color: var(--text-muted); }
-.preview-toggle { padding: 2px 10px; font-size: 12px; }
-.preview-expand { padding: 2px 10px; font-size: 12px; margin-right: 4px; }
-.preview-new {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--accent);
-  text-decoration: none;
-  white-space: nowrap;
-}
-.preview-new:hover { text-decoration: underline; }
-.preview-frame {
-  display: block;
-  flex: 1;
-  width: 100%;
-  min-height: 320px;
-  border: none;
-  background: var(--bg-card);
-}
-.preview-loading {
-  flex: 1;
-  min-height: 320px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
-  font-size: 13px;
-}
 </style>

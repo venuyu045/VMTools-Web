@@ -22,6 +22,49 @@
  * 由 MineflayerProcessManager 从 Python 端启动。
  */
 
+// ── 解析命令行参数（必须在加载 mineflayer 前支持 --utf8-compat） ──
+function parseArgs() {
+  const args = {};
+  const raw = process.argv.slice(2);
+  for (let i = 0; i < raw.length; i++) {
+    const token = raw[i];
+    if (!token.startsWith('--')) continue;
+    const key = token.replace(/^--/, '');
+    const val = raw[++i];
+    if (val !== undefined) {
+      const num = Number(val);
+      args[key.replace(/-/g, '_')] = (val !== '' && !isNaN(num)) ? num : val;
+    }
+  }
+  return args;
+}
+
+function parseBoolFlag(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (typeof val === 'boolean') return val;
+  const s = String(val).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return fallback;
+}
+
+const PRE_ARGS = parseArgs();
+
+// ── UTF-8 / CESU-8（Java Modified UTF-8）兼容解码补丁（必须在加载 mineflayer 之前执行） ──
+// 修复 QQ 群桥接插件 / Java 服务端发来的 6 字节代理对 emoji（如 📣）被 Node 解成 6 个 的问题。
+const utf8CompatEnabled = parseBoolFlag(
+  PRE_ARGS.utf8_compat !== undefined ? PRE_ARGS.utf8_compat : process.env.VMT_UTF8_COMPAT,
+  true
+);
+if (utf8CompatEnabled) {
+  try {
+    const { patchProtodefUtf8 } = require('./handlers/utf8_compat');
+    patchProtodefUtf8();
+  } catch (err) {
+    console.error(`[bot_main] utf8 compat patch failed: ${err.message}`);
+  }
+}
+
 // ── 版本白名单扩展（必须在加载 mineflayer 之前执行） ──
 // mineflayer 官方 testedVersions 最高 1.21.11，但数据层 minecraft-data 已支持 26.1。
 // loader.js 从 lib/version.js 解构 latestSupportedVersion 做白名单检查，
@@ -54,24 +97,8 @@ const ANSI = {
   dim: '\x1b[90m',
 };
 
-// ── 解析命令行参数 ──
-function parseArgs() {
-  const args = {};
-  const raw = process.argv.slice(2);
-  for (let i = 0; i < raw.length; i++) {
-    const key = raw[i].replace(/^--/, '');
-    const val = raw[++i];
-    if (val !== undefined) {
-      // 尝试数字转换
-      const num = Number(val);
-      args[key.replace(/-/g, '_')] = isNaN(num) ? val : num;
-    }
-  }
-  return args;
-}
-
 async function main() {
-  const args = parseArgs();
+  const args = PRE_ARGS;
 
   const options = {
     wsPort: args.ws_port || parseInt(process.env.WS_PORT || '44444', 10),
@@ -88,6 +115,19 @@ async function main() {
     viewerPrefix: args.viewer_prefix || process.env.VIEWER_PREFIX || '',
     viewerFirstPerson: args.viewer_first_person === true || args.viewer_first_person === 1 || String(args.viewer_first_person) === 'true',
     viewerDistance: args.viewer_distance || parseInt(process.env.VIEWER_DISTANCE || '6', 10),
+    // 低内存与挂机档位参数（来自 backend/config/afk.yaml）
+    profile: args.profile || process.env.VMT_BOT_PROFILE || 'normal',
+    viewDistance: args.view_distance,
+    disableUnusedPlugins: args.disable_unused_plugins,
+    disablePathfinder: args.disable_pathfinder,
+    disabledHandlers: args.disabled_handlers,
+    unloadFarChunks: args.unload_far_chunks,
+    chunkKeepRadius: args.chunk_keep_radius,
+    chunkPruneIntervalMs: args.chunk_prune_interval_ms,
+    gcIntervalMs: args.gc_interval_ms,
+    warnRssMb: args.warn_rss_mb !== undefined ? Number(args.warn_rss_mb) : 0,
+    foldReplacementChars: parseBoolFlag(args.fold_replacement_chars, true),
+    foldMinRun: args.fold_min_run !== undefined ? Number(args.fold_min_run) : 3,
   };
 
   console.log(`${ANSI.dim}[bot_main]${ANSI.reset} starting mineflayer bot...`);

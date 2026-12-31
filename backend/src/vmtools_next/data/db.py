@@ -86,7 +86,12 @@ def get_engine():
     if _DATABASE_URL.startswith("sqlite"):
         connect_args["check_same_thread"] = False
 
-    _engine = create_engine(_DATABASE_URL, connect_args=connect_args, echo=False)
+    # pool_timeout=5：连接池（默认 5+10）打满时不要无限挂起请求 —— 2026-12-19 全站
+    # 504 事故的教训之一。等不到连接 5 秒就抛 TimeoutError（由上层 500 兜底），
+    # 比请求永远挂着强。
+    _engine = create_engine(
+        _DATABASE_URL, connect_args=connect_args, echo=False, pool_timeout=5
+    )
 
     # SQLite 并发优化：WAL 模式（读写不互斥）+ busy_timeout（写锁等待而非秒失败）
     if _DATABASE_URL.startswith("sqlite"):
@@ -147,7 +152,8 @@ def init_db() -> None:
     # Import all model modules so Base.metadata knows about every table
     from vmtools_next.data.models import (  # noqa: F401
         warehouse, auth, logistics, build, build_map_art, mcc_session, mcc_remote, plugin, monitor, player_tracking,
-        lixiangxiang, scheduled_task, fashion, dispatch, community,
+        lixiangxiang, scheduled_task, fashion, dispatch, community, container_debug, coop_room, mod_settings,
+        material_center,
     )
 
     Base.metadata.create_all(bind=engine)
@@ -244,6 +250,58 @@ def _run_lightweight_migrations(engine) -> None:
                 except Exception as _e:
                     logger.warning("fashion mango columns migration check: {}", _e)
 
+                # ── 合作房间（R3，2026-12-28）：旧库幂等补列 / 唯一索引 ──────
+                # create_all 只建缺失的表，不会给已存在的旧表加列：若旧库已有早期
+                # 草稿版的 coop_* 表，这里按 PRAGMA 结果补齐缺失列（幂等）。
+                try:
+                    cr_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(coop_rooms)")).fetchall()}
+                    if cr_cols:
+                        if "progress_version" not in cr_cols:
+                            conn.execute(text(
+                                "ALTER TABLE coop_rooms ADD COLUMN progress_version INTEGER NOT NULL DEFAULT 0"
+                            ))
+                        if "updated_at" not in cr_cols:
+                            conn.execute(text("ALTER TABLE coop_rooms ADD COLUMN updated_at DATETIME"))
+                        if "created_at" not in cr_cols:
+                            conn.execute(text("ALTER TABLE coop_rooms ADD COLUMN created_at DATETIME"))
+                    crm_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(coop_room_members)")).fetchall()}
+                    if crm_cols:
+                        if "role" not in crm_cols:
+                            conn.execute(text("ALTER TABLE coop_room_members ADD COLUMN role VARCHAR(16) DEFAULT 'member'"))
+                        if "joined_at" not in crm_cols:
+                            conn.execute(text("ALTER TABLE coop_room_members ADD COLUMN joined_at DATETIME"))
+                    cz_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(coop_room_zones)")).fetchall()}
+                    if cz_cols:
+                        if "name" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN name VARCHAR(64) DEFAULT ''"))
+                        if "scope_mode" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN scope_mode VARCHAR(16) DEFAULT 'RADIUS'"))
+                        if "pos1" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN pos1 VARCHAR(64)"))
+                        if "pos2" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN pos2 VARCHAR(64)"))
+                        if "radius" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN radius INTEGER"))
+                        if "updated_at" not in cz_cols:
+                            conn.execute(text("ALTER TABLE coop_room_zones ADD COLUMN updated_at DATETIME"))
+                        # 唯一约束兜底：每人每房最多 1 个合作范围（create_all 不会给旧表补）
+                        conn.execute(text(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_coop_room_zones_room_owner "
+                            "ON coop_room_zones (room_id, owner_user_id)"
+                        ))
+                    cco_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(coop_room_completed)")).fetchall()}
+                    if cco_cols:
+                        if "version" not in cco_cols:
+                            conn.execute(text("ALTER TABLE coop_room_completed ADD COLUMN version INTEGER NOT NULL DEFAULT 0"))
+                        if "updated_at" not in cco_cols:
+                            conn.execute(text("ALTER TABLE coop_room_completed ADD COLUMN updated_at DATETIME"))
+                        conn.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_coop_room_completed_room_version "
+                            "ON coop_room_completed (room_id, version)"
+                        ))
+                except Exception as _e:
+                    logger.warning("coop_room migration check: {}", _e)
+
                 columns = {row[1] for row in conn.execute(text("PRAGMA table_info(mcc_instances)")).fetchall()}
                 if "account_profile_id" not in columns:
                     conn.execute(text("ALTER TABLE mcc_instances ADD COLUMN account_profile_id VARCHAR"))
@@ -267,6 +325,16 @@ def _run_lightweight_migrations(engine) -> None:
                     # 上次上线时间（成员管理「上次上线」列；登录 / 访问网页时更新）
                     if "last_seen_at" not in u_columns:
                         conn.execute(text("ALTER TABLE users ADD COLUMN last_seen_at DATETIME"))
+                    # R6：注册时选择的「申请加入组织」（不直接生效，待管理员 org_action=approve）
+                    if "requested_organization_id" not in u_columns:
+                        conn.execute(text(
+                            "ALTER TABLE users ADD COLUMN requested_organization_id VARCHAR "
+                            "REFERENCES organizations(id)"
+                        ))
+                        conn.execute(text(
+                            "CREATE INDEX IF NOT EXISTS ix_users_requested_organization_id "
+                            "ON users (requested_organization_id)"
+                        ))
                     conn.execute(text(
                         "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_qq_openid "
                         "ON users (qq_openid) WHERE qq_openid IS NOT NULL"
@@ -284,9 +352,9 @@ def _run_lightweight_migrations(engine) -> None:
                         conn.execute(text("ALTER TABLE scan_status ADD COLUMN finished_at DATETIME"))
                 except Exception as _e:
                     logger.warning("scan_status migration check: {}", _e)
-                # container_items / container_item_details 动态增量同步扩展列（updated_at / source）
+                # container_items / container_item_details / warehouse_scan_snapshots 动态增量同步扩展列（updated_at / source）
                 try:
-                    for _tbl in ("container_items", "container_item_details"):
+                    for _tbl in ("container_items", "container_item_details", "warehouse_scan_snapshots"):
                         _cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({_tbl})")).fetchall()}
                         if _cols:
                             if "updated_at" not in _cols:
@@ -329,6 +397,58 @@ def _run_lightweight_migrations(engine) -> None:
                         conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN sleep_z INTEGER"))
                 except Exception as _e:
                     logger.warning("map_art_tasks sleep migration check: {}", _e)
+                # R7：warehouse_groups.organization_id 改 nullable + sort_order / description。
+                # SQLite 不能 ALTER COLUMN 改 NOT NULL → 幂等重建表（CREATE new → copy → drop → rename）。
+                try:
+                    wg_rows = conn.execute(text("PRAGMA table_info(warehouse_groups)")).fetchall()
+                    if wg_rows:
+                        wg_cols = {row[1]: row for row in wg_rows}
+                        org_notnull = int(wg_cols.get("organization_id")[3] or 0) if "organization_id" in wg_cols else 0
+                        if org_notnull or "sort_order" not in wg_cols or "description" not in wg_cols:
+                            fk_row = conn.execute(text("PRAGMA foreign_keys")).fetchone()
+                            fk_was_on = bool(fk_row[0]) if fk_row else False
+                            if fk_was_on:
+                                conn.execute(text("PRAGMA foreign_keys = OFF"))
+                            try:
+                                _sp = conn.begin_nested()
+                                try:
+                                    conn.execute(text("DROP TABLE IF EXISTS warehouse_groups__new"))
+                                    conn.execute(text(
+                                        "CREATE TABLE warehouse_groups__new ("
+                                        " id VARCHAR NOT NULL,"
+                                        " name VARCHAR NOT NULL,"
+                                        " organization_id VARCHAR,"
+                                        " created_at DATETIME,"
+                                        " sort_order INTEGER NOT NULL DEFAULT 0,"
+                                        " description TEXT,"
+                                        " PRIMARY KEY (id),"
+                                        " FOREIGN KEY(organization_id) REFERENCES organizations (id)"
+                                        ")"
+                                    ))
+                                    _sort_expr = "COALESCE(sort_order, 0)" if "sort_order" in wg_cols else "0"
+                                    _desc_expr = "description" if "description" in wg_cols else "NULL"
+                                    _created_expr = "created_at" if "created_at" in wg_cols else "NULL"
+                                    conn.execute(text(
+                                        "INSERT INTO warehouse_groups__new "
+                                        "(id, name, organization_id, created_at, sort_order, description) "
+                                        f"SELECT id, name, organization_id, {_created_expr}, {_sort_expr}, {_desc_expr} "
+                                        "FROM warehouse_groups"
+                                    ))
+                                    conn.execute(text("DROP TABLE warehouse_groups"))
+                                    conn.execute(text("ALTER TABLE warehouse_groups__new RENAME TO warehouse_groups"))
+                                    conn.execute(text(
+                                        "CREATE INDEX IF NOT EXISTS ix_warehouse_groups_organization_id "
+                                        "ON warehouse_groups (organization_id)"
+                                    ))
+                                    _sp.commit()
+                                except Exception:
+                                    _sp.rollback()
+                                    raise
+                            finally:
+                                if fk_was_on:
+                                    conn.execute(text("PRAGMA foreign_keys = ON"))
+                except Exception as _e:
+                    logger.warning("warehouse_groups nullable migration check: {}", _e)
 
             # 定时任务：自动上线/下线开关（2026-08-13）
             try:

@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="warehouse-detail">
     <div class="page-header">
       <h2>仓库详情</h2>
       <div>
@@ -73,7 +73,7 @@
       <div class="scan-control">
         <el-select
           v-model="selectedBot"
-          placeholder="选择扫描用 Bot（mineflayer）"
+          placeholder="选择扫描用 Bot（MF / Rust）"
           style="width: 260px; margin-right: 12px"
         >
           <el-option
@@ -130,19 +130,40 @@
           上次扫描 {{ formatTime(scanDiff.prev_scan_time) }} → 本次扫描 {{ formatTime(scanDiff.cur_scan_time) }}
         </p>
         <div class="scan-diff-summary">
-          <span class="diff-chip added">新增 {{ scanDiff.summary.added }}</span>
-          <span class="diff-chip removed">消失 {{ scanDiff.summary.removed }}</span>
-          <span class="diff-chip increased">增多 {{ scanDiff.summary.increased }}</span>
-          <span class="diff-chip decreased">减少 {{ scanDiff.summary.decreased }}</span>
-          <span class="diff-chip unchanged">未变 {{ scanDiff.summary.unchanged }}</span>
+          <span
+            class="diff-chip added"
+            title="上次扫描数量为 0、本次 > 0 的新物品种类"
+          >新品种 {{ scanDiff.summary.added }}</span>
+          <span
+            class="diff-chip removed"
+            title="上次扫描数量 > 0、本次已归零的物品种类"
+          >已清空 {{ scanDiff.summary.removed }}</span>
+          <span
+            class="diff-chip increased"
+            title="上次和本次都有、且数量增加的物品种类"
+          >增多 {{ scanDiff.summary.increased }}</span>
+          <span
+            class="diff-chip decreased"
+            title="上次和本次都有、且数量减少（未归零）的物品种类"
+          >减少 {{ scanDiff.summary.decreased }}</span>
+          <span
+            class="diff-chip unchanged"
+            title="上次和本次数量完全相同的物品种类"
+          >未变 {{ scanDiff.summary.unchanged }}</span>
         </div>
-        <el-table v-if="scanDiff.items.length" :data="scanDiff.items" size="small" max-height="420" style="margin-top: 12px">
+        <p class="scan-diff-legend">按物品种类统计：新品种（0→有）· 已清空（有→0）· 增多（已有变多）· 减少（已有变少）· 未变</p>
+        <el-table v-if="scanDiff.items.length" :data="scanDiff.items" size="small" max-height="420" style="margin-top: 10px">
           <el-table-column label="物品" min-width="220">
             <template #default="{ row }">
               <span class="diff-item">
                 <ItemIcon :item-id="row.item_id" :name="row.item_name_zh || row.display_name" :size="22" />
                 <span>{{ row.item_name_zh || row.display_name || row.item_id }}</span>
               </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="类型" width="90">
+            <template #default="{ row }">
+              <span :class="['diff-type-tag', row.change]">{{ diffChangeLabel(row.change) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="上次数量" width="140">
@@ -245,6 +266,17 @@ const emptyScanDiff = (): ScanDiffResponse => ({
 })
 const scanDiff = ref<ScanDiffResponse>(emptyScanDiff())
 
+function diffChangeLabel(change: string): string {
+  switch ((change || '').toLowerCase()) {
+    case 'added': return '新品种'
+    case 'removed': return '已清空'
+    case 'increased': return '增多'
+    case 'decreased': return '减少'
+    case 'unchanged': return '未变'
+    default: return change || '变化'
+  }
+}
+
 async function fetchScanDiff() {
   try {
     const { data } = await warehouseApi.getScanDiff(warehouseId.value)
@@ -291,13 +323,13 @@ async function deleteZone(zoneId: string) {
 }
 
 const availableBots = computed(() => {
-  // 仓库扫描走 Servux（mineflayer），只列出 Mineflayer 引擎实例绑定的 Bot
-  const mfBotIds = new Set(
+  // 仓库扫描支持 mineflayer / rust_afk 全功能引擎实例绑定的 Bot
+  const fullBotIds = new Set(
     mccStore.instances
-      .filter(i => (i.bot_engine || '') === 'mineflayer' && i.bot_id)
+      .filter(i => ['mineflayer', 'rust_afk'].includes(i.bot_engine || '') && i.bot_id)
       .map(i => i.bot_id as string)
   )
-  return botStore.bots.filter(b => mfBotIds.has(b.bot_id))
+  return botStore.bots.filter(b => fullBotIds.has(b.bot_id))
 })
 
 const isScanning = computed(() =>
@@ -439,6 +471,13 @@ onBeforeUnmount(() => {
 .diff-chip.increased { color: #e6a23c; }
 .diff-chip.decreased { color: #409eff; }
 .diff-chip.unchanged { color: var(--text-secondary); }
+.scan-diff-legend { color: var(--text-muted); font-size: 12px; margin: 6px 0 0; }
+.diff-type-tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid currentColor; white-space: nowrap; }
+.diff-type-tag.added { color: #67c23a; }
+.diff-type-tag.removed { color: #f56c6c; }
+.diff-type-tag.increased { color: #e6a23c; }
+.diff-type-tag.decreased { color: #409eff; }
+.diff-type-tag.unchanged { color: var(--text-secondary); }
 .diff-item { display: flex; align-items: center; gap: 6px; }
 .diff-delta { font-weight: 600; }
 .diff-delta.plus { color: #67c23a; }
@@ -456,12 +495,14 @@ onBeforeUnmount(() => {
   .scan-control .el-select { width: 100% !important; margin-right: 0 !important; }
   .scan-control .el-button { margin-left: 0; }
   .scan-hint { font-size: 12px; line-height: 1.6; }
-  /* 表格横向滚动（el-table 自带，确保不挤压列） */
-  :deep(.el-table) { min-width: 560px; }
+  /* 2026-12-28 R12-7：原 `min-width:560px` 会把表格撑出 el-card 被裁切 → 改 0，
+     由 el-table 自带横向滚动 + 外层 overflow-x:auto 兜底（窄屏不裁切）。 */
+  :deep(.el-table) { min-width: 0; width: 100%; }
+  .warehouse-detail :deep(.el-card__body) { overflow-x: auto; }
 }
 @media (max-width: 480px) {
   .zone-form .el-input,
   .zone-form .el-input-number { width: 100% !important; }
-  :deep(.el-table) { min-width: 480px; }
+  :deep(.el-table) { min-width: 0; }
 }
 </style>

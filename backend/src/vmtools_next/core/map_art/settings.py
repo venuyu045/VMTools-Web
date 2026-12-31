@@ -106,6 +106,8 @@ class MapArtSettings:
     sleep_min_sleep_s: float = 5.0
     sleep_max_wait_s: float = 300.0
     sleep_go_command: str = ""
+    # 睡觉点距建造区告警阈值（格；0=关闭）。默认只提示不硬拦截（2026-12-28 R12-5）
+    sleep_max_distance: int = 128
     # ── 移动 / 放置 / 传送兜底 ──
     move_retries: int = 2
     place_retries: int = 3
@@ -187,6 +189,7 @@ class MapArtSettings:
             sleep_min_sleep_s=_f(cfg, "map_art_sleep_min_sleep_s", 5.0, lo=2.0),
             sleep_max_wait_s=_f(cfg, "map_art_sleep_max_wait_s", 300.0, lo=30.0),
             sleep_go_command=_s(cfg, "map_art_sleep_go_command", "").strip(),
+            sleep_max_distance=_i(cfg, "map_art_sleep_max_distance", 128, lo=0, hi=100000),
             move_retries=_i(cfg, "map_art_move_retries", 2, lo=1),
             place_retries=_i(cfg, "map_art_place_retries", 3, lo=1),
             verify_y_tol=_f(cfg, "map_art_verify_y_tol", 1.0, lo=0.5),

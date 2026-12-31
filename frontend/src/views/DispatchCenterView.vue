@@ -12,7 +12,7 @@
         </div>
       </template>
 
-      <div v-if="!server" class="sp-empty">服务器状态未就绪（等待调度后端 B 提供 /api/dispatch/server，当前展示占位）</div>
+      <div v-if="!server" class="sp-empty">服务器状态未就绪</div>
       <template v-else>
         <div class="sp-metrics">
           <div class="sp-metric">
@@ -83,15 +83,15 @@
     <div class="stats-row">
       <div class="stat-item">
         <span class="stat-value" style="color: var(--chart-1)">{{ stats.running }}</span>
-        <div><div class="stat-label">运行中</div><div class="stat-sub">任务</div></div>
+        <div><div class="stat-label">运行中</div></div>
       </div>
       <div class="stat-item">
         <span class="stat-value" style="color: var(--chart-2)">{{ stats.queued }}</span>
-        <div><div class="stat-label">排队中</div><div class="stat-sub">等待调度</div></div>
+        <div><div class="stat-label">排队中</div></div>
       </div>
       <div class="stat-item">
         <span class="stat-value" style="color: var(--chart-3)">{{ stats.completed }}</span>
-        <div><div class="stat-label">已完成</div><div class="stat-sub">历史记录</div></div>
+        <div><div class="stat-label">已完成</div></div>
       </div>
       <div class="stat-item">
         <span class="stat-value" style="color: var(--chart-5)">{{ stats.bot_idle }}<span class="stat-slash">/{{ stats.bot_total }}</span></span>
@@ -103,13 +103,12 @@
     <div class="section">
       <div class="section-header">
         <h3 class="section-title">Bot 状态与任务排布</h3>
-        <span class="section-sub">区域 / 血量饱食 / 坐标 / 当前动作 / 背包 / AFK / 任务队列</span>
       </div>
-      <div v-if="!botCards.length" class="empty-text">-- 暂无 Bot --</div>
+      <div v-if="!botCards.length" class="empty-text">暂无 Bot</div>
       <div v-else class="bot-grid">
         <div v-for="bot in botCards" :key="bot.bot_id" class="bot-card">
           <div class="bot-head">
-            <span class="engine-badge" :class="bot.engine === 'mcc' ? 'mcc' : 'mineflayer'">{{ (bot.engine || 'MF').toUpperCase().slice(0, 3) }}</span>
+            <span class="engine-badge" :class="bot.engine === 'mcc' ? 'mcc' : (bot.engine === 'rust_afk' ? 'rust_afk' : 'mineflayer')">{{ bot.engine === 'rust_afk' ? 'RUS' : (bot.engine || 'MF').toUpperCase().slice(0, 3) }}</span>
             <span class="bot-name">{{ bot.name }}</span>
             <span class="bot-online" :class="bot.online ? 'on' : 'off'">{{ bot.online ? '在线' : '离线' }}</span>
           </div>
@@ -833,7 +832,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.dispatch-center { display: flex; flex-direction: column; gap: 20px; }
+.dispatch-center { display: flex; flex-direction: column; gap: 14px; }
 
 /* 服务器面板 */
 .server-panel :deep(.el-card__header) { padding: 12px 16px; }
@@ -843,14 +842,14 @@ onBeforeUnmount(() => {
 .sp-spacer { flex: 1; }
 .sp-updated { font-size: 12px; color: var(--text-muted); }
 .sp-empty { color: var(--text-muted); font-size: 13px; padding: 10px 0; }
-.sp-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
-.sp-metric { background: var(--bg-hover); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.sp-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin-bottom: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); overflow: hidden; background: var(--border-subtle); }
+.sp-metric { background: var(--bg-card); padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .sp-metric-label { font-size: 12px; color: var(--text-muted); }
-.sp-metric-val { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+.sp-metric-val { font-size: 15px; font-weight: 600; color: var(--text-primary); }
 .sp-metric-val.danger { color: var(--danger); }
 .sp-metric-val.warn { color: var(--warning); }
 .sp-metric-val.success { color: var(--success); }
-.sp-config { border-top: 1px dashed var(--border-subtle); padding-top: 10px; }
+.sp-config { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
 .sp-form { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .sp-form :deep(.el-form-item) { margin-bottom: 6px; }
 .sp-num { width: 110px; }
@@ -858,17 +857,16 @@ onBeforeUnmount(() => {
 .sp-history { margin-top: 8px; }
 
 /* 统计 */
-.stats-row { display: flex; gap: 16px; flex-wrap: wrap; }
-.stat-item { flex: 1 1 150px; min-width: 160px; background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); padding: 16px 18px; display: flex; align-items: center; gap: 14px; }
+.stats-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.stat-item { flex: 1 1 150px; min-width: 160px; background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 12px 14px; display: flex; align-items: center; gap: 12px; }
 .stat-value { font-size: 26px; font-family: var(--font-display); letter-spacing: -0.8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stat-slash { font-size: 13px; color: var(--text-muted); }
 .stat-label { font-size: 14px; color: var(--text-primary); font-weight: 600; }
 .stat-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
-.section { display: flex; flex-direction: column; gap: 12px; }
+.section { display: flex; flex-direction: column; gap: 10px; }
 .section-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.section-title { font-family: var(--font-display); font-size: 20px; font-weight: 400; letter-spacing: -0.5px; color: var(--text-primary); margin: 0; }
-.section-sub { font-size: 12px; color: var(--text-muted); }
+.section-title { font-family: var(--font-display); font-size: 18px; font-weight: 400; letter-spacing: -0.5px; color: var(--text-primary); margin: 0; }
 .header-tools { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .task-tabs { margin: 0; }
 .task-tabs :deep(.el-tabs__header) { margin-bottom: 0 !important; }
@@ -884,14 +882,15 @@ onBeforeUnmount(() => {
 .mono { font-variant-numeric: tabular-nums; }
 
 /* Bot 卡片 */
-.bot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
-.bot-card { background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--shadow-sm); }
+.bot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+.bot-card { background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .bot-head { display: flex; align-items: center; gap: 8px; }
-.engine-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; padding: 2px 8px; border-radius: 999px; flex-shrink: 0; }
+.engine-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; padding: 2px 6px; border-radius: 3px; flex-shrink: 0; }
 .engine-badge.mineflayer, .engine-badge.mf { background: var(--accent-soft); color: var(--accent); }
+.engine-badge.rust_afk { background: rgba(34, 197, 94, 0.14); color: #16a34a; }
 .engine-badge.mcc { background: var(--info-bg); color: var(--info); }
 .bot-name { font-size: 14px; font-weight: 600; color: var(--text-primary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bot-online { font-size: 11px; padding: 1px 8px; border-radius: 999px; flex-shrink: 0; }
+.bot-online { font-size: 11px; padding: 1px 6px; border-radius: 3px; flex-shrink: 0; }
 .bot-online.on { background: var(--success-bg); color: var(--success); }
 .bot-online.off { background: var(--bg-hover); color: var(--text-muted); }
 .bot-tags-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -909,18 +908,18 @@ onBeforeUnmount(() => {
 .inv-item { display: flex; align-items: center; gap: 2px; background: var(--bg-hover); border: 1px solid var(--border-subtle); border-radius: 4px; padding: 2px 4px; }
 .inv-icon { border-radius: 2px; }
 .inv-count { font-size: 11px; color: var(--text-secondary); }
-.afk-box { border-top: 1px dashed var(--border-subtle); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.afk-box { border-top: 1px solid var(--border-subtle); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .afk-head { display: flex; align-items: center; justify-content: space-between; }
 .afk-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .afk-strategy { width: 100px; }
 .afk-interval { width: 82px; }
 .afk-unit { font-size: 11px; color: var(--text-muted); }
 .afk-cmd { margin-top: 2px; }
-.queue-box { border-top: 1px dashed var(--border-subtle); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.queue-box { border-top: 1px solid var(--border-subtle); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .queue-head { display: flex; align-items: center; justify-content: space-between; }
 .queue-item { display: flex; align-items: center; gap: 5px; font-size: 12px; }
 .q-seq { font-size: 11px; color: var(--text-muted); width: 16px; }
-.q-type { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; flex-shrink: 0; }
+.q-type { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 3px; flex-shrink: 0; }
 .q-type.map_art { background: var(--accent-soft); color: var(--accent); }
 .q-type.logistics { background: var(--info-bg); color: var(--info); }
 .q-type.scan { background: var(--bg-active); color: var(--text-secondary); }
@@ -931,13 +930,11 @@ onBeforeUnmount(() => {
 .queue-add-prio { width: 78px; }
 
 /* 任务列表徽章 */
-.task-type { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; flex-shrink: 0; }
-.task-type.map_art { background: var(--accent-soft); color: #A94E2C; }
-[data-theme="dark"] .task-type.map_art { color: var(--accent); }
+.task-type { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 3px; flex-shrink: 0; }
+.task-type.map_art { background: var(--accent-soft); color: var(--accent-active); }
 .task-type.logistics { background: var(--info-bg); color: var(--info); }
-.task-type.scan { background: rgba(138, 154, 91, 0.18); color: #55622F; }
-[data-theme="dark"] .task-type.scan { color: #9CAB6B; }
-.task-status { font-size: 11px; padding: 1px 8px; border-radius: 999px; flex-shrink: 0; }
+.task-type.scan { background: var(--success-bg); color: var(--success); }
+.task-status { font-size: 11px; padding: 1px 6px; border-radius: 3px; flex-shrink: 0; }
 .task-status.running { background: var(--accent-soft); color: var(--accent-hover); }
 .task-status.pending, .task-status.draft { background: var(--warning-bg); color: var(--warning); }
 .task-status.paused { background: var(--bg-active); color: var(--text-secondary); }
@@ -955,7 +952,7 @@ onBeforeUnmount(() => {
   .sp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 768px) {
-  .dispatch-center { gap: 16px; }
+  .dispatch-center { gap: 12px; }
   .stats-row { gap: 10px; }
   .stats-row .stat-item { flex: 1 1 calc(50% - 10px); min-width: 140px; padding: 14px; }
   .stat-value { font-size: 22px; }

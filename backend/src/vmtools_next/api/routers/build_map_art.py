@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -177,29 +179,34 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     #   API 手动启动 / TaskScheduler 队列 / 定时任务三路共用本函数 → 完全同源。
     build_mode = resolve_build_mode(task)
 
-    # 地图画建造仅支持 mineflayer 引擎：所有 bot 必须为 MF，且只从 mineflayer pool 取 client
+    # 地图画建造支持 mineflayer / rust_afk 全功能引擎
     from vmtools_next.main import get_pool_for_engine
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     bot_mcps = {}
     assignments = db.query(MapArtBotAssignment).filter(
         MapArtBotAssignment.task_id == task_id
     ).all()
     for ba in assignments:
         engine = resolve_bot_engine(ba.bot_id, db)
-        if engine != "mineflayer":
-            return False, f"地图画建造仅支持 Mineflayer Bot：{ba.bot_id} 的引擎为 {engine}"
+        if not is_full_feature_engine(engine):
+            return False, f"地图画建造仅支持 Mineflayer / Rust Bot：{ba.bot_id} 的引擎为 {engine}"
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
         err = ensure_available_for_work(db, ba.bot_id, "地图画")
         if err:
             return False, err
-        pool = get_pool_for_engine("mineflayer")
+        pool = get_pool_for_engine(engine)
         client = pool.get_client(ba.bot_id) if pool else None
         if client:
+            if engine == "rust_afk" and hasattr(client, "_send_request"):
+                try:
+                    await client._send_request("enable_world", {"enabled": True}, timeout=5.0)
+                except Exception as _ew_exc:
+                    logger.warning("[%s] rust_afk %s enable_world 失败: %s", task_id, ba.bot_id, _ew_exc)
             bot_mcps[ba.bot_id] = (ba.bot_name or ba.bot_id, client)
 
     if not bot_mcps:
-        return False, "没有可用的 Mineflayer Bot（未连接）"
+        return False, "没有可用的 Mineflayer / Rust Bot（未连接）"
 
     # ── 方案B：打印机引擎承接（build_mode="printer"）──
     if build_mode == "printer":
@@ -212,28 +219,36 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
         return ok, msg
 
     # 非 printer 模式（column/strip）仍需全量 layers 重建供旧协调器使用；仅在此时才读全表。
-    from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
-    _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
-    _layers: dict[int, list[tuple[int, int, int, str]]] = {}
-    _ox, _oy, _oz = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
-    for _r in _rows:
-        _layers.setdefault(_r.y - _oy, []).append(
-            (_r.x - _ox, _r.y - _oy, _r.z - _oz, _r.expected_block))
+    # 2026-12-23 v0.4.0 QA P0-2a：默认 column 任务也走这里 → 原 db.query(_MABS).all() + _layers 循环
+    # + create_coordinator 的 _build_2d_matrix 全是同步全表（470k 行秒级）→ 全部 asyncio.to_thread。
+    def _load_nonprinter_layers_sync():
+        from vmtools_next.data.models.build_map_art import MapArtBlockState as _MABS
+        _rows = db.query(_MABS).filter(_MABS.task_id == task_id).all()
+        layers: dict[int, list[tuple[int, int, int, str]]] = {}
+        ox_, oy_, oz_ = task.origin_x or 0, task.origin_y or 0, task.origin_z or 0
+        for _r in _rows:
+            layers.setdefault(_r.y - oy_, []).append(
+                (_r.x - ox_, _r.y - oy_, _r.z - oz_, _r.expected_block))
+        return layers
+
+    _layers = await asyncio.to_thread(_load_nonprinter_layers_sync)
     if not _layers:
         return False, "任务无方块数据（投影解析结果缺失），无法启动"
 
-    coord = create_coordinator(
-        task_id=task_id,
-        projection_data={
-            "layers": _layers,
-            "regions": {"Main": {
-                "size": {"x": task.projection_size_x, "z": task.projection_size_z},
-            }},
-        },
-        origin_x=task.origin_x,
-        origin_y=task.origin_y,
-        origin_z=task.origin_z,
-        build_mode=build_mode,
+    coord = await asyncio.to_thread(
+        lambda: create_coordinator(
+            task_id=task_id,
+            projection_data={
+                "layers": _layers,
+                "regions": {"Main": {
+                    "size": {"x": task.projection_size_x, "z": task.projection_size_z},
+                }},
+            },
+            origin_x=task.origin_x,
+            origin_y=task.origin_y,
+            origin_z=task.origin_z,
+            build_mode=build_mode,
+        )
     )
 
     try:
@@ -256,6 +271,81 @@ async def _broadcast_task_queue() -> None:
         await sio.emit("task_queue_update", {"ts": datetime.now(timezone.utc).isoformat()})
     except Exception:
         pass
+
+
+# ──────────────────────────────────────────────
+# 2026-12-23 v0.4.0 P-1：地图画启停快路径
+# ──────────────────────────────────────────────
+# control_task 是 async 路由，execute_map_art_start 里的全表 count / build_targets
+# 都在主事件循环上同步跑（秒级）→ 所有 HTTP 排队 15s+。改为：先把 status=running
+# 落库，再把 execute_map_art_start 丢到 asyncio 后台任务（独立 Session）执行，
+# HTTP 立刻返回。
+_STARTING_TASKS: set[str] = set()
+# 持有后台 Task 的强引用，避免 asyncio 只弱引用导致任务中途被 GC（完成后回调移除）
+_BACKGROUND_START_TASKS: set[asyncio.Task] = set()
+
+
+async def _run_map_art_start_background(task_id: str) -> None:
+    """后台执行 execute_map_art_start（用独立 Session —— 请求的 db Session 已 close）。
+
+    成功：什么都不用做（execute_map_art_start 自己注册 coordinator）。
+    失败：task.status=failed + error_message + commit + _broadcast_task_queue()。
+    无论成败 finally 把 task_id 从 _STARTING_TASKS 移除（允许后续重试）。
+    """
+    try:
+        from vmtools_next.data.db import get_session_factory
+
+        db = get_session_factory()()
+        try:
+            try:
+                ok, msg = await execute_map_art_start(task_id, db)
+            except Exception as e:  # noqa: BLE001
+                logger.exception("[%s] 地图画任务后台启动异常", task_id)
+                ok, msg = False, f"启动失败：{e}"
+            if not ok:
+                try:
+                    # QA P1-4：execute_map_art_start 的异常可能把 Session 弄成 PendingRollback →
+                    # 先 rollback 再查（否则 db.query 再抛，task 永远卡 running）。
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
+                    if task is not None and task.status == "running":
+                        task.status = "failed"
+                        task.error_message = msg
+                        db.commit()
+                except Exception:
+                    logger.exception("[%s] 地图画任务后台启动失败后写 failed 状态异常", task_id)
+                await _broadcast_task_queue()
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
+    except Exception:
+        logger.exception("[%s] 地图画任务后台启动流程异常", task_id)
+    finally:
+        _STARTING_TASKS.discard(task_id)
+
+
+def _spawn_map_art_start_background(task_id: str) -> bool:
+    """把 execute_map_art_start 丢到后台（调用前必须已把 task.status=running 落库）。
+
+    回 True=已起后台；False=该 task 已有一个启动在跑（QA P1-5：调用方必须据此回 400，
+    不能静默当作成功返回 200）。
+    """
+    if task_id in _STARTING_TASKS:
+        return False
+    _STARTING_TASKS.add(task_id)
+    try:
+        _t = asyncio.create_task(_run_map_art_start_background(task_id))
+    except Exception:
+        _STARTING_TASKS.discard(task_id)
+        raise
+    _BACKGROUND_START_TASKS.add(_t)
+    _t.add_done_callback(_BACKGROUND_START_TASKS.discard)
+    return True
 
 
 # ──────────────────────────────────────────────
@@ -545,13 +635,13 @@ async def create_task(
         logger.warning("[map-art] printer 模式仅支持单 Bot，忽略其余 %d 个：%s",
                        len(data.bot_ids) - 1, data.bot_ids[1:])
         data.bot_ids = data.bot_ids[:1]
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     for bid in data.bot_ids:
         engine = resolve_bot_engine(bid, db)
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             raise HTTPException(
                 status_code=400,
-                detail=f"地图画建造仅支持 Mineflayer Bot：{bid} 的引擎为 {engine}",
+                detail=f"地图画建造仅支持 Mineflayer / Rust Bot：{bid} 的引擎为 {engine}",
             )
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
@@ -747,6 +837,108 @@ def list_tasks(
     }
 
 
+# ──────────────────────────────────────────────
+# 2026-12-23 v0.4.0 P-2/P-3：get_task 的 _placed_by_mat 30s TTL 缓存
+# ──────────────────────────────────────────────
+# get_task 原来每次都跑 map_art_block_states 全表 GROUP BY expected_block
+# （737k 行实测 ~5.8s）→ 30s TTL 内存缓存（key=task_id），命中 0 次 DB。
+# 同 app.py::_material_placed_map 的 30s 经验（不 import app.py）。
+_PLACED_BY_MAT_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
+_PLACED_BY_MAT_CACHE_TTL = 30.0
+_PLACED_BY_MAT_CACHE_LOCK = threading.Lock()
+# 同一 task 的并发首次加载只放一个线程去查（single-flight），其余等它的结果
+_PLACED_BY_MAT_INFLIGHT: dict[str, threading.Event] = {}
+
+
+def _placed_by_mat_cache_get(task_id: str, now: Optional[float] = None) -> Optional[dict[str, int]]:
+    """读 _placed_by_mat 的 30s TTL 缓存；未命中/已过期返回 None（供测试/内部用）。"""
+    with _PLACED_BY_MAT_CACHE_LOCK:
+        hit = _PLACED_BY_MAT_CACHE.get(task_id)
+        if hit is None:
+            return None
+        ts, val = hit
+        if (time.time() if now is None else now) - ts >= _PLACED_BY_MAT_CACHE_TTL:
+            _PLACED_BY_MAT_CACHE.pop(task_id, None)
+            return None
+        return dict(val)
+
+
+def _placed_by_mat_cache_set(task_id: str, val: dict[str, int],
+                             now: Optional[float] = None) -> None:
+    """写 _placed_by_mat 缓存（记录写入时刻，TTL 30s）。"""
+    with _PLACED_BY_MAT_CACHE_LOCK:
+        _PLACED_BY_MAT_CACHE[task_id] = (time.time() if now is None else now, dict(val))
+
+
+def _placed_by_mat_cache_clear(task_id: Optional[str] = None) -> None:
+    """清 _placed_by_mat 缓存：task_id=None 全清；否则只清该任务（供测试/control 后用）。"""
+    with _PLACED_BY_MAT_CACHE_LOCK:
+        if task_id is None:
+            _PLACED_BY_MAT_CACHE.clear()
+        else:
+            _PLACED_BY_MAT_CACHE.pop(task_id, None)
+
+
+def _evict_material_placed_cache(task_id: str) -> None:
+    """2026-12-23 v0.4.0 P-5：control 改状态后清该任务的 _placed_by_mat 缓存，防陈旧。"""
+    _placed_by_mat_cache_clear(task_id)
+
+
+def _placed_by_mat_query(db: Session, task_id: str) -> dict[str, int]:
+    """按 expected_block 聚合 placed=True 的行数（原 get_task 内联查询，SQL 不动）。"""
+    from sqlalchemy import func as _func
+
+    out: dict[str, int] = {}
+    try:
+        _agg_rows = db.query(
+            MapArtBlockState.expected_block, _func.count(),
+        ).filter(
+            MapArtBlockState.task_id == task_id,
+            MapArtBlockState.placed.is_(True),
+        ).group_by(MapArtBlockState.expected_block).all()
+        for _eb, _cnt in _agg_rows:
+            _key = str(_eb or "").split("[")[0]
+            out[_key] = _cnt
+    except Exception:
+        pass  # 聚合失败回退原 placed_count（保持接口可用）
+    return out
+
+
+def _placed_by_mat_get(db: Session, task_id: str) -> dict[str, int]:
+    """get_task 的 _placed_by_mat：30s TTL 缓存 + single-flight（锁只护缓存，不跨查询持有）。"""
+    hit = _placed_by_mat_cache_get(task_id)
+    if hit is not None:
+        return hit
+
+    # single-flight：只有第一个线程查 DB，其余等同 key 的 Event 结果，避免并发重复 GROUP BY。
+    with _PLACED_BY_MAT_CACHE_LOCK:
+        # 进锁后再看一次：可能在上面的 get 与进锁之间，别的线程已把缓存填好
+        hit = _PLACED_BY_MAT_CACHE.get(task_id)
+        if hit is not None and (time.time() - hit[0]) < _PLACED_BY_MAT_CACHE_TTL:
+            return dict(hit[1])
+        ev = _PLACED_BY_MAT_INFLIGHT.get(task_id)
+        if ev is None:
+            ev = threading.Event()
+            _PLACED_BY_MAT_INFLIGHT[task_id] = ev
+            leader = True
+        else:
+            leader = False
+
+    if not leader:
+        ev.wait(timeout=30.0)
+        hit = _placed_by_mat_cache_get(task_id)
+        return hit if hit is not None else {}
+
+    try:
+        out = _placed_by_mat_query(db, task_id)
+        _placed_by_mat_cache_set(task_id, out)
+        return dict(out)
+    finally:
+        with _PLACED_BY_MAT_CACHE_LOCK:
+            _PLACED_BY_MAT_INFLIGHT.pop(task_id, None)
+        ev.set()
+
+
 @router.get("/tasks/{task_id}")
 def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_admin)):
     """Get full task details including materials and bot assignments."""
@@ -780,20 +972,9 @@ def get_task(task_id: str, db: Session = Depends(get_db), user=Depends(require_a
     # 2026-08-16 审查修复：MapArtMaterial.placed_count 无更新路径 → 材料面板进度恒 0。
     # 以实际方块状态为准聚合：按 expected_block 分组统计 placed=True 的行数
     # （16384 行 × 一次 GROUP BY，索引友好；去 [ 后缀兼容组件数据）。
-    from sqlalchemy import func as _func
-    _placed_by_mat: dict[str, int] = {}
-    try:
-        _agg_rows = db.query(
-            MapArtBlockState.expected_block, _func.count(),
-        ).filter(
-            MapArtBlockState.task_id == task_id,
-            MapArtBlockState.placed.is_(True),
-        ).group_by(MapArtBlockState.expected_block).all()
-        for _eb, _cnt in _agg_rows:
-            _key = str(_eb or "").split("[")[0]
-            _placed_by_mat[_key] = _cnt
-    except Exception:
-        pass  # 聚合失败回退原 placed_count（保持接口可用）
+    # 2026-12-23 v0.4.0 P-2/P-3：该全表 GROUP BY 实测 ~5.8s → 30s TTL 缓存
+    # （_placed_by_mat_get），命中 0 次 DB；聚合 SQL 本身不变。
+    _placed_by_mat: dict[str, int] = _placed_by_mat_get(db, task_id)
 
     # 方案B：printer 承接 —— REST 用 sweeper/multi-strip 实时 done 按 bot_id 回填
     _plive: dict = {}
@@ -937,6 +1118,8 @@ def update_task(task_id: str, data: TaskUpdateRequest,
             invalidate_db_placed_cache(task_id)
         except Exception:
             pass
+        # 2026-12-23 v0.4.0 P-5：原点平移把 placed 全清 → 同步清 _placed_by_mat 缓存
+        _placed_by_mat_cache_clear(task_id)
     db.commit()
     return {
         "task_id": task_id,
@@ -961,6 +1144,10 @@ async def control_task(
 
     # 2026-10-28 P4/A3：column/strip 双模式统一取协调器（列式任务此前取不到 → 暂停/停止静默失效）
     coordinator = resolve_coordinator(task_id)
+
+    # 2026-12-23 v0.4.0 P-1：同一 task 的后台启动还在准备中 → 防重入（再收到 start/resume 400）
+    if data.action in ("start", "resume") and task_id in _STARTING_TASKS:
+        raise HTTPException(status_code=400, detail=f"任务当前状态（{task.status}）无法启动")
 
     if data.action == "start":
         # 2026-08-14：支持从 failed /「未完成的 completed」/ cancelled 回退重启（断点续建）。
@@ -1010,14 +1197,12 @@ async def control_task(
         task.status = "running"
         task.started_at = datetime.now(timezone.utc)
         db.commit()
-        ok, msg = await execute_map_art_start(task_id, db)
-        if not ok:
-            task.status = "failed"
-            task.error_message = msg
-            db.commit()
-            await _broadcast_task_queue()
-            raise HTTPException(status_code=400, detail=msg)
+        # 2026-12-23 v0.4.0 P-1：快路径 —— execute_map_art_start 的全表 count/build_targets
+        # 会在主事件循环上阻塞秒级 → 改为后台独立 Session 执行，HTTP 立即返回。
+        if not _spawn_map_art_start_background(task_id):
+            raise HTTPException(status_code=400, detail="任务正在启动中，请稍候")
         await _broadcast_task_queue()
+        return {"task_id": task_id, "status": "running", "message": "已提交启动，正在准备…"}
 
     elif data.action == "pause":
         if coordinator:
@@ -1056,14 +1241,11 @@ async def control_task(
             if not task.started_at:
                 task.started_at = datetime.now(timezone.utc)
             db.commit()
-            ok, msg = await execute_map_art_start(task_id, db)
-            if not ok:
-                task.status = "failed"
-                task.error_message = msg
-                db.commit()
-                await _broadcast_task_queue()
-                raise HTTPException(status_code=400, detail=msg)
+            # 2026-12-23 v0.4.0 P-1：无协调器 resume 同走快路径（后台独立 Session 执行）
+            if not _spawn_map_art_start_background(task_id):
+                raise HTTPException(status_code=400, detail="任务正在启动中，请稍候")
             await _broadcast_task_queue()
+            return {"task_id": task_id, "status": "running", "message": "已提交启动，正在准备…"}
 
     elif data.action == "stop":
         if coordinator:
@@ -1208,14 +1390,14 @@ async def manage_task_bot(
     # 方案B：运行中的 printer 协调器不支持动态热增删；非运行状态允许自由调整 Bot 列表（切换单 bot 或配置多 bot strip_sweep）
     if resolve_build_mode(task) == "printer" and coordinator is not None:
         raise HTTPException(status_code=400, detail="运行中的 printer 任务不支持增删 Bot，请先停止后再调整")
-    from vmtools_next.core.bot_engine import resolve_bot_engine
+    from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     from vmtools_next.main import get_pool_for_engine
 
     if data.action == "add":
         engine = resolve_bot_engine(data.bot_id, db)
-        if engine != "mineflayer":
+        if not is_full_feature_engine(engine):
             raise HTTPException(status_code=400,
-                                detail=f"地图画建造仅支持 Mineflayer Bot：{data.bot_id} 的引擎为 {engine}")
+                                detail=f"地图画建造仅支持 Mineflayer / Rust Bot：{data.bot_id} 的引擎为 {engine}")
         # 手动标记「工作中」的 bot 不派活（2026-08-13 任务管理）
         from vmtools_next.core.bot_work import ensure_available_for_work
         err = ensure_available_for_work(db, data.bot_id, "地图画")
@@ -1918,21 +2100,52 @@ def put_food_boxes(task_id: str, data: SupplyBoxesRequest, db: Session = Depends
     return {"status": "ok", "boxes": boxes, "global": True}
 
 
+def _sleep_distance_extra(task) -> dict:
+    """睡觉点↔建造区距离校验（2026-12-28 R12-5）：只提示不硬拦截。"""
+    try:
+        from vmtools_next.core.map_art.sleep_distance import evaluate_sleep_point_distance
+        from vmtools_next.core.map_art.settings import MapArtSettings
+
+        st = MapArtSettings.load()
+        sp = None
+        if (task.sleep_x is not None and task.sleep_y is not None
+                and task.sleep_z is not None):
+            sp = (int(task.sleep_x), int(task.sleep_y), int(task.sleep_z))
+        return evaluate_sleep_point_distance(
+            sleep_point=sp,
+            origin=(task.origin_x or 0, task.origin_y or 0, task.origin_z or 0),
+            size=(task.projection_size_x or 0, task.projection_size_z or 0),
+            max_distance=int(getattr(st, "sleep_max_distance", 128) or 0),
+            sleep_go_command=str(getattr(st, "sleep_go_command", "") or ""),
+        )
+    except Exception:
+        return {"configured": False, "distance": None, "too_far": False,
+                "warning": "", "sleep_go_command_warning": ""}
+
+
 @router.get("/tasks/{task_id}/sleep-point")
 def get_sleep_point(task_id: str, db: Session = Depends(get_db), user=Depends(require_admin)):
-    """读取任务睡觉点（2026-08-16）：床的方块坐标；未配置返回 None。"""
+    """读取任务睡觉点（2026-08-16）：床的方块坐标；未配置返回 None。
+
+    2026-12-28 R12-5：附 ``distance`` / ``too_far`` / ``warning`` /
+    ``sleep_go_command_warning``（睡觉点↔建造区距离校验，只提示不拦截）。
+    """
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.sleep_x is None or task.sleep_y is None or task.sleep_z is None:
-        return {"x": None, "y": None, "z": None}
-    return {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z}
+        return {"x": None, "y": None, "z": None, **_sleep_distance_extra(task)}
+    return {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z, **_sleep_distance_extra(task)}
 
 
 @router.put("/tasks/{task_id}/sleep-point")
 def put_sleep_point(task_id: str, data: SleepPointRequest, db: Session = Depends(get_db),
                     user=Depends(require_admin)):
-    """保存任务睡觉点（床的方块坐标，世界坐标）；全 0 → 清空（跳过自动睡觉）。"""
+    """保存任务睡觉点（床的方块坐标，世界坐标）；全 0 → 清空（跳过自动睡觉）。
+
+    2026-12-28 R12-5：保存后立刻返回距离告警（``warning``/``too_far``）——只是提示，
+    不拒绝保存（阈值 ``map_art_sleep_max_distance`` 默认 128，0=关闭）。
+    """
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -1942,7 +2155,8 @@ def put_sleep_point(task_id: str, data: SleepPointRequest, db: Session = Depends
         task.sleep_x, task.sleep_y, task.sleep_z = int(data.x), int(data.y), int(data.z)
     db.commit()
     return {"status": "ok",
-            "sleep_point": {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z}}
+            "sleep_point": {"x": task.sleep_x, "y": task.sleep_y, "z": task.sleep_z},
+            **_sleep_distance_extra(task)}
 
 
 @router.get("/tasks/{task_id}/logs")
@@ -2336,6 +2550,8 @@ def delete_task(task_id: str, db: Session = Depends(get_db), user=Depends(requir
         invalidate_db_placed_cache(task_id)
     except Exception:
         pass
+    # 2026-12-23 v0.4.0 P-5：删除任务后清 _placed_by_mat 缓存，防同 id 陈旧数据
+    _placed_by_mat_cache_clear(task_id)
     # 2026-08-14 审查修复：MapArtSupplyBox 未挂在 MapArtTask 的 relationship 上
     # （无级联），且 SQLite 默认未启用 foreign_keys（ondelete=CASCADE 不生效）→
     # 手动删除任务级补货潜影盒配置，防孤儿数据残留。

@@ -13,20 +13,17 @@ const mineflayer = require('mineflayer');
 const { WebSocketServer } = require('ws');
 const { v4: uuidv4 } = require('uuid');
 
-const { createMovementHandlers } = require('./handlers/movement');
-const { createBlockHandlers } = require('./handlers/blocks');
-const { createInventoryHandlers } = require('./handlers/inventory');
 const { createWorldHandlers } = require('./handlers/world');
 const { createChatHandlers } = require('./handlers/chat');
-const { createServuxHandlers } = require('./handlers/servux');
-const { createCombatHandlers } = require('./handlers/combat');
-const { createSleepHandlers } = require('./handlers/sleep');
-// 打印机插件模块（2026-12-08）：投影驱动的自动建造，逻辑移植自 litematica-printer(Hana)
-const { createPrinterHandlers } = require('./handlers/printer');
-// 村民自动交易（2026-12-15）：坐矿车经过村民时自动买青金石
-const { createVillagerTradeHandlers } = require('./handlers/villager_trade');
-// AI 冰船闭环执行引擎（2026-12-19）：加载离线方案包并按 MC 26.3 协议执行 MPC 追踪
-const { createIceboatHandlers } = require('./handlers/iceboat');
+const { foldReplacementChars } = require('./handlers/utf8_compat');
+const {
+  resolveRuntimeProfile,
+  buildDisabledPluginsMap,
+  installMemoryOptimizers,
+  getMemorySnapshotMb,
+} = require('./handlers/memory_optimizer');
+// 注意：movement / blocks / inventory / servux / combat / sleep / printer / villager_trade
+// 均改为按 runtimeProfile.disabledHandlers 按需 require，避免纯挂机进程加载重型模块（如 printer 单模块 +11.8MB）。
 const {
   createSuccessResponse,
   createErrorResponse,
@@ -83,7 +80,26 @@ async function createBotProcess(options) {
   viewerPrefix = '',
   viewerFirstPerson = false,
   viewerDistance = 6,
+  warnRssMb = 0,
+  foldReplacementChars: enableFoldReplacement = true,
+  foldMinRun = 3,
   } = options;
+
+  // 解析挂机/低内存运行档位（normal | afk | ultra_afk）
+  const runtimeProfile = resolveRuntimeProfile({
+    profile: options.profile,
+    viewDistance: options.viewDistance,
+    disableUnusedPlugins: options.disableUnusedPlugins,
+    disablePathfinder: options.disablePathfinder,
+    disabledHandlers: options.disabledHandlers,
+    unloadFarChunks: options.unloadFarChunks,
+    chunkKeepRadius: options.chunkKeepRadius,
+    chunkPruneIntervalMs: options.chunkPruneIntervalMs,
+    gcIntervalMs: options.gcIntervalMs,
+    statusIntervalMs: statusInterval,
+  });
+  const effectiveStatusInterval = options.statusInterval ? statusInterval : runtimeProfile.statusIntervalMs;
+  const disabledHandlers = runtimeProfile.disabledHandlers;
 
   // ── 1. 创建 mineflayer bot ──
   const botOpts = {
@@ -100,6 +116,19 @@ async function createBotProcess(options) {
     // 踢出（实测所有 bot 登录 1 秒内全被踢）。恢复默认 keepalive（正常回包）。
     // 粒子包 PartialReadError 破坏流的问题由 bot.on('error') 主动重连兜底。
   };
+  if (runtimeProfile.viewDistance > 0) {
+    botOpts.viewDistance = runtimeProfile.viewDistance;
+  }
+  if (runtimeProfile.disableUnusedPlugins) {
+    botOpts.plugins = buildDisabledPluginsMap(true);
+  }
+  console.log(
+    `${ANSI.dim}[mem]${ANSI.reset} profile=${runtimeProfile.profile}` +
+    ` viewDistance=${runtimeProfile.viewDistance || 'default'}` +
+    ` disableUnusedPlugins=${runtimeProfile.disableUnusedPlugins}` +
+    ` disablePathfinder=${runtimeProfile.disablePathfinder}` +
+    ` disabledHandlers=[${[...disabledHandlers].join(',')}]`
+  );
 
   // ── 认证方式处理 ──
   if (auth === 'yggdrasil') {
@@ -156,8 +185,8 @@ async function createBotProcess(options) {
   let printerCleanup = null;
   // 村民自动交易清理回调（断线/停止时关窗、清去重状态）
   let villagerTradeCleanup = null;
-  // AI 冰船清理回调（断线/停止时解除 physicsTick 与 vehicle_move 监听）
-  let iceboatCleanup = null;
+  // 低内存优化器清理回调（区块修剪 / 空闲 GC 定时器）
+  let memoryCleanup = null;
 
   // ── 核心函数: 处理 WS 消息 ──
   function handleWsMessage(ws, raw) {
@@ -213,6 +242,10 @@ async function createBotProcess(options) {
 
     // ── 事件绑定 ──
     bot.once('inject_allowed', () => {
+      if (runtimeProfile.disablePathfinder) {
+        console.log(`${ANSI.dim}[pathfinder]${ANSI.reset} skipped (profile=${runtimeProfile.profile})`);
+        return;
+      }
       // 加载 pathfinder
       const { setupPathfinder } = require('./pathfinder_setup');
       try {
@@ -318,7 +351,7 @@ async function createBotProcess(options) {
       // 断线时停掉打印机循环，避免后台继续对已失效的 bot 操作
       if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
       if (villagerTradeCleanup) { try { villagerTradeCleanup(); } catch (e) { /* ignore */ } }
-      if (iceboatCleanup) { try { iceboatCleanup(); } catch (e) { /* ignore */ } }
+      if (memoryCleanup) { try { memoryCleanup(); } catch (e) { /* ignore */ } }
       // 游戏连接已断开：进程不退出会导致 Python 端 _watch_exit_loop 永远等不到
       // 退出码而无法自动重启（历史 bug：bot 卡在"假在线"状态）。这里延迟退出，
       // 让 Python 端进程管理器检测到退出后按 desired_state 自动重启（含退避）。
@@ -347,10 +380,11 @@ async function createBotProcess(options) {
           ? jsonMsg.toMotd()
           : (typeof jsonMsg.toString === 'function' ? jsonMsg.toString() : String(jsonMsg));
         if (text) {
-          console.log(`${ANSI.green}[chat]${ANSI.reset} ${text}`);
+          const displayText = enableFoldReplacement ? foldReplacementChars(text, foldMinRun) : text;
+          console.log(`${ANSI.green}[chat]${ANSI.reset} ${displayText}`);
           // 服务器消息（含命令回显/系统提示）同时广播为 bot_message 事件，
           // 供后端插件订阅（如 auto_afkfarm/auto_afk_super 检测指令响应）。
-          // 保留 toMotd 原始文本（含 § 码），插件端自行剥离。
+          // 保留 toMotd 原始文本（含 § 码与已还原的 emoji），插件端自行剥离。
           broadcast(createEvent('bot_message', { message: text }));
         }
       } catch (err) {
@@ -381,46 +415,82 @@ async function createBotProcess(options) {
       // 只有这里能可靠区分「进程存活」与「真正登录成功」）。
       console.log(`${ANSI.green}[bot] logged in as${ANSI.reset}`, bot.username);
 
-      // ── 4. 创建 handlers 并注册 ──
-      const servuxHandlers = createServuxHandlers(bot);
-      servuxHandlers._register(); // 注册 custom_payload 监听
-      // 先各自建好 handler 对象：打印机需要复用 movement/blocks/inventory 的原语
-      const movementHandlers = createMovementHandlers(bot);
-      const blockHandlers = createBlockHandlers(bot);
-      const inventoryHandlers = createInventoryHandlers(bot, { broadcast, createEvent });
-      const printerHandlers = createPrinterHandlers(bot, {
-        blockHandlers,
-        inventoryHandlers,
-        movementHandlers,
-        broadcast,
-        createEvent,
-      });
-      printerCleanup = printerHandlers.cleanup;
-      // 村民自动交易 handler（villager_trade_*；只需要 broadcast/createEvent）
-      const villagerTradeHandlers = createVillagerTradeHandlers(bot, { broadcast, createEvent });
-      villagerTradeCleanup = villagerTradeHandlers.cleanup;
-      // AI 冰船 handler（iceboat_*）
-      const iceboatHandlers = createIceboatHandlers(bot, { broadcast, createEvent });
-      iceboatCleanup = iceboatHandlers.cleanup;
+      // ── 4. 创建 handlers 并按需注册（挂机档跳过重型模块降低 RSS） ──
+      const isEnabled = (name) => !disabledHandlers.has(name);
       handlers = {
-        ...movementHandlers,
-        ...blockHandlers,
-        // 传入 broadcast/createEvent：容器 windowOpen/Close 自动注册事件推给 Python 端
-        ...inventoryHandlers,
         ...createWorldHandlers(bot),
         ...createChatHandlers(bot),
-        ...servuxHandlers,
-        // 战斗 handler 需要广播能力（耐久低事件），传入 broadcast/createEvent 闭包
-        ...createCombatHandlers(bot, { broadcast, createEvent }),
-        // 睡觉 handler（永昼：夜晚自动睡觉跳过黑夜，2026-08-16）
-        ...createSleepHandlers(bot, { broadcast, createEvent }),
-        // 打印机插件方法（printer_*）
-        ...printerHandlers.methods,
-        // 村民自动交易方法（villager_trade_*）
-        ...villagerTradeHandlers.methods,
-        // AI 冰船方法（iceboat_*）
-        ...iceboatHandlers.methods,
       };
+
+      if (isEnabled('servux')) {
+        const { createServuxHandlers } = require('./handlers/servux');
+        const servuxHandlers = createServuxHandlers(bot);
+        servuxHandlers._register(); // 注册 custom_payload 监听
+        Object.assign(handlers, servuxHandlers);
+      }
+
+      let movementHandlers = {};
+      if (isEnabled('movement')) {
+        const { createMovementHandlers } = require('./handlers/movement');
+        movementHandlers = createMovementHandlers(bot);
+        Object.assign(handlers, movementHandlers);
+      }
+
+      let blockHandlers = {};
+      if (isEnabled('blocks')) {
+        const { createBlockHandlers } = require('./handlers/blocks');
+        blockHandlers = createBlockHandlers(bot);
+        Object.assign(handlers, blockHandlers);
+      }
+
+      let inventoryHandlers = {};
+      if (isEnabled('inventory')) {
+        const { createInventoryHandlers } = require('./handlers/inventory');
+        inventoryHandlers = createInventoryHandlers(bot, { broadcast, createEvent });
+        Object.assign(handlers, inventoryHandlers);
+      }
+
+      if (isEnabled('combat')) {
+        const { createCombatHandlers } = require('./handlers/combat');
+        Object.assign(handlers, createCombatHandlers(bot, { broadcast, createEvent }));
+      }
+
+      if (isEnabled('sleep')) {
+        const { createSleepHandlers } = require('./handlers/sleep');
+        Object.assign(handlers, createSleepHandlers(bot, { broadcast, createEvent }));
+      }
+
+      if (isEnabled('printer')) {
+        const { createPrinterHandlers } = require('./handlers/printer');
+        const printerHandlers = createPrinterHandlers(bot, {
+          blockHandlers,
+          inventoryHandlers,
+          movementHandlers,
+          broadcast,
+          createEvent,
+        });
+        printerCleanup = printerHandlers.cleanup;
+        Object.assign(handlers, printerHandlers.methods);
+      }
+
+      if (isEnabled('villager_trade')) {
+        const { createVillagerTradeHandlers } = require('./handlers/villager_trade');
+        const villagerTradeHandlers = createVillagerTradeHandlers(bot, { broadcast, createEvent });
+        villagerTradeCleanup = villagerTradeHandlers.cleanup;
+        Object.assign(handlers, villagerTradeHandlers.methods);
+      }
+
+      // 安装低内存优化器（区块修剪 / 空闲 GC）
+      memoryCleanup = installMemoryOptimizers(bot, runtimeProfile);
+
+      // 输出启动后基线内存快照，便于生产验证 RSS 是否达标
+      const memSnap = getMemorySnapshotMb();
+      const memColor = (warnRssMb > 0 && memSnap.rss > warnRssMb) ? ANSI.yellow : ANSI.cyan;
+      console.log(
+        `${memColor}[mem]${ANSI.reset} login snapshot profile=${runtimeProfile.profile}` +
+        ` rss=${memSnap.rss}MB heapUsed=${memSnap.heapUsed}MB heapTotal=${memSnap.heapTotal}MB ext=${memSnap.external}MB` +
+        ((warnRssMb > 0 && memSnap.rss > warnRssMb) ? ` (超过告警阈值 ${warnRssMb}MB)` : '')
+      );
 
       // 注册所有方法
       for (const [name, fn] of Object.entries(handlers)) {
@@ -437,7 +507,7 @@ async function createBotProcess(options) {
       // ── 6. 启动状态推送定时器 ──
       statusTimer = setInterval(() => {
         broadcast(createStatusUpdate(bot));
-      }, statusInterval);
+      }, effectiveStatusInterval);
 
       console.log(`${ANSI.cyan}[ws]${ANSI.reset} WebSocket server listening on port ${wsPort}`);
       console.log(`${ANSI.green}[bot] connected to${ANSI.reset} ${mcHost}:${mcPort} as ${bot.username}`);
@@ -451,7 +521,7 @@ async function createBotProcess(options) {
           isStopping = true;
           if (printerCleanup) { try { printerCleanup(); } catch (e) { /* ignore */ } }
           if (villagerTradeCleanup) { try { villagerTradeCleanup(); } catch (e) { /* ignore */ } }
-          if (iceboatCleanup) { try { iceboatCleanup(); } catch (e) { /* ignore */ } }
+          if (memoryCleanup) { try { memoryCleanup(); } catch (e) { /* ignore */ } }
           return stopBotProcess(bot, wss, statusTimer);
         },
         onEvent: (cb) => eventListeners.add(cb),
