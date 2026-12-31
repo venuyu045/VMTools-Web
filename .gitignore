@@ -66,3 +66,9 @@ mineflayer-bots/launcher_accounts.json
 /vmtools-next/
 *.bak*
 
+# 挂机/低内存运行配置：运行时文件不入库，模板见 backend/config/afk.yaml.example
+/backend/config/afk.yaml
+
+# Rust AFK Swarm 编译产物（源码入库，二进制由 cargo build 生成）
+/rust-afk-swarm/target/
+/rust-afk-swarm/rust-afk-swarm

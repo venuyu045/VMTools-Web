@@ -1,0 +1,26 @@
+{
+  "ws_port": 44500,
+  "fold_replacement_chars": true,
+  "fold_min_run": 3,
+  "bots": [
+    {
+      "bot_id": "afk-001",
+      "mc_host": "je.server.mangocraft.cn",
+      "mc_port": 25565,
+      "username": "your_email@example.com",
+      "password": "CHANGE_ME_OR_USE_ENV",
+      "auth": "yggdrasil",
+      "auth_server_url": "https://skin.prinzeugen.net/api/yggdrasil",
+      "version": "26.3",
+      "protocol_version": 777,
+      "view_distance": 2,
+      "auto_respawn": true,
+      "auto_afk": true,
+      "auto_afkfarm": true,
+      "auto_afk_super": false,
+      "afk_delay_ms": 6000,
+      "status_interval_ms": 10000,
+      "reconnect_delay_s": 30
+    }
+  ]
+}
