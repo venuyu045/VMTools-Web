@@ -1,5 +1,7 @@
 # VMTools 安卓 APP v0.9.0 接入说明
 
+> **归档说明（2026-12-31）**：v0.9.0 已合并入 `master`；`app_update_router` 已注册在 `backend/src/vmtools_next/main.py`（import 第 53 行、`include_router` 第 682 行），当前客户端版本为 **v0.10.1**。本文保留为 v0.9.0 接入历史说明，原文“需要补 2 行”已过时。
+
 > 分支 `feat/ace-e-android-v090`（基于 `feat/night-goal-20261228` 8d7d61ec）。
 > 本版 `versionCode 12 → 13`，`versionName 0.8.0 → 0.9.0`。
 > 本文只说明**没有改 `main.py`** 时需要补的 2 行，以及新路由/新接口的契约。

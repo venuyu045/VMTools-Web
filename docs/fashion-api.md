@@ -1,5 +1,7 @@
 # 时装系统 API（VMFashion / MC 26.3 Fabric 客户端 mod）
 
+> **2026-12-31 审查提示**：未绑定网站账号的 mod token 付费校验默认策略（`unbound_paid_policy` 默认 `warn` 仍落库）与本文部分描述不一致（审查 docs-1 M-3 未修）；以 `core/fashion_service.py` / `config.py` 当前实现为准。
+
 > 面向 **mod 开发者**。后端实现见 `backend/src/vmtools_next/{core/fashion_auth.py,core/fashion_service.py,api/routers/fashion.py}`，
 > 数据表见 `backend/src/vmtools_next/data/models/fashion.py` + `backend/alembic/versions/20261028_fashion.py`。
 

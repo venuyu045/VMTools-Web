@@ -1,5 +1,7 @@
 # 标点中继 API（`/api/ping`）—— 后端视角
 
+> **2026-12-31 审查提示**：① 本文含内部运维/令牌签发方法，属内部文档，勿公开或转发（审查 docs-1 M-1）；② 2026-12-28 上线的合作房间成员守卫等新逻辑本文未同步，`/api/ping` 行为以当前代码 `backend/src/vmtools_next/api/routers/ping.py` + `core/coop_room_access.py` 为准。
+
 > 状态：**v1.2.1**（2026-11-03）｜实现：`backend/src/vmtools_next/api/routers/ping.py` + `backend/src/vmtools_next/core/ping_relay.py` + `core/fashion_auth.py`
 > 客户端契约全文（房间算法、轮盘、渲染、错误处理）见 VMPing-mod 仓库的 `docs/协议-v1.md`（v1.1）；
 > 本文只记录**后端**侧行为与本次 v1.2 变更，不搬运客户端协议。

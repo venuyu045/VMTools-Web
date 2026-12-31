@@ -1,5 +1,7 @@
 # VMTools MCC 远程管理平台 — 部署与运维指南
 
+> **2026-12-31 维护提示**：生产现行部署是 **systemd + 按文件同步**（见 `docs/server-ops-guide.md`），不是本文旧 Docker/手工启动流程；Docker 当前未含 Node.js/mineflayer-bots，**Mineflayer 引擎在 Docker 中不可用**（2026-12-31 审查 5.15 未修）。本文中管理员口令环境变量、审计查询接口、数据库备份路径、Docker 端口暴露等部分描述已落后实现（审查 docs-1 已指出），**以现行代码与 `docs/server-ops-guide.md` 为准**。
+
 ## 概述
 
 MCC（Minecraft Console Client）远程管理是 VMTools-Web（历史名 vmtools-next）的一站式 Web 管理平台。用户无需 SSH 登录服务器，即可在浏览器中完成 MCC 多实例创建、账号配置、启动/停止、实时终端、文件编辑等全部操作。

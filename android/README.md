@@ -1,103 +1,126 @@
-# VMTools 安卓 APP · v0.6.0（2026-12-24，第六版：统一任务中心 + 跨类型主页任务选取 + 分片刷新与本地时区修复）
+# VMTools 安卓 APP（Kotlin + Jetpack Compose）· 当前 v0.10.1
 
-> 分支 `vmtools-app-preview-20261221` 的 `android/` 目录。
-> 从 12-21 的「初版样品」（Java 原生 View，静态写死数据）升级为 **Kotlin + Jetpack Compose 单 Activity 真数据版**。
-> 范围契约见 `_work/android_app_discussion_2026-12-21/09-安卓APP第一版-实施方案-2026-12-22.md` §2。
-> **v0.1.1 闪退修复（2026-12-22）**：用户真机反馈 v0.1.0「登录后直接闪退，再也打不开」→ 根因 Compose BOM 2024.01.00 依赖错配（material3 1.1.2 与 animation-core 1.6.0 的 KeyframesSpec.at 字节码不兼容 → CircularProgressIndicator 首次组合 NoSuchMethodError）→ 升 BOM 2024.02.00（material3 1.2.0 + animation-core 1.6.1）修复，versionCode 3 / versionName 0.1.1 重打包。详见 `_work/android_app_discussion_2026-12-21/12-安卓APP第一版-闪退修复-2026-12-22.md`。
-> **v0.1.2 三页面加载失败修复（2026-12-22）**：上一轮 `/api/app/*` 未部署生产（404，只有走旧 `/api/auth/me` 的「我的」正常）→ 已 §11.3 部署 6 端点；另 summary 首调 9.6s > 旧 8s 超时 → 后端加 30s TTL 缓存 + App 读取超时 8s→30s（versionCode 4 / 0.1.2）。详见 `_work/android_app_discussion_2026-12-21/13-安卓APP第一版-三页面加载失败-2026-12-22.md`。
-> **v0.2.0（2026-12-22，第二版）**：主页三格等高 / AppCache 本地缓存 / 预览双指缩放拖动+色板彩色 / 材料色块 / 地图画全状态机控制+6 统计+Bot 增删+日志+背包 / Bot 详情页 + 皮肤站头像。详见 `_work/android_app_discussion_2026-12-21/14-安卓APP第二版-需求审视与实施方案-2026-12-22.md`、`15-…实施报告`、`16-…QA报告`。
-> **v0.3.0（2026-12-22，第三版）**：**Bot 管理全量移植** —— 列表页全量（排序/一键停止/强制终止/新建实例/删除/自动重连）+ 详情 7 tab（终端/账号/文件/背包/攻击/功能/插件）+ 实时终端（黑底、可拖动、1.5s 增量轮询、可发消息、§/ANSI 着色）+ 3D 预览 WebView + 移动控制/容器。详见 `_work/android_app_discussion_2026-12-21/18~21` 号报告。
-> **v0.4.0（2026-12-23，第四版）**：**剩余 Bot 管理**（BotStatusView 的 MCC 状态/MF 状态两页 + 终端导出日志/浏览器打开/后台暂停轮询/ContainerPanel 窗口栈/命令历史↑↓）+ **/api/app/revision 实时快速内容刷新** + **手机端新投影文件上传→新建任务** + **地图画启停网络优化**（control 快路径 + _placed_by_mat 30s 缓存）。详见 `_work/android_app_discussion_2026-12-21/22~25` 号报告。
-> **v0.5.0（2026-12-23，第五版）**：**Gitee 最新 UI 大重构 0260f7cf 接入（先修 5 处编译错）** + **地图画建造剩余（补货配置四段：指令/潜影盒/食物/睡眠 + 编辑任务/删除）** + **投影建造 2.0 全页** + **自动交易全页** + **仓库扫描（总览/搜索/详情/扫描控制/对比）** + **功能中心**。详见 `_work/android_app_discussion_2026-12-21/26~29` 号报告。
-> **v0.6.0（2026-12-24，第六版）**：**统一任务中心（`TaskCenterScreen.kt` 接管底部「任务」Tab）** + **跨 6 类任务主页 Hero 卡选取** + **`GET /api/app/tasks/overview` 与 `all_tasks` 分片刷新** + **本地时区修复（`parseServerTimeToLocal`）** + **生命周期门控与防闪白优化**。详见 `../docs/dev/2026-12-24-安卓APP第六版-说明.md`。
+> **2026-12-31 整理**：本 README 原先停留在 v0.6.0（2026-12-24），已更新到当前 **v0.10.1**（versionCode 16，2026-12-31 本机编译）。分支 `vmtools-app-preview-20261221` 已于 2026-12-27 合并入 `master`，后续代码均在 `master`。
+> 历史版本说明（v0.1.0 ~ v0.6.0）见 `docs/dev/2026-12-2*-安卓APP*-说明.md`；v0.7.0 起的运维/编译/部署记录见上级文档仓库 `docs/运维记录/`（2026-12-25 ~ 12-31）；2026-12-31 全项目审查的 Android 专项发现见上级文档仓库 `docs/审查报告/全项目审查-2026-12-31/reports/android-1.md ~ android-6.md`。
 
-## 版本与产物
+## 一、当前版本与产物（v0.10.1）
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vmtools.app` |
-| versionName / versionCode | `0.6.0` / `9` |
+| versionName / versionCode | **`0.10.1`** / **`16`** |
 | 应用名 | `VMTools` |
 | minSdk / targetSdk / compileSdk | 26 / 34 / 34 |
-| 签名 | Android debug 签名（证书 SHA-256 `c76a7233…13f3`，与 v0.5.0 一致，可覆盖安装） |
-| APK | `/workspace/VMTools-Web/_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.6.0.apk`（10,256,406 B） |
-| APK SHA-256 | `e66db1f8b087fa5b2e3e8f88b490217b6f1b0c69abba06f139da893d66944097` |
-| 构建产物 | `android/app/build/outputs/apk/debug/app-debug.apk` |
+| 架构/工具链 | Kotlin 1.9.22 · Jetpack Compose BOM 2024.02.00（Compose Compiler 1.5.8）· AGP 8.1.4 · Gradle 8.2 · JDK 17 |
+| 签名 | **Android debug 签名**（APK Signature Scheme v2 校验通过；**无 release 签名配置、仍 debuggable**，属 2026-12-31 审查 5.2 待决策项） |
+| 已编译 APK | `android/app/build/outputs/apk/debug/app-debug.apk`（2026-12-31 本地构建，`11,881,013 B`） |
+| 归档副本 | 工作区 `_work/android_app_discussion_2026-12-21/样品/VMTools-Android-0.10.1.apk`；分发副本 `/sdcard/Download/DSH-Go/VMTools-Android-0.10.1.apk`（APK 按 `.gitignore` 不入库） |
+| APK SHA-256 | `eabf51c1a047632f19a451b1eae40d91fc7700f930eb0ef789bbfb3d23dd4742` |
+| 包信息校验 | `aapt dump badging`：`package: name='com.vmtools.app' versionCode='16' versionName='0.10.1'`，minSdk 26 / targetSdk 34，label `VMTools`；`apksigner verify --verbose`：Verifies（v2 scheme: true） |
 
-## 怎么编译
+## 二、怎么编译
+
+### 1. 普通 x86_64 构建机 / Android Studio
 
 ```bash
-cd /workspace/vmtools-app-preview/android
-JAVA_HOME=/opt/jdk ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no-daemon assembleDebug
-# → app/build/outputs/apk/debug/app-debug.apk
-# BUILD SUCCESSFUL
+cd vmtools-next/android
+JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ANDROID_HOME=/opt/android-sdk \
+  ./gradlew --no-daemon assembleDebug
+# 或使用已装 Gradle 8.2：
+# JAVA_HOME=... ANDROID_HOME=/opt/android-sdk /opt/gradle-8.2/bin/gradle --no-daemon assembleDebug
 ```
 
-工具链：AGP 8.1.4、Kotlin 1.9.22、Compose BOM 2024.02.00（Compose Compiler 1.5.8）、Java 17。
-依赖：Jetpack Compose（ui/foundation/material3）、activity-compose、core-ktx、lifecycle-runtime-ktx；
-网络只用 `HttpURLConnection` + `org.json`，没有引入第三方网络库。
+### 2. 本机 aarch64（DSH 手机 Ubuntu，2026-12-31 实测可用）
 
-验证（本机）：
+本机 `/opt/android-sdk/build-tools/{34.0.0,33.0.1}/aapt2` 是 x86_64 ELF，直接执行会报 `Syntax error: word unexpected`。用 `qemu-x86_64` 包装成必须以 `aapt2` 结尾的脚本后，通过 Gradle 属性覆盖：
 
-```text
-$ aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
-package: name='com.vmtools.app' versionCode='6' versionName='0.3.0' ...
-application-label:'VMTools'
-sdkVersion:'26'  targetSdkVersion:'34'
-uses-permission: name='android.permission.INTERNET'
-$ apksigner verify --verbose app-debug.apk
-Verifies; Verified using v2 scheme (APK Signature Scheme v2): true
+```bash
+# 一次性准备（已在本机安装，换机才需要）
+apt-get install -y qemu-user gcc-x86-64-linux-gnu libc6-amd64-cross \
+  libc6-dev-amd64-cross libstdc++6-amd64-cross
+mkdir -p /opt/android-sdk/qemu
+cat > /opt/android-sdk/qemu/aapt2 <<'EOF'
+#!/bin/sh
+exec /usr/bin/qemu-x86_64 -L /usr/x86_64-linux-gnu /opt/android-sdk/build-tools/34.0.0/aapt2 "$@"
+EOF
+chmod 755 /opt/android-sdk/qemu/aapt2
+
+# 编译（无需改 local.properties）
+cd /root/workspace/vmtools/vmtools-next/android
+JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 ANDROID_HOME=/opt/android-sdk \
+  /opt/gradle-8.2/bin/gradle --no-daemon \
+  -Pandroid.aapt2FromMavenOverride=/opt/android-sdk/qemu/aapt2 assembleDebug
+# 2026-12-31 实测：BUILD SUCCESSFUL in 6m 37s（首次全量 Kotlin 编译）
 ```
 
-## 已实现（v0.1.2 基础 + v0.2.0 见上 + v0.3.0 Bot 管理全量移植）
+产物在 `app/build/outputs/apk/debug/app-debug.apk`；完整记录见上级文档仓库 `docs/运维记录/本地工具链与APK-Rust重建部署-2026-12-31.md`。
 
-| 页面 | 数据源 | 能力 |
+## 三、当前功能面（v0.10.1）
+
+- **数据层/BFF**：复用后端 `/api/app/*`（`app.py` 及 `app_update.py`）；`GET /api/app/revision` 1.5s 版本号驱动增量刷新（401 退避）；`AppCache` 本地缓存秒开 + 后台更新；`ContentRevision` 分片。
+- **登录 / 我的**：服务器地址默认 `https://www.venusyu045.cn` 可改；`POST /api/auth/login`（`game_id` + `password`，`role` 需 admin/site_admin）；token 存 SharedPreferences 私有文件；401 统一回登录页并清 token；退出登录。
+- **主页**：在线 Bot / 在线玩家 / 仓库统计；跨任务类型 Hero 卡（地图画/投影/打印/自动交易/仓库扫描等）；快捷入口；最近活动；缓存于时间提示。
+- **任务中心（底部「任务」Tab，v0.6.0 起）**：`总览 | 任务管理 | 调度中心` 三段切换；跨类型任务列表、状态、进度、控制入口；调度队列/可编辑定时任务；低频项默认折叠。
+- **地图画建造**：任务列表、2D 本地 Canvas 预览（降采样 palette+runs，双指缩放 1–8x / 拖动 / 双击复位 / ± / 重置；扫描带与 Bot 位置叠加层开关）；全状态机控制（开始/暂停/停止/继续/重新开始，操作后刷新）；6 项统计；材料与色块；Bot 增删；实时日志；Bot 背包；补货配置（指令/潜影盒/食物/睡眠/模板）+ 编辑任务/删除。
+- **投影建造 2.0**：投影文件选择/上传 → 元数据 → 新建任务；任务列表/详情/控制；保留网页端能力对齐。
+- **自动交易（村民交易）**：全局/每 Bot 开关 + 12 字段配置 + 状态表轮询。
+- **仓库扫描**：总览/搜索/详情/扫描控制（`POST /api/app/warehouses/{id}/scan-control`）/与上次对比；实时进度、速度（`XX.X 箱/秒`）、ETA、并发；仓库分组与 StorageZone CRUD。
+- **Bot 管理**：MF/MCC 列表全量（排序/一键停止/强制终止/新建 9 字段/删除/自动重连）；详情 7 tab（终端/账号/文件/背包/攻击/功能/插件）+ 终端（黑底、可拖动、增量轮询、可发送、ANSI 着色、命令历史、导出日志）+ 3D 预览 WebView + 移动控制/容器；BotStatus 两页（MCC/MF 状态）；皮肤站头像（本地持久化缓存，ETag/304）。
+- **系统监控（v0.9.0）**：CPU/内存/磁盘/网络卡片、进程资源列表、告警规则/事件、前台 3s 轮询。
+- **APP 自更新框架（v0.9.0）**：`GET /api/app/update/check` + `AppUpdater.kt` 下载/校验 SHA-256/FileProvider 安装（`REQUEST_INSTALL_PACKAGES`）；实际发布元数据配置在服务端。
+- **Rust AFK / 功能中心**：Rust Bot 列表/控制与网站/后端接入（v0.10.1）、系统监控、仓库管理等入口。
+
+> 2026-12-31 全项目审查对 Android 模块共提出约 120 条发现（6 个分组报告）；已修部分在提交 `57cf928c`→`fe882beb` 中，未修高危含 Android debug 包（5.2）与 Rust/账号相关问题。详见上级文档仓库审查报告。
+
+## 四、版本历史（摘要）
+
+| 版本 | 日期 | 关键内容 |
 |---|---|---|
-| **管理 · 列表（v0.3.0）** | `/api/app/mf-bots` · `/api/app/mcc-instances` | 排序（按名称/运行优先）、一键停止、强制终止所有、＋新建实例 9 字段、卡片 启动/停止/详情/删除/自动重连 Switch、「运行中 X / 共 Y」 |
-| **管理 · 详情 7 tab（v0.3.0）** | `/api/mcc/instances/*` · `/api/mcc-bots/*` · `/api/plugins/*` | 终端（黑底/可拖动/1.5s 轮询/可发送/§+ANSI 着色）· 账号 · 文件 · 背包（46 槽 + 移动控制 + 容器）· 攻击 · 功能（永昼）· 插件；顶部 PID/PORT/坐标/延迟 + 3D 预览 WebView |
-| **登录页** | `POST /api/auth/login`（`{game_id,password}`）| 服务器地址默认 `https://www.venusyu045.cn`、可改并保存到 SharedPreferences；role 必须 `admin`/`site_admin`，否则提示无权限；token 存 SharedPreferences 私有文件；任何接口 401 → 清 token 回登录页并提示「登录已过期」；密码可显示/隐藏 |
-| **主页** | `GET /api/app/home/summary` | 三格统计（在线 Bot / 在线玩家 / 仓库）、当前任务 hero 卡（百分比、placed/total、rate、ETA、进度条、点击进详情）、快捷入口（MF/MCC 管理、调度中心、地图画建造）、最近活动；刷新按钮 |
-| **管理（MF Bot 管理）** | `GET /api/app/mf-bots`；MCC 管理 tab → `GET /api/app/mcc-instances`（同结构） | 概览计数、搜索（Bot/服务器/任务）、全部/在线/离线/异常 筛选；Bot 卡：状态、当前任务+进度、背包 used/total、生命、饱食、位置、延迟；「查看任务 →」跳地图画详情 |
-| **任务（地图画建造）** | `GET /api/app/map-art/tasks` → `/tasks/{id}/summary` + `/tasks/{id}/preview` | 任务列表选任务；2D 本地 Canvas 自绘预览（`palette` + `runs`，绿色扫描带框、橙色 Bot 点，不请求旧的 blocks 大 JSON）；进度卡（percent / placed / total / verified / rate / ETA / 扫描带 / Bot 数）；**暂停 / 继续 / 停止** 调 `POST /api/build/map-art/tasks/{id}/control` 后刷新；材料、建造 Bot、扫描带；每 5 秒自动刷新 summary |
-| **我的** | `GET /api/auth/me` | 用户信息（显示名、Game ID、角色、状态、最近上线）、服务器地址、应用版本、退出登录（清 token 回登录页） |
+| 初版样品 | 2026-12-21 | Java 原生 View 静态三屏样品（`a020e73`） |
+| v0.1.0 | 2026-12-22 | Kotlin + Compose 单 Activity 三屏真数据 + `/api/app/*` BFF 6 路径；底部 vector 图标 |
+| v0.1.1 | 2026-12-22 | 登录后闪退修复（Compose BOM 2024.01.00 → 2024.02.00） |
+| v0.1.2 | 2026-12-22 | 三页面加载失败：部署 `/api/app/*` + summary 30s TTL 缓存 + 读取超时 8→30s |
+| v0.2.0 | 2026-12-22 | 主页三格等高、AppCache、预览缩放拖动+彩色、材料色块、地图画全状态控制、Bot 详情页、皮肤站头像（修头像踢线） |
+| v0.3.0 | 2026-12-22 | **Bot 管理全量移植**：列表全量 + 详情 7 tab + 实时终端 + 3D 预览 + 移动控制/容器 |
+| v0.4.0 | 2026-12-23 | BotStatus 两页 + `/api/app/revision` 1.5s 刷新 + 投影上传建任务 + 地图画启停性能 |
+| v0.5.0 | 2026-12-23 | Gitee UI 大重构接入 + 补货配置 + 投影建造 2.0 + 自动交易 + 仓库扫描 + 功能中心 |
+| v0.6.0 | 2026-12-24 | 统一任务中心、跨类型主页任务选取、分片刷新与本地时区修复 |
+| v0.7.0 | 2026-12-25 | 全量审查修复 30+ 项 P0/P1（含路径遍历、上传 OOM、yaw 弧度、NaN 进度崩溃、422 解析、`encPath` 等） |
+| v0.7.1 | 2026-12-26 | 四项问题修复（MCC `.ini`/TOML 配置 500、`%` 插值等） |
+| v0.8.0 | 2026-12-26 | 头像本地持久化缓存（ETag/304）、仓库扫描实时进度/速度/ETA、任务管理与调度中心全功能移植 |
+| v0.9.0 | 2026-12-29 | 系统监控页、仓库/分组/StorageZone CRUD、APP 自更新框架（接入说明见 `docs/APP_V090_INTEGRATION.md`） |
+| **v0.10.1** | **2026-12-31** | 接入 Rust AFK 引擎与低内存挂机档位、聊天 UTF-8 兼容、网站/后端适配；2026-12-31 本地编译 APK |
 
-- **底部导航重做（修「主页图标歪」）**：4 Tab 主页 / 任务 / 管理 / 我的；图标全部改为 **24×24dp vector drawable**（`res/drawable/ic_nav_home|tasks|manage|profile.xml`），放在 44×28dp 图标容器里用 `Box(contentAlignment=Center)` 居中；每个 tab 触控区 = 1/4 宽 × 64dp 高（≥44dp）。不再使用 emoji/字符字形（旧版 `⌂▤◉◐` 已删）。
-- **失败态不崩**：所有请求 8 秒超时（连接/读取各 8s）；加载中、加载失败（错误信息 + 重试按钮）、空数据、筛选无结果均有独立状态；解析缺字段宽容；401 统一回登录页。
-- 全部界面为中文；配色 / 圆角语言沿用网站的亮色 token（`#ECE9E0` / `#D97757` 等）。
+## 五、已知限制与待决策（2026-12-31）
 
-## 工程结构
+1. **仍为 debug 构建**：无 release 签名配置、`debuggable` 未关（2026-12-31 审查 5.2 严重/高危待决策）；对外分发前需 release keystore/签名/去 debuggable 方案。
+2. **明文 HTTP/Token 存储**：允许自定义 http 局域网地址；token 存 SharedPreferences 私有文件，未做加密/证书固定（审查 android 组有中危项，待产品/安全决策）。
+3. **无真机/模拟器自动化测试**：当前以编译、`aapt`/`apksigner` 静态校验与真机人工验证为主；前端/Android 无 CI 自动化（主报告 §六）。
+4. **机器控制类接口**：物资中心/部分机器控制后端仍为 dry-run 半桩；App 侧按接口状态如实展示。
+5. 更早版本遗留（v0.1.x 的「无 3D 渲染/无其它 29 页」等）多数已在 v0.3~v0.9 落地；仍缺的细节见各版遗留文档与 2026-12-31 审查报告。
+
+## 六、工程结构（当前）
 
 ```
 android/
-├── build.gradle                     # AGP 8.1.4 + Kotlin 1.9.22 插件
-├── settings.gradle / gradle.properties
+├── build.gradle / settings.gradle / gradle.properties
 ├── README.md
+├── docs/screenshots/                 # 历史截图（v0.1.0 样品，仅存档）
 └── app/
-    ├── build.gradle                 # Compose BOM 2024.02.00、versionName 0.1.1、versionCode 3
+    ├── build.gradle                  # compileSdk 34 / minSdk 26 / targetSdk 34 / versionCode 16 / versionName 0.10.1
     └── src/main/
-        ├── AndroidManifest.xml      # INTERNET 权限；单 Activity 竖屏
-        ├── java/com/vmtools/app/
-        │   ├── MainActivity.kt
-        │   ├── data/ApiClient.kt    # HttpURLConnection + org.json，8s 超时
-        │   ├── data/Models.kt       # 接口数据模型与解析
-        │   ├── data/SessionStore.kt # SharedPreferences（token/baseUrl）
-        │   └── ui/                  # AppRoot / LoginScreen / MainScreen / HomeScreen /
-        │                            # MfBotScreen / MapArtScreen / ProfileScreen / Components / Format / theme
-        └── res/drawable/ic_nav_*.xml 等矢量图标
+        ├── AndroidManifest.xml       # INTERNET、REQUEST_INSTALL_PACKAGES、FileProvider 等
+        ├── res/xml/file_paths.xml    # cache-path updates
+        └── java/com/vmtools/app/
+            ├── MainActivity.kt
+            ├── data/                 # ApiClient / Models / SessionStore / AppCache / BotAvatarCache /
+            │                         # ProjectionUpload / BotManageApi / MonitorApi / WarehouseApi / AppUpdater 等
+            └── ui/                   # MainScreen / 各 Screen / 组件 / 主题；screens/ 下 TaskCenter、Monitor 等
 ```
 
-## 已知限制（v0.1.2）
+## 七、相关文档
 
-- **无模拟器/真机**：只验证了 Gradle 编译（BUILD SUCCESSFUL）、aapt 包信息、apksigner v2 签名；**没有实际启动过 UI**（无 Android 模拟器）。布局、Canvas 预览的实际观感需真机复核。
-- `docs/screenshots/` 下的截图仍是 12-21 初版样品的旧图（仅存档，不代表 v0.1.0 界面）；本机无模拟器未生成新截图。
-- 未写自动化测试（本次只有构建/打包静态验证）。
-- 地图画控制只做 **暂停 / 继续 / 停止** 三个按钮（按方案 §2）；没有「开始」、没有 3D 渲染、没有其它 29 个管理页（第二期）。
-- 2D 预览是后端降采样后的最多 256 格网格（`scale = ceil(max(size)/256)`）的本地 Canvas 绘制：不是 1:1 方块视图，不支持缩放/平移。
-- 允许 http 明文（`usesCleartextTraffic=true`），给自定义的局域网服务器地址用；默认地址是 https。
-- 默认服务器上的 `/api/app/*` 本轮按方案「生产后端不部署」只在分支里：部署前调用会 404（会按「加载失败 + 重试」显示，不崩）。
-- token 为 SharedPreferences 私有文件明文保存（方案约定，未做加密）。
-
-### QA 复核 P1 处理（2026-12-22 返修）
-
-- 已修：**P1-1** runs 宽度按 x1 闭区间 `(x1 - x0 + 1) * cw`；**P1-2** 扫描带绿框 left/top 减 `summary.originX/originZ`；**P1-5** `MapArtBot.x/y/z` 改可空（`numOrNull`），无坐标的 bot 不画点。
-- 未改（文档注明）：**P1-3** 无下拉刷新（仅右上角刷新按钮 / 错误重试）；**P1-4** 后端 `latency_ms` 无数据源恒 null（Android 已容错，不显示延迟）；**P1-6** 后端 preview 缓存签名（属后端范围）。
+- 本仓库总索引：`../docs/README.md`；安卓开发说明：`../docs/dev/2026-12-21~24 安卓APP*-说明.md`
+- 上级文档仓库运维记录：`docs/运维记录/`（v0.7.0、v0.7.1、v0.8.0、ACE v0.9.0、工具链与 v0.10.1 本地编译）
+- 2026-12-31 全项目审查：`docs/审查报告/全项目审查-2026-12-31/reports/android-1.md` ~ `android-6.md`
+- 历史接入说明：`../docs/APP_V090_INTEGRATION.md`

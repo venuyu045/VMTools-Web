@@ -5,6 +5,10 @@
 > 本平台是 VMTools v3 项目的服务端部分，运行在 Linux 服务器上（Ubuntu 20.04+ / Debian 11+）。
 >
 > 仓库：[GitHub `venuyu045/VMTools-Web`](https://github.com/venuyu045/VMTools-Web) ｜ 镜像：[Gitee `de-spider/vmtools-next`](https://gitee.com/de-spider/vmtools-next)
+>
+> **2026-12-31 文档同步**：当前 `master` 为 `97e6f2ff`（含 2026-12-31 全项目审查修复 `fe882beb`、`Cargo.lock`）；Android 客户端当前版本 **v0.10.1**（debug 签名）；项目级交接/运维记录/2026-12-31 全项目审查报告（886 项发现 / 修 158 / 15 条待决策）位于上级文档仓库（不随本仓库发布）；本仓库文档总索引见 [`docs/README.md`](docs/README.md)。
+>
+> ⚠️ **公开仓库提醒**：`docs/` 与历史报告中含内部主机、路径、任务 ID 等运维信息（2026-12-31 审查 docs-1 M-1）；对外公开/分发前请先脱敏或私有化，且**不要在文档/代码中新增口令、Token、密钥**。
 
 ## 主要特性
 
@@ -14,7 +18,11 @@
 - **地图画多 Bot 协作**：大型像素画列式/分区两种建造模式，多机器人排内并行、减员容错、断点续建、进度落盘。
 - **地图画打印引擎**：litematica 投影 → 打印机逐块放置（选面 / 备料 / 放置 / 校验），支持 `strip_sweep` 条带扫掠、分区批量补货 / 逐色传送、多 bot 协同；47 万块地图画（流式 targets 按区懒加载）已真实跑通。
 - **调度中心**：任务排队与派发、服务器维护三态（RUNNING / SUSPECTED / MAINTENANCE）+ 探活 + 断点续建 + 2D 进度预览。
-- **MC 26.3 原生支持**：mineflayer 4.39.0 + 自研 `minecraft-data 26.3` 数据包（协议 777），原生直连 26.3。
+- **MC 26.3 原生支持**：mineflayer **4.39.1** + 自研 `mineflayer-bots/mc-data-26.3`（协议 777，原生直连 26.3，不再经 Via；2026-12-10 起生产 8 台 MF 实例已切换）；`minecraft-data` 保持 3.119.0（上游无 26.3 数据）。
+- **Rust AFK Swarm**：`rust-afk-swarm/` 单进程多 Bot 守护进程（MC 26.3 协议/NBT/寻路/打印机/村民交易/Servux·ESS 兼容），本地交叉编译 x86_64 后部署为 `/usr/local/bin/rust-afk-swarm`。
+- **VMTools 安卓 APP**：`android/` Kotlin + Jetpack Compose 客户端（当前 **v0.10.1**，`/api/app/*` BFF）：地图画/投影建造/自动交易/仓库扫描/任务中心与调度中心/Bot 管理（终端·文件·背包·攻击·功能·插件）/系统监控/APP 自更新框架。
+- **综合物资中心与仓库扫描**：生产中心/物流中心/现有仓库管理；仓库扫描 Servux 并发 worker 池（默认 16）、异步落库与节流、实时进度/速度/ETA、快照对比；制造与库存闭环（机器控制部分目前仍 dry-run）。
+- **社区 / 合作房间 / 容器调试 / 冰船**：芒果方块链接导航与 Mod 下载/更新公告、合作房间生产设施协作、容器调试多端同步、冰船竞速计划等（2026-12-27 ~ 12-31 合入）。
 - **战斗与挂机**：可配置攻击半径（最高 64 格）、守护/挂机模式、玩家预警与追踪。
 - **任务中心**：定时任务调度、任务模板、批量执行。
 - **BlueMap 监控**：轮询地图 API，精确检测机器人与玩家上下线状态。
@@ -30,13 +38,17 @@
 | 层级 | 技术选型 |
 | :--- | :--- |
 | **后端** | Python 3.11+ · FastAPI · SQLAlchemy · SQLite（生产可换 PostgreSQL） |
-| **Bot 引擎（Node）** | Node.js 20+ · Mineflayer · 自研 baritone-path 寻路 |
+| **Bot 引擎（Node）** | Node.js（生产实跑 v18.19.1；上游 `engines>=22` 仅声明）· Mineflayer **4.39.1** · 自研 `mc-data-26.3` · 自研 `baritone-path` 寻路 |
+| **Rust AFK 引擎** | `rust-afk-swarm`（Rust 1.101 / x86_64-unknown-linux-gnu 交叉编译，2026-12-31 部署） |
+| **Android 客户端** | Kotlin 1.9.22 · Jetpack Compose（BOM 2024.02.00）· AGP 8.1.4 / Gradle 8.2 / JDK 17 · minSdk 26 / targetSdk 34 |
 | **实时通信** | python-socketio (WebSocket) |
 | **前端** | Vue 3 · TypeScript · Vite · Element Plus |
 | **终端** | @xterm/xterm + PTY |
-| **部署** | Docker · Docker Compose · Systemd · Nginx |
+| **部署** | 生产：systemd（transient unit）+ 按文件同步（不 `git pull`）· Nginx；Docker Compose 仅用于本地/MCC（见下方限制） |
 
-## 快速开始（Docker，推荐）
+## 快速开始（Docker · 仅本地体验 / MCC 引擎）
+
+> ⚠️ **Docker 限制（2026-12-31 审查 5.15 未修）**：根 `Dockerfile` 当前只安装 Python 后端 + 前端构建产物，**未安装 Node.js 与 `mineflayer-bots/`**，`rust-afk-swarm` 也不在镜像内；因此 Docker 部署下 **Mineflayer / Rust 引擎不可用**，只能使用 MCC 引擎。需要双引擎请用宿主机部署（生产即 systemd + Python 3.11+ + Node 18.19.1 实测 + venv）。
 
 ```bash
 # 1. 克隆项目
@@ -56,6 +68,8 @@ chmod +x start.sh
 访问 `http://<服务器IP>:8080` 即可使用。
 
 > `start.sh` 会自动生成密钥与口令：首次运行若 `.env` 中 `VMT_SECRET_KEY` 为占位值，会自动生成并回写；`SITE_ADMIN_PASSWORD` 为空或仍为 `change-me` 时也会自动生成并在日志中打印一次。
+
+> 2026-12-31 审查修复后默认环境为 **`VMT_ENV=prod`**（安全默认：不开 debug/`/docs`）；本地开发调试请显式设置 `VMT_ENV=dev`。
 
 ### 环境变量说明
 
@@ -128,7 +142,12 @@ VMTools-Web/
 │   └── tests/                    # 单元测试
 ├── frontend/                     # Vue 3 前端
 ├── mineflayer-bots/              # Mineflayer bot 进程
-├── docs/                         # 运维文档
+├── android/                      # VMTools 安卓客户端（Kotlin + Compose，v0.10.1）
+├── rust-afk-swarm/               # Rust 多 Bot AFK 守护进程源码
+├── docs/                         # 项目文档（总索引 docs/README.md）
+│   ├── README.md                 # ★ docs 总索引（2026-12-31 新增）
+│   ├── dev/                      # 开发/验收/调研报告（约 80 篇）
+│   └── 审查报告/                  # 2026-12-06 全量性能审查
 └── docker-compose.yml            # Docker 编排
 ```
 
@@ -151,30 +170,30 @@ npm run build                  # 生产构建 → 输出到 backend/static/
 ## 非 Docker 部署
 
 ```bash
-# 后端
-cd backend
-pip install -e .
-uvicorn main:app --host 0.0.0.0 --port 8080
+# 生产实际：systemd（transient unit `vmtools-next`）+ 按文件同步（不 git pull）
+# 完整流程见上级文档仓库 DEPLOY-部署流程.md §11.3 + §12，以及本仓库 docs/server-ops-guide.md。
+# 核心：后端 py 变更 → 备份 → 同步文件 + md5 → systemctl restart vmtools-next（禁 stop+start）
+#       前端变更 → npm run build（或 VITE_OUT_DIR=/tmp/x vite build）→ 只替换 assets/ + index.html
+#       Node 变更 → 同步后 pkill -f 'bot[_]main.js' 让进程管理器重载（不重启 uvicorn）
 
-# 前端构建产物由后端托管
-cd ../frontend && npm install && npm run build
+# 本地开发（不要从 backend/ 启动导致相对路径 DB 落错目录；具体见 CLAUDE.md / docs/server-ops-guide.md）
+# 后端测试：cd backend && pytest tests -q（2026-12-31 基线 1309 passed / 21 skipped）
+# 前端构建：cd frontend && npm run build
 ```
 
 配置文件：`backend/config/config.yaml.example` → `backend/config/config.yaml`
 
+> ⚠️ 部署/运维禁止事项：不要在生产 `git pull` / `git reset --hard`；不要 `rm -rf backend/static/`（会删 `item-icons`、`fonts`、`lixiangxiang` 运行时数据）；不要 `pkill -f "python.*main:app"`。
+
 ## 相关文档
 
-- [服务器运维手册](docs/server-ops-guide.md)
-- [MCC 部署指南](docs/mcc-deployment-guide.md)
-- [开发与验收报告（docs/dev/）](docs/dev/) —— 2026-12 最新：地图画全流程、调度中心、strip_sweep 条带扫掠、流式加载改造
-- [流式加载改造-实施报告-2026-12-14](docs/dev/流式加载改造-实施报告-2026-12-14.md)
-- [安卓 APP 初版样品说明（2026-12-21）](docs/dev/2026-12-21-安卓APP首版样品-说明.md) —— 分支 `vmtools-app-preview-20261221`，代码 `android/`（UI 样品，未接后端）
-- [安卓 APP 第一版（v0.1.0）说明（2026-12-22）](docs/dev/2026-12-22-安卓APP第一版-说明.md) —— 同分支 `android/`，Kotlin + Compose 三屏真数据版 + 后端 `/api/app/*` BFF
-- [安卓 APP 第二版（v0.2.0）说明（2026-12-22）](docs/dev/2026-12-22-安卓APP第二版-说明.md) —— 地图画体验修复 + 全状态控制 + Bot 管理起步 + 皮肤站头像
-- [安卓 APP 第三版（v0.3.0）说明（2026-12-22）](docs/dev/2026-12-22-安卓APP第三版-说明.md) —— **Bot 管理全量移植**（7 tab：终端/账号/文件/背包/攻击/功能/插件 + 列表页全量）
-- [安卓 APP 第四版（v0.4.0）说明（2026-12-23）](docs/dev/2026-12-23-安卓APP第四版-说明.md) —— 剩余 Bot 管理（BotStatus 两页）+ 实时快速内容刷新 + 新投影文件上传 + 地图画启停网络优化
-- [安卓 APP 第五版（v0.5.0）说明（2026-12-23）](docs/dev/2026-12-23-安卓APP第五版-说明.md) —— 地图画补货配置 + 投影建造 2.0 + 自动交易 + 仓库扫描 + 功能中心
-- [安卓 APP 第六版（v0.6.0）说明（2026-12-24）](docs/dev/2026-12-24-安卓APP第六版-说明.md) —— 统一任务中心 + 跨类型主页任务选取 + 分片刷新与本地时区修复（已编译 APK 并部署生产后端）
+- **[本仓库文档总索引](docs/README.md)**（2026-12-31 新增；含 `docs/dev/` 全部报告、契约与审查附件）
+- [服务器运维指南（systemd + 文件同步，2026-12-31 重写）](docs/server-ops-guide.md)
+- [MCC 部署指南](docs/mcc-deployment-guide.md)（MCC 专用；注意 Docker 部分与安全提示）
+- [安卓客户端 README（v0.10.1）](android/README.md) · [v0.9.0 接入说明（历史）](docs/APP_V090_INTEGRATION.md)
+- 开发/验收报告入口（`docs/dev/`）：地图画全流程/高速打印/[条带扫掠接入生产与32x32验证-2026-12-12.md](docs/dev/条带扫掠接入生产与32x32验证-2026-12-12.md)、[流式加载改造-实施报告-2026-12-14.md](docs/dev/流式加载改造-实施报告-2026-12-14.md)、[投影建造2.0-实施报告-2026-12-16.md](docs/dev/投影建造2.0-实施报告-2026-12-16.md)、[村民自动交易-实施报告-2026-12-15.md](docs/dev/村民自动交易-实施报告-2026-12-15.md)、[2026-12-28-夜间任务-晨报.md](docs/dev/2026-12-28-夜间任务-晨报.md)
+- 2026-12-31 全项目审查（886 项发现 / 修 158 / 15 条严重·高危待决策）与最新运维记录位于上级文档仓库：`docs/审查报告/全项目审查-2026-12-31/README.md`、`docs/运维记录/审查修复同步Gitee并部署-2026-12-31.md`、`docs/运维记录/本地工具链与APK-Rust重建部署-2026-12-31.md`
+- 历史审查：`审查报告.md`（2026-10-20 全项目 43 项，已被最新全项目审查取代）；`docs/审查报告/全量性能审查报告-2026-12-06.md`
 
 ## 许可证
 

@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+> **2026-12-31 同步**：当前 `master` = `97e6f2ff`（含 2026-12-31 全项目审查修复 `fe882beb`、`Cargo.lock`）；Android 客户端 v0.10.1；生产运行 systemd（transient unit `vmtools-next`）+ 按文件同步，**不 `git pull`**。仓库文档总索引见 [`docs/README.md`](docs/README.md)；运维见 [`docs/server-ops-guide.md`](docs/server-ops-guide.md)；项目级审查/运维记录在上层文档仓库（`../交接文档.md`、`../docs/README.md`）。
+
 ## 项目概述
 
 **VMTools-Web（vmtools-next）** 是一个基于无头 Minecraft Console Client (MCC) / Mineflayer 运行的 Minecraft bot 远程管理平台。用户无需 SSH 登录服务器，在浏览器中即可完成：
@@ -12,6 +14,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **像素画/地图画构建** — 多机器人协作的大型二维平面分区构建系统
 - **BlueMap 监控** — 轮询地图 API，检测 bot 与玩家上下线状态
 - **即时通知** — 上下线/崩溃/重连事件通过 QQ / Discord 实时推送
+- **综合物资中心** — 生产中心/物流中心/仓库管理（生产机器控制部分目前为 dry-run 半桩）
+- **VMTools 安卓 APP** — `android/` Kotlin + Jetpack Compose 客户端（当前 v0.10.1，复用 `/api/app/*` BFF）
+- **Rust AFK Swarm** — `rust-afk-swarm/` 单进程多 Bot 挂机守护进程（26.3 协议/NBT/寻路/打印/交易）
+- **仓库扫描升级** — Servux 并发 worker 池（默认 16）、异步落库/节流、实时进度/速度/ETA、增量同步
+- **社区 / 合作房间 / 容器调试 / 冰船** — 芒果方块导航与 Mod 公告、合作房间、容器调试同步、冰船竞速计划
 
 运行在 Linux 服务器上（Ubuntu 20.04+ / Debian 11+），服务端与之配套的移动端/桌面端为 [VMTools v3](../README.md)。
 
@@ -20,11 +27,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 层 | 技术选型 |
 |---|---|
 | 后端 | Python 3.11+ · FastAPI · SQLAlchemy · SQLite (生产中可用 PostgreSQL) |
+| Mineflayer 引擎 | Node.js（生产实跑 v18.19.1；上游 engines>=22）· Mineflayer **4.39.1** · 自研 `mineflayer-bots/mc-data-26.3` · 自研 `baritone-path` |
+| Rust 引擎 | `rust-afk-swarm`（Rust 1.101 / x86_64-unknown-linux-gnu） |
+| Android 客户端 | Kotlin 1.9.22 · Jetpack Compose BOM 2024.02.00 · AGP 8.1.4 / Gradle 8.2 / JDK 17 · minSdk 26 / targetSdk 34 |
 | 实时通信 | python-socketio (WebSocket) |
 | 前端 | Vue 3 · TypeScript · Vite · Element Plus |
 | 终端 | @xterm/xterm（前端）+ PTY/stdout PIPE（后端，见 `core/mcc_process_manager.py`、`core/terminal_log_buffer.py`） |
 | 图表/3D | ECharts · Three.js |
-| 部署 | Docker · Docker Compose · Systemd · Nginx |
+| 部署 | 生产：systemd（transient unit）+ 文件同步 · Nginx；Docker 仅本地/MCC（未含 Node.js/mineflayer-bots，审查 5.15 未修） |
 
 ---
 
@@ -46,7 +56,7 @@ python -m vmtools_next.main
 # 或
 uvicorn main:app --host 0.0.0.0 --port 9090 --reload
 
-# 运行测试
+# 运行测试（2026-12-31 基线：1309 passed, 21 skipped, 87 subtests, 0 failed）
 pytest tests/ -q
 ```
 
@@ -60,18 +70,18 @@ npm run dev          # 开发服务器
 npm run build        # 生产构建 → 输出到 backend/static/
 ```
 
-### 生产部署
+### 生产部署（现行：systemd + 按文件同步，**不要 git pull**）
 
 ```bash
-# Docker Compose
-docker compose up -d --build
-
-# 或 Systemd（见 backend/deploy/systemd/，注意不是仓库根的 deploy/——该目录不存在）
-# sudo cp backend/deploy/systemd/vmtools-next.service /etc/systemd/system/
-# sudo systemctl enable vmtools-next && systemctl start vmtools-next
+# 生产现状：systemd transient unit `vmtools-next`（禁 stop+start，只能 restart）；
+# 代码根 /opt/vmtools-next/vmtools-next（两层），uvicorn cwd 为三层；
+# 部署按「备份 → scp/tar 同步改动文件 → md5 校验 → 前端只替换 assets/+index.html → systemctl restart vmtools-next」。
+# 完整步骤：上层文档仓库 DEPLOY-部署流程.md §11.3 + §12；运维见 docs/server-ops-guide.md。
 ```
 
-**注意：** 前端构建产物输出到 `backend/static/`，由后端服务。改完前端需重新 `npm run build` 才生效。
+- **Docker Compose 仅可用于 MCC 本地体验**：根 `Dockerfile` 当前未装 Node.js 与 `mineflayer-bots/`，Docker 下 Mineflayer 引擎不可用（2026-12-31 审查 5.15）；`backend/deploy/Dockerfile` 为历史废弃件，勿使用。
+- `backend/deploy/systemd/vmtools-next.service` 是新环境模板（`ProtectSystem=strict`、`WorkingDirectory=/opt/vmtools-next`、`sqlite:///data/...`）；**不等同于生产运行中的 transient unit**，启用前先对齐实际路径并核对审查 5.3。
+- 改完前端必须 `npm run build`（或 `VITE_OUT_DIR=/tmp/x vite build` 仅验证；**禁裸 `vite build --outDir`**），产物输出 `backend/static/`；部署只替换 `assets/` + `index.html`。
 
 > ⚠️ **`backend/static/` 含非构建产物**：`item-icons/`（1231 张图标）与 `lixiangxiang/`（seed 占位资源 + `uploads/` 用户上传数据，运行时生成、不在 `npm run build` 产物里）。**部署禁 `rm -rf static/`** —— 会连用户数据一起删；只替换 `assets/` + `index.html`，替换后校验 `item-icons=1231`、`fonts=404`。
 
@@ -85,10 +95,10 @@ docker compose up -d --build
 
 | 启动目录 | 数据库位置 | 结果 |
 |---|---|---|
-| `vmtools-next/`（项目根）✅ | `vmtools-next/vmtools-next.db` | **正确，含真实生产数据 (89MB)** |
+| 生产三层 `/opt/vmtools-next/vmtools-next/vmtools-next/` ✅ | 同目录 `vmtools-next.db` | **正确，生产真实数据（2026-12-31 约 783MB）** |
 | `backend/` ❌ | `backend/vmtools-next.db` | **空库！等于数据全丢** |
 
-> **所有启动/重启命令必须从项目根目录执行**，否则会新建空数据库导致配置和实例数据"丢失"。详见 `docs/server-ops-guide.md`。
+> **所有启动/重启命令必须由 systemd 在生产三层工作目录执行**（本地开发用显式 `VMT_SERVER__DATABASE_URL` 或固定工作目录），否则会新建空数据库导致配置和实例数据"丢失"。生产禁止 `git pull`/`git reset --hard`/`pkill -f "python.*main:app"`。详见 `docs/server-ops-guide.md` 与上层 `DEPLOY-部署流程.md`。
 
 ### 2. 不要在建造中的 bot 上手动输入终端命令
 
@@ -111,6 +121,19 @@ enabled = true      # MCP 插件本身
 
 若未启用，MCP 的物品栏和方块方法全部不可用。
 
+### 4. 默认安全口径（2026-12-31 审查修复后）
+- `VMT_ENV` 默认已是 **prod**（不暴露 debug / `/docs` / 调试日志）；本地调试显式 `VMT_ENV=dev`。
+- 子进程环境已脱敏：MCC/Mineflayer 子进程**不再注入 JWT 主密钥**（`sanitized_child_env()` + `derive_viewer_secret()`），viewer 使用派生密钥。
+- 异步路由/handler **禁止直接同步 DB**（历史 504 根因）；统一 `await asyncio.to_thread(sync_helper, ...)`（helper 内自开自关 Session）。
+- 其它安全/权限/资源上限修复清单见上层 `docs/审查报告/全项目审查-2026-12-31/README.md`。
+
+### 5. 2026-12-31 全项目审查遗留（改相关模块前必读）
+15 条严重/高危未修：Socket.IO 未按组织隔离、Android debug 包、systemd 权限路径、合作房解散残留、Rust 打印校验契约、打印机终态仍放置、PARKOUR3 跨 2 格、26.3 3D 查看器不支持、26.3 物品组件/方块/配方数据仍引用 26.1 ID、Rust `pump_play_until` 丢关键包、Docker 缺 Node/mineflayer-bots。完整清单/证据见上层 `docs/审查报告/全项目审查-2026-12-31/README.md` 与主报告 §五。
+
+### 6. 文档约定
+- 本仓库文档总索引 [`docs/README.md`](docs/README.md)；新增/修改开发报告请在对应主题下登记。
+- 长期交接/运维事件/项目级审查放上层文档仓库；`docs/dev/` 报告中含内部运维信息，公开前需脱敏（审查 docs-1 M-1 未决策）。
+
 ---
 
 ## 项目结构
@@ -120,12 +143,16 @@ vmtools-next/
 ├── backend/                        # Python FastAPI 后端
 │   ├── src/vmtools_next/           # 核心源码
 │   │   ├── api/
-│   │   │   ├── routers/            # REST API 路由（19 个模块，含 access.py 子路径鉴权，2026-10-19）
+│   │   │   ├── routers/            # REST API 路由（30+ 模块：app BFF / 地图画 / 投影 / 物资中心 / 合作房 / 社区 / 冰船 / 监控等）
 │   │   │   ├── schemas/            # Pydantic 请求/响应模型
 │   │   │   ├── deps.py             # 依赖注入
 │   │   │   └── socketio_handlers.py# Socket.IO 事件处理
-│   │   ├── core/                   # 核心业务逻辑（39 个 .py 模块，此处列关键项）
+│   │   ├── core/                   # 核心业务逻辑（约 50 个 .py 模块 + map_art/material_center/projection_build 子包）
 │   │   │   ├── mcc_process_manager.py    # MCC 进程守护+终端管理 (55KB，最复杂)
+│   │   │   ├── rust_afk_process_manager.py # Rust AFK Swarm 进程守护
+│   │   │   ├── scan_queue_manager.py     # 仓库扫描队列/实时进度
+│   │   │   ├── material_center/          # 综合物资中心（生产/物流/仓库）
+│   │   │   ├── projection_build/         # 投影建造 2.0
 │   │   │   ├── mineflayer_process_manager.py
 │   │   │   ├── mcc_instance_service.py
 │   │   │   ├── logistics_runner.py       # 物流自动化引擎
@@ -191,16 +218,20 @@ vmtools-next/
 ├── mineflayer-bots/                # Mineflayer bot 脚本 (Node.js)
 │   ├── bot_main.js
 │   ├── mineflayer_bot.js
-│   ├── handlers/
+│   ├── handlers/                   # printer / servux / villager_trade / iceboat 等
+│   ├── mc-data-26.3/               # 自研 MC 26.3 数据包（build_263.py / install_263.py / 回放测试）
+│   ├── baritone-path/              # 自研 A* 寻路
 │   ├── ws_protocol.js              # WebSocket 桥接协议
 │   ├── pathfinder_setup.js
 │   └── test_mock_ws_server.js
+├── android/                        # VMTools 安卓客户端（Kotlin + Compose，v0.10.1；README 内含本机编译方案）
+├── rust-afk-swarm/                 # Rust AFK Swarm 守护进程（x86_64 交叉编译；Cargo.lock 已提交）
 ├── docs/                           # 项目文档
-│   ├── dev/
-│   │   ├── mcc-capability-verification.md   # MCC MCP 能力验证
-│   │   └── prompt-building-system.md        # 地图画建造系统开发提示词
+│   ├── README.md                   # ★ 文档总索引（2026-12-31 新增）
+│   ├── dev/                        # 开发/验收/调研报告（约 80 篇，按主题见 docs/README.md）
+│   ├── server-ops-guide.md         # 服务器运维指南（2026-12-31 重写：systemd + 文件同步）
 │   ├── mcc-deployment-guide.md     # MCC 部署与运维指南
-│   └── server-ops-guide.md         # 服务器运维协作指南
+│   └── 审查报告/                    # 2026-12-06 全量性能审查（最新全项目审查在上层文档仓库）
 ├── scripts/                        # 构建辅助脚本（download-zh-fonts.js / frontend/）
 ├── .env.example                    # 环境变量模板
 ├── .dockerignore                   # 构建上下文排除（防止 config.yaml 进镜像层）
@@ -249,7 +280,7 @@ vmtools-next/
 
 ## 环境变量
 
-在 `.env` 中配置（模板见 `.env.example`）：
+在 `.env` 中配置（模板见 `.env.example`）。下表是 `start.sh`/Docker 的简化变量；**直接给后端/Systemd 配环境时一律用 `VMT_<SECTION>__<KEY>` 双下划线**（如 `VMT_SERVER__SECRET_KEY`、`VMT_SERVER__DATABASE_URL`），且默认 `VMT_ENV=prod`。
 
 | 变量 | 描述 | 默认值 |
 |---|---|---|
@@ -306,7 +337,7 @@ vmtools-next/
 - 后端测试用 pytest，`asyncio_mode = "auto"`（pytest-asyncio）
 - 测试路径：`backend/tests/`
 - 相关依赖：`respx`（mock HTTP）、`httpx`
-- 运行：`cd backend && pytest tests/ -q`
+- 运行：`cd backend && pytest tests/ -q`（2026-12-31 基线：**1309 passed, 21 skipped, 87 subtests, 0 failed**）
 
 ---
 
@@ -322,16 +353,23 @@ vmtools-next/
 
 ## 前端页面速查
 
-| 路由/文件 | 功能 |
+| 路由/文件（`frontend/src/views/`） | 功能 |
 |---|---|
 | `DashboardView.vue` | 仪表盘 |
-| `BotManageView.vue` | Bot 管理主页（实例卡片+终端+账号+文件三合一） |
-| `MccInstanceListView.vue` | MCC 实例列表 |
+| `BotManageView.vue` | Bot 管理主页（实例卡片+终端+账号+文件等） |
+| `MccInstanceListView.vue` / `BotStatusView.vue` | MCC 实例列表 / Bot 状态 |
 | `MccTerminalView.vue` / `MccFileManagerView.vue` | 全屏终端 / 文件管理器 |
-| `BuildTaskListView.vue` / `BuildTaskDetailView.vue` | 建造任务列表 / 详情 |
-| `MapArtTaskList.vue` / `MapArtBuildView.vue` | 地图画任务 / 地图画 3D 构建视图 |
-| `LogisticsWaypointView.vue` / `WarehouseListView.vue` / `LogisticsRunView.vue` 等 | 物流系统页面 |
-| `PlayerTrackingView.vue` | 玩家追踪 |
+| `MapArtTaskList.vue` / `MapArtBuildView.vue` | 地图画任务 / 地图画建造视图 |
+| `ProjectionBuildView.vue` / `PrinterView.vue` | 投影建造 2.0 / 打印任务 |
+| `AutoTradeView.vue` | 自动交易（村民交易） |
+| `DispatchCenterView.vue` / `TaskManageView.vue` | 调度中心 / 任务管理（`/tasks` 与 `/task-manage`） |
+| `MaterialCenterView.vue` / `CoopRoomsView.vue` | 综合物资中心 / 合作房间 |
+| `WarehouseListView.vue` / `WarehouseDetailView.vue` / `WarehouseItemsView.vue` / `WarehouseStatusView.vue` | 仓库与仓库状态 |
+| `LogisticsWaypointView.vue` / `LogisticsTemplateView.vue` / `LogisticsRunView.vue` / `LogisticsDropPointView.vue` | 物流系统页面 |
+| `PlayerTrackingView.vue` / `PlayerAlertsView.vue` | 玩家追踪 / 告警 |
 | `MonitorView.vue` | 系统监控 |
-| `MiaomiaoView.vue` | （喵喵）工具页：领地排行榜 / 标记点目录 / **服务器地标（按类型分类）** / **地铁线路+站点** / MSPT排行榜 |
-| `PluginView.vue` / `ConfigView.vue` | 插件 / 配置 |
+| `MiaomiaoView.vue` | （喵喵）工具页：领地排行榜 / 标记点目录 / 服务器地标 / 地铁线路+站点 / MSPT 排行榜 |
+| `MangoLinksView.vue` / `ModsView.vue` / `IceboatView.vue` | 芒果方块链接导航 / Mod 下载公告 / 冰船竞速 |
+| `PluginView.vue` / `PluginConfigView.vue` / `ConfigView.vue` | 插件 / 插件配置 / 系统配置 |
+| `MembersView.vue` / `LoginView.vue` / `RegisterView.vue` | 成员 / 登录 / 注册 |
+| `fashion/` / `lixiangxiang/` | 时装中心 / 理想乡官网 |
