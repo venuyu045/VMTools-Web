@@ -1,3 +1,4 @@
+# DEPRECATED: 旧部署入口；请优先使用仓库根 docker-compose.yml。
 # VMTools Next — Docker Compose
 # Services: app + nginx + optional redis
 
@@ -12,17 +13,17 @@ services:
     container_name: vmtools-next-app
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ../config:/app/config
       - ../data:/app/data
       - ../logs:/app/logs
     environment:
       - VMT_ENV=prod
-      - VMT_SERVER_HOST=0.0.0.0
-      - VMT_SERVER_PORT=8080
-      - VMT_SERVER_DATABASE_URL=sqlite:///data/vmtools-next.db
-      - VMT_SERVER_SECRET_KEY=${VMT_SECRET_KEY:-change-me-in-production}
+      - VMT_SERVER__HOST=0.0.0.0
+      - VMT_SERVER__PORT=8080
+      - VMT_SERVER__DATABASE_URL=sqlite:///data/vmtools-next.db
+      - VMT_SERVER__SECRET_KEY=${VMT_SECRET_KEY:?请设置 VMT_SECRET_KEY}
       - SITE_ADMIN_GAME_ID=${SITE_ADMIN_GAME_ID:-VenusYu}
       - SITE_ADMIN_PASSWORD=${SITE_ADMIN_PASSWORD:-}
     healthcheck:
@@ -40,8 +41,8 @@ services:
     container_name: vmtools-next-nginx
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
     volumes:
       - ./nginx/vmtools-next.conf:/etc/nginx/conf.d/default.conf
       - ./nginx/ssl:/etc/nginx/ssl:ro

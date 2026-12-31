@@ -420,6 +420,9 @@ async def fetch_pings(
     - 返回的 ``seq`` 是房间当前最大序号，客户端下次用它做 ``since``
     """
     ensure_coop_room_access(db, room_id, principal.mc_uuid)
+    # 长轮询最长 25s：守卫查库后立即归还连接，避免 15 个并发等待者打满连接池
+    if hasattr(db, "close"):
+        db.close()
     try:
         batch = await get_relay().wait_for_pings(
             room_id,
@@ -491,6 +494,9 @@ async def fetch_emotes(
 ) -> EmoteBatchResponse:
     """长轮询拉取同房间头顶表情（200）。"""
     ensure_coop_room_access(db, room_id, principal.mc_uuid)
+    # 同上：表情长轮询等待期间不得占用数据库连接
+    if hasattr(db, "close"):
+        db.close()
     try:
         batch = await get_emote_relay().wait_for_emotes(
             room_id,

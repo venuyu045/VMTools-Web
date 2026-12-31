@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from vmtools_next.api.deps import get_db, get_current_user
+from vmtools_next.api.deps import get_db, get_current_user, require_admin
 from vmtools_next.adapters.litematica.litematica_parser import LitematicaParser
 from vmtools_next.infra.logging import get_logger
 
@@ -103,10 +103,10 @@ class CompareResult(BaseModel):
 @router.post("/upload", response_model=ProjectionResponse)
 async def upload_projection(
     file: UploadFile = File(...),
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
 ):
     """Upload a .litematic file and parse its materials."""
-    if not file.filename or not file.filename.endswith(".litematic"):
+    if not file.filename or not file.filename.lower().endswith(".litematic"):
         raise HTTPException(400, "Only .litematic files are accepted")
 
     contents = await file.read()
@@ -171,7 +171,7 @@ async def upload_projection(
 
 
 @router.get("", response_model=list[ProjectionResponse])
-def list_projections(user=Depends(get_current_user)):
+def list_projections(user=Depends(require_admin)):
     """List all uploaded projections."""
     proj = _load_projections()
     return [
@@ -191,7 +191,7 @@ def list_projections(user=Depends(get_current_user)):
 
 
 @router.get("/{projection_id}", response_model=ProjectionDetailResponse)
-def get_projection(projection_id: str, user=Depends(get_current_user)):
+def get_projection(projection_id: str, user=Depends(require_admin)):
     """Get a projection with its full material list."""
     proj = _load_projections()
     p = proj.get(projection_id)
@@ -205,7 +205,7 @@ def compare_projection(
     projection_id: str,
     warehouse_id: str = "",
     db: Session = Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
 ):
     """Compare projection materials against warehouse inventory."""
     proj = _load_projections()
@@ -248,7 +248,7 @@ def compare_projection(
 
 
 @router.delete("/{projection_id}")
-def delete_projection(projection_id: str, user=Depends(get_current_user)):
+def delete_projection(projection_id: str, user=Depends(require_admin)):
     """Delete a projection and its cached file."""
     proj = _load_projections()
     p = proj.get(projection_id)

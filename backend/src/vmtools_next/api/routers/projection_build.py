@@ -195,10 +195,23 @@ def _get_mineflayer_client(bot_id: str, db: Optional[Session] = None):
             from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
             engine = resolve_bot_engine(bot_id, db)
             if not is_full_feature_engine(engine):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"投影建造仅支持 Mineflayer / Rust Bot：{bot_id} 的引擎为 {engine}",
+                # resolve_bot_engine 在 bot 缺少 mcc_instances 映射时会回退 config 默认引擎（可能是 mcc）；
+                # 仅在确有实例且实例声明为非全功能引擎时拒绝，否则回退尝试 mineflayer 池里已有的直连 client。
+                from vmtools_next.data.models.mcc_remote import MccInstanceModel
+                linked = (
+                    db.query(MccInstanceModel)
+                    .filter(
+                        MccInstanceModel.bot_id == bot_id,
+                        MccInstanceModel.deleted_at.is_(None),
+                    )
+                    .first()
                 )
+                if linked is not None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"投影建造仅支持 Mineflayer / Rust Bot：{bot_id} 的引擎为 {engine}",
+                    )
+                engine = "mineflayer"
         except HTTPException:
             raise
         except Exception:

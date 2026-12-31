@@ -43,7 +43,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from vmtools_next.api.deps import get_db, require_admin
@@ -1805,15 +1805,19 @@ def _decode_png_rgba(png: bytes) -> tuple[int, int, bytes]:
             break
     if not width or not height or color_type is None or bit_depth is None:
         raise ValueError("缺 IHDR")
+    if width > 256 or height > 256:
+        raise ValueError("PNG 尺寸过大")
     if bit_depth != 8 or interlace != 0:
         raise ValueError("仅支持 8bit 非隔行 PNG")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
     if channels is None:
         raise ValueError("不支持的色彩类型")
     stride = width * channels
-    raw = zlib.decompress(bytes(idat))
-    if len(raw) < (stride + 1) * height:
-        raise ValueError("IDAT 长度不足")
+    expected_raw = (stride + 1) * height
+    decomp = zlib.decompressobj()
+    raw = decomp.decompress(bytes(idat), expected_raw + 1)
+    if len(raw) > expected_raw or len(raw) < expected_raw:
+        raise ValueError("IDAT 长度异常或解压超限")
 
     rows: list[bytearray] = []
     prev = bytearray(stride)
@@ -1908,8 +1912,46 @@ def _avatar_auth_base(profile: MccAccountProfileModel) -> str:
         return ""
 
 
+_AVATAR_MAX_REMOTE_BYTES = 2 * 1024 * 1024  # 头像/皮肤远程响应上限 2MB
+
+
+def _avatar_safe_remote_url(url: str) -> bool:
+    """仅允许公网 http(s) URL，阻止 file://、userinfo、localhost 与私网字面 IP。"""
+    try:
+        from urllib.parse import urlsplit
+        import ipaddress
+        u = urlsplit(str(url or "").strip())
+        if u.scheme.lower() not in ("http", "https") or u.username or u.password:
+            return False
+        host = (u.hostname or "").strip().lower()
+        if not host or host == "localhost" or host.endswith(".localhost"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _avatar_read_limited(resp, limit: int = _AVATAR_MAX_REMOTE_BYTES) -> bytes:
+    try:
+        data = resp.read(limit + 1)
+    except TypeError:
+        # 兼容测试替身/旧实现的无参 read
+        data = resp.read()
+    if len(data) > limit:
+        raise ValueError("avatar remote response too large")
+    return data
+
+
 def _avatar_http_json(url: str, payload: Optional[dict] = None) -> dict:
     """带 User-Agent: Mozilla/5.0 的 JSON 请求（皮肤站无 UA 会被 403）。"""
+    if not _avatar_safe_remote_url(url):
+        raise ValueError("unsafe avatar URL")
     headers = {
         "User-Agent": _AVATAR_USER_AGENT,
         "Accept": "application/json",
@@ -1921,7 +1963,7 @@ def _avatar_http_json(url: str, payload: Optional[dict] = None) -> dict:
     else:
         req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=_AVATAR_TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return json.loads(_avatar_read_limited(resp).decode("utf-8"))
 
 
 def _avatar_fetch_by_profile_id(base: str, prof_id: str) -> Optional[bytes]:
@@ -1956,9 +1998,11 @@ def _avatar_fetch_by_profile_id(base: str, prof_id: str) -> Optional[bytes]:
                     continue
         if not skin_url:
             return None
+        if not _avatar_safe_remote_url(skin_url):
+            return None
         req = urllib.request.Request(skin_url, headers={"User-Agent": _AVATAR_USER_AGENT})
         with urllib.request.urlopen(req, timeout=_AVATAR_TIMEOUT) as resp:
-            skin_png = resp.read()
+            skin_png = _avatar_read_limited(resp)
         return _avatar_from_skin_png(skin_png)
     except Exception:
         return None
@@ -1989,6 +2033,8 @@ def _mineflayer_live_username(instance: Any) -> str:
     绝不能走 authserver/authenticate（会顶掉在线 bot 的 accessToken → 踢下线）。
     """
     try:
+        if str(getattr(instance, "bot_engine", "") or "").lower() != "mineflayer":
+            return ""
         from vmtools_next.main import get_pool_for_engine
 
         pool = get_pool_for_engine("mineflayer")
@@ -2049,6 +2095,43 @@ def _avatar_fetch_for_profile(profile: MccAccountProfileModel, instance_id: str)
         return None
 
 
+def _avatar_profile_in_active_use(db, profile: MccAccountProfileModel, exclude_instance_id: str) -> bool:
+    """同一账号档案（或同 username 的档案）是否仍有活跃/过渡态实例。
+
+    Yggdrasil authserver/authenticate 会重新签发 accessToken 并顶掉旧 token（账号级），
+    因此只要任一共享账号实例处于 running/starting/stopping 或 desired_state=running，
+    就不能用该档案认证取头像。
+    """
+    try:
+        active = ("running", "starting", "stopping")
+        username = str(getattr(profile, "username", "") or "").strip().lower()
+        profile_ids = {profile.profile_id}
+        if username:
+            rows = (
+                db.query(MccAccountProfileModel.profile_id)
+                .filter(func.lower(MccAccountProfileModel.username) == username)
+                .all()
+            )
+            profile_ids.update(r[0] for r in rows if r and r[0])
+        peer = (
+            db.query(MccInstanceModel)
+            .filter(
+                MccInstanceModel.deleted_at.is_(None),
+                MccInstanceModel.instance_id != exclude_instance_id,
+                MccInstanceModel.account_profile_id.in_(list(profile_ids)),
+                or_(
+                    MccInstanceModel.status.in_(active),
+                    MccInstanceModel.desired_state == "running",
+                ),
+            )
+            .first()
+        )
+        return peer is not None
+    except Exception:
+        # 查询异常时保守禁止认证（宁可头像 404，也不顶掉在线 bot）
+        return True
+
+
 def _avatar_for_instance(instance_id: str) -> Optional[bytes]:
     """实例 → 64×64 头像 PNG（进程内缓存 TTL 1h；失败负缓存 60s）。失败 → None。"""
     hit, data = _avatar_cache_get(instance_id)
@@ -2098,8 +2181,15 @@ def _avatar_for_instance(instance_id: str) -> Optional[bytes]:
                         base = _avatar_auth_base(profile)
                         if saved_name:
                             data = _avatar_fetch_by_name(saved_name, base)
-                        # 只有实例不在运行且无在线 WS client 才允许 auth（避免顶掉在线 bot）。
-                        if data is None and str(getattr(inst, "status", "") or "") != "running":
+                        # 只有当前实例未运行、无在线 WS client，且共享同一账号的其它实例也不活跃时
+                        # 才允许 auth（Yggdrasil authenticate 会顶掉账号级 accessToken）。
+                        if (
+                            data is None
+                            and not live_name
+                            and str(getattr(inst, "status", "") or "").lower()
+                            not in ("running", "starting", "stopping")
+                            and not _avatar_profile_in_active_use(db, profile, instance_id)
+                        ):
                             data = _avatar_fetch_for_profile(profile, instance_id)
                 # 3) mcc 实例（无账号档案）：用 mc_username 当玩家名公开查（不登录，安全）。
                 if data is None and not getattr(inst, "account_profile_id", None):

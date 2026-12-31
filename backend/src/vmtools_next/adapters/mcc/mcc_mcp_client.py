@@ -216,7 +216,14 @@ class MccMcpClient(AbstractBotAgent):
         }
 
         last_error = None
-        for attempt in range(3):
+        # 只读工具可安全重试；写操作（放置/取出/发送消息/移动等）超时后重试可能重复执行，
+        # 查询类工具允许最多 3 次指数退避重试，写操作只发 1 次。
+        _read_only_prefixes = (
+            "Get", "List", "Find", "Scan", "Preview", "Search", "Can", "Is",
+            "LookAt", "LookDirection", "LookAngles", "Locate",
+        )
+        max_attempts = 3 if tool_name.startswith(_read_only_prefixes) else 1
+        for attempt in range(max_attempts):
             try:
                 kwargs = {}
                 if timeout_override is not None:
@@ -226,7 +233,8 @@ class MccMcpClient(AbstractBotAgent):
 
                 if resp.status_code >= 500:
                     last_error = MccMcpError(f"Server error {resp.status_code}", code=resp.status_code)
-                    await asyncio.sleep(1.0 * (2 ** attempt))
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(1.0 * (2 ** attempt))
                     continue
                 if resp.status_code >= 400:
                     raise MccMcpError(f"Client error {resp.status_code}: {resp.text}", code=resp.status_code)
@@ -243,6 +251,7 @@ class MccMcpClient(AbstractBotAgent):
                 # Extract result from MCP response
                 result = data.get("result", {})
                 content = result.get("content", [])
+                self._connected = True
                 if content and len(content) > 0:
                     text = content[0].get("text", "{}")
                     try:
@@ -253,16 +262,19 @@ class MccMcpClient(AbstractBotAgent):
 
             except httpx.TimeoutException as e:
                 last_error = MccMcpError(f"Timeout: {e}", code=-2)
-                await asyncio.sleep(1.0 * (2 ** attempt))
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(1.0 * (2 ** attempt))
             except httpx.ConnectError as e:
                 last_error = MccMcpError(f"Connection error: {e}", code=-3)
                 self._connected = False
-                await asyncio.sleep(1.0 * (2 ** attempt))
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(1.0 * (2 ** attempt))
             except MccMcpError:
                 raise
             except Exception as e:
                 last_error = MccMcpError(f"Unexpected error: {e}", code=-4)
-                await asyncio.sleep(1.0 * (2 ** attempt))
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(1.0 * (2 ** attempt))
 
         raise last_error or MccMcpError("Max retries exceeded")
 
@@ -398,10 +410,15 @@ class MccMcpClient(AbstractBotAgent):
         return await self._call_tool("GetWorldBlockAt", {"x": x, "y": y, "z": z})
 
     async def scan_nearby_blocks(self, radius: int = 16, max_count: int = 100,
-                                  material_filter: Optional[str] = None) -> dict:
+                                  material_filter: Optional[str] = None,
+                                  matching: Optional[str] = None, box: Optional[dict] = None,
+                                  max_cells: Optional[int] = None) -> dict:
+        # 对齐调用方（scan_queue_manager）的抽象签名：matching 是 material_filter 的别名；
+        # MCC 当前不支持 box/max_cells 分区裁剪，调用方仍会用 accept 过滤坐标。
+        _filter = material_filter or matching
         args = {"radius": radius, "maxCount": max_count}
-        if material_filter:
-            args["materialFilter"] = material_filter
+        if _filter:
+            args["materialFilter"] = _filter
         return await self._call_tool("ScanNearbyBlocks", args)
 
     # ── Container/Inventory (8 methods) — replaces MiniHudAdapter ────────

@@ -19,7 +19,8 @@ from pathlib import Path
 
 BASE_URL = os.environ.get("E2E_BASE_URL", "http://127.0.0.1:18080")
 GAME_ID = os.environ.get("E2E_GAME_ID", "VenusYu")
-PASSWORD = os.environ.get("E2E_PASSWORD", "E2ePass2026")
+# 安全：不在公开仓库硬编码默认口令，必须通过环境变量提供
+PASSWORD = os.environ.get("E2E_PASSWORD", "")
 # 登录请求体字段名（后端 LoginRequest 字段；由占位符展开为真实字段名）
 PW_FIELD = "password"
 
@@ -55,6 +56,8 @@ def _request(method: str, path: str, token: str | None = None, body: dict | None
 
 
 def login(game_id: str = GAME_ID, pw: str = PASSWORD) -> str:
+    if not pw:
+        raise RuntimeError("缺少 E2E_PASSWORD 环境变量（不再提供默认口令）")
     st, data = _request("POST", "/api/auth/login", body={"game_id": game_id, PW_FIELD: pw})
     if st != 200 or not data.get("token"):
         raise RuntimeError(f"登录失败: {st} {data}")

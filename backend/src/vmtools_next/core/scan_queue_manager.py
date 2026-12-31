@@ -214,6 +214,8 @@ class ScanQueueManager:
         self._live_progress: dict[str, dict] = {}  # warehouse_id -> 实时内存进度（供 HTTP 秒级轮询）
         self._scheduler_task: asyncio.Task | None = None
         self._running = False
+        # 串行化 _schedule_once（enqueue/control/定时循环都会触发，防并发重复领取）
+        self._schedule_lock = asyncio.Lock()
 
     def get_live_progress(self, warehouse_id: str) -> dict | None:
         """返回指定仓库的实时内存进度快照（浅拷贝，零 DB 开销）。"""
@@ -536,6 +538,11 @@ class ScanQueueManager:
             await asyncio.sleep(self._poll_interval)
 
     async def _schedule_once(self) -> None:
+        """启动 pending 队列项，直到达到并发上限（调度锁串行化）。"""
+        async with self._schedule_lock:
+            await self._schedule_once_unlocked()
+
+    async def _schedule_once_unlocked(self) -> None:
         """启动 pending 队列项，直到达到并发上限。
 
         ⚠️ 2026-11-01 事故（§六.106）：DB 读写放进 worker 线程。

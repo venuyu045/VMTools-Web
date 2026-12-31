@@ -696,9 +696,14 @@ def select_junk_to_drop(
     """
     if int(free_slots) >= int(threshold):
         return []
+    # 只需腾出 threshold-free_slots 个空闲槽；绝不因"能丢"就把全部杂物丢光
+    needed = max(0, int(threshold) - int(free_slots))
+    limit = min(max(0, int(max_drop_kinds)), needed)
+    if limit <= 0:
+        return []
     out: list[dict] = []
     for it in (inventory or []):
-        if len(out) >= max_drop_kinds:
+        if len(out) >= limit:
             break
         raw = it.get("item") or it.get("type") or it.get("name") or ""
         n = _norm_item(raw)
@@ -708,11 +713,16 @@ def select_junk_to_drop(
             cnt = 0
         if not n or cnt <= 0:
             continue
+        # 盔甲(36-39)/副手(40)/合成(41-45) 及越界槽位绝不作为杂物丢弃
+        slot = it.get("slot")
+        if slot is not None:
+            if not isinstance(slot, int) or not (0 <= slot < 36):
+                continue
         if is_keep_item(n, keep):
             continue
         rec = {"item": raw if raw else n, "count": cnt}
-        if it.get("slot") is not None:
-            rec["slot"] = it.get("slot")
+        if slot is not None:
+            rec["slot"] = slot
         out.append(rec)
     return out
 

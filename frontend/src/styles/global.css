@@ -201,7 +201,7 @@ html {
   background-color: var(--bg-active) !important;
   border-color: var(--border-strong) !important;
 }
-.el-button--primary {
+.el-button--primary:not(.is-plain):not(.is-text):not(.is-link) {
   --el-button-bg-color: var(--accent) !important;
   --el-button-border-color: var(--accent) !important;
   --el-button-hover-bg-color: var(--accent-hover) !important;
@@ -224,7 +224,7 @@ html {
    - 亮色：--danger #C0453A / --warning #9A6B1F 是深色底 → 白字（5.06:1 / 4.67:1）
    - 深色：--danger #E0665A / --warning #C9A05C 是亮色底 → 深字 #141413（5.46:1 / 7.61:1）
    与主按钮（橙底 + #141413）保持同一「深色文字压亮色底」的约定。 */
-.el-button--danger {
+.el-button--danger:not(.is-plain):not(.is-text):not(.is-link) {
   --el-button-bg-color: var(--danger) !important;
   --el-button-border-color: var(--danger) !important;
   --el-button-text-color: #FFFFFF !important;
@@ -232,8 +232,8 @@ html {
   --el-button-hover-border-color: var(--danger) !important;
   --el-button-hover-text-color: #FFFFFF !important;
 }
-.el-button--danger:hover { filter: brightness(0.92); }
-.el-button--warning {
+.el-button--danger:not(.is-plain):not(.is-text):not(.is-link):hover { filter: brightness(0.92); }
+.el-button--warning:not(.is-plain):not(.is-text):not(.is-link) {
   --el-button-bg-color: var(--warning) !important;
   --el-button-border-color: var(--warning) !important;
   --el-button-text-color: #FFFFFF !important;
@@ -241,10 +241,10 @@ html {
   --el-button-hover-border-color: var(--warning) !important;
   --el-button-hover-text-color: #FFFFFF !important;
 }
-[data-theme="dark"] .el-button--danger,
-html.dark .el-button--danger,
-[data-theme="dark"] .el-button--warning,
-html.dark .el-button--warning {
+[data-theme="dark"] .el-button--danger:not(.is-plain):not(.is-text):not(.is-link),
+html.dark .el-button--danger:not(.is-plain):not(.is-text):not(.is-link),
+[data-theme="dark"] .el-button--warning:not(.is-plain):not(.is-text):not(.is-link),
+html.dark .el-button--warning:not(.is-plain):not(.is-text):not(.is-link) {
   --el-button-text-color: #141413 !important;
   --el-button-hover-text-color: #141413 !important;
 }
@@ -382,18 +382,16 @@ html.dark .el-button--warning {
   background: var(--bg-elevated) !important;
 }
 
-/* ===== TOOLTIP：跟随主题（.el-popper 背景被覆盖后必须同步文字色，
-        否则亮色下 effect="dark" 的白字会落在米白底上不可见） ===== */
-.el-tooltip__popper {
+/* ===== TOOLTIP：跟随主题（EP 2.x 的 tooltip 浮层是 .el-popper.is-dark/is-light，
+         .el-tooltip__popper 已是旧版类名；.el-popper 背景被覆盖后必须同步文字色） ===== */
+.el-popper.is-dark,
+.el-popper.is-light {
   color: var(--text-primary) !important;
+}
+.el-popper.is-dark > .el-popper__arrow::before,
+.el-popper.is-light > .el-popper__arrow::before {
   background: var(--bg-elevated) !important;
   border: 1px solid var(--border-subtle) !important;
-}
-.el-tooltip__popper.is-light {
-  color: var(--text-primary) !important;
-}
-.el-tooltip__popper.is-dark {
-  color: var(--text-primary) !important;
 }
 
 /* ===== ELEMENT PLUS MESSAGE BOX ===== */

@@ -109,9 +109,10 @@ fun BotCombatTab(
         else err = r.message.ifBlank { "操作失败，请重试" }
     }
 
-    fun fillFromConfig(cfg: JSONObject?) {
+    fun fillFromConfig(cfg: JSONObject?, activeMode: String?) {
         if (cfg == null) return
-        enabled = cfg.optBoolean("enabled", false)
+        // 「启用自动攻击」开关反映真实运行态：只有 active_mode 非空时才视为已启用
+        enabled = !activeMode.isNullOrBlank() && cfg.optBoolean("enabled", false)
         mode = if (cfg.optBoolean("move_to_target", false)) "pvp" else "idle"
         scanRadius = cfg.optInt("scan_radius", cfg.optInt("radius", 8)).toString()
         val ar = cfg.optDouble("attack_radius", 3.0)
@@ -142,7 +143,7 @@ fun BotCombatTab(
         when (val r = withContext(Dispatchers.IO) { BotManageApi.combatStatus(session.baseUrl, session.token, botId) }) {
             is ApiResult.Ok -> {
                 status = r.data
-                fillFromConfig(r.data.optJSONObject("config"))
+                fillFromConfig(r.data.optJSONObject("config"), r.data.str("active_mode"))
                 loadErr = null
             }
             is ApiResult.Err -> {
@@ -359,11 +360,10 @@ fun BotCombatTab(
                 val st = status
                 if (st != null) {
                     val active = st.str("active_mode").orEmpty()
-                    val stEnabled = st.optJSONObject("config")?.optBoolean("enabled", false) ?: false
-                    val isOn = active.isNotBlank() || stEnabled
+                    val isOn = active.isNotBlank()
                     val badge = when {
                         active == "guard" -> "守护中"
-                        active == "auto" || stEnabled -> "攻击中"
+                        active == "auto" -> "攻击中"
                         else -> "未启用"
                     }
                     val dur = st.optJSONObject("durability")

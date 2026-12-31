@@ -36,6 +36,8 @@ const MAX_INDIRECT_BIOME_BITS: u8 = 3;
 pub const DEFAULT_MAX_CHUNKS: usize = 256;
 /// `scan_region_blocks` 默认单元格上限（对齐 `handlers/blocks.js` 1e6）。
 pub const DEFAULT_BOX_MAX_CELLS: usize = 1_000_000;
+/// 单次扫描返回结果硬上限：防止一次请求构造数十万 JSON 对象阻塞单线程守护进程/OOM。
+pub const MAX_SCAN_RESULTS: usize = 20_000;
 
 /// 压缩后的区块段方块存储：
 /// - `Single`: 整段同一种方块（仅约 16B，天空/纯石头段零开销）
@@ -976,7 +978,12 @@ impl WorldState {
             return Vec::new();
         }
 
-        let mut found: Vec<(i64, i32, i32, i32, &'static str)> = Vec::new();
+        let max_count = max_count.min(MAX_SCAN_RESULTS);
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let mut found: std::collections::BinaryHeap<(i64, i32, i32, i32, &'static str)> =
+            std::collections::BinaryHeap::with_capacity(max_count.min(1024));
         let c_min_x = min_x.div_euclid(16);
         let c_max_x = max_x.div_euclid(16);
         let c_min_z = min_z.div_euclid(16);
@@ -1024,7 +1031,15 @@ impl WorldState {
                                 }
                                 let wx = base_x + lx as i32;
                                 let dx = (wx - cx) as i64;
-                                found.push((dx * dx + dy * dy + dz * dz, wx, wy, wz, info.name));
+                                let item = (dx * dx + dy * dy + dz * dz, wx, wy, wz, info.name);
+                                if found.len() < max_count {
+                                    found.push(item);
+                                } else if let Some(top) = found.peek() {
+                                    if item.0 < top.0 {
+                                        found.pop();
+                                        found.push(item);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1032,16 +1047,16 @@ impl WorldState {
             }
         }
 
-        found.sort_by_key(|item| item.0);
-        found.truncate(max_count);
-        found
-            .into_iter()
+        let mut out: Vec<_> = found.into_vec();
+        out.sort_unstable_by_key(|item| item.0);
+        out.into_iter()
             .map(|(_, x, y, z, name)| (x, y, z, name))
             .collect()
     }
 
     /// 扫描所有已加载区块中的容器方块（利用调色盘整段剪枝，不受 ±15 格限制）。
     pub fn scan_loaded_containers(&self, max_count: usize) -> Vec<Value> {
+        let max_count = max_count.min(MAX_SCAN_RESULTS);
         let mut results = Vec::new();
         if max_count == 0 {
             return results;
@@ -1111,6 +1126,7 @@ impl WorldState {
         matching: Option<&[String]>,
         max_cells: usize,
     ) -> Value {
+        let max_count = max_count.min(MAX_SCAN_RESULTS);
         let lo_x = min_x.min(max_x);
         let hi_x = min_x.max(max_x);
         let lo_z = min_z.min(max_z);
@@ -1368,6 +1384,10 @@ impl WorldState {
                                     if !set.contains(info.name) {
                                         continue;
                                     }
+                                }
+                                if blocks.len() >= MAX_SCAN_RESULTS {
+                                    truncated = true;
+                                    break 'outer;
                                 }
                                 blocks.push(json!({
                                     "x": wx,

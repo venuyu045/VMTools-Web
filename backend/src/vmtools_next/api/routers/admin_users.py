@@ -158,6 +158,21 @@ def update_user(
     if data.status is not None:
         if data.status not in VALID_STATUS:
             raise HTTPException(400, f"Invalid status: {data.status}")
+        # 禁止管理员封禁/停用自己，以及把最后一个启用中的站点管理员改为非 approved
+        if user.id == admin.id and data.status != "approved":
+            raise HTTPException(400, "不能修改当前登录管理员账号的启用状态")
+        if user.role == "site_admin" and data.status != "approved":
+            other_active = (
+                db.query(UserModel)
+                .filter(
+                    UserModel.role == "site_admin",
+                    UserModel.status == "approved",
+                    UserModel.id != user.id,
+                )
+                .count()
+            )
+            if other_active <= 0:
+                raise HTTPException(400, "不能禁用最后一个启用中的站点管理员")
         user.status = data.status
         if data.status == "approved" and not user.approved_at:
             user.approved_at = datetime.now(timezone.utc)
@@ -169,12 +184,20 @@ def update_user(
     if data.role is not None:
         if data.role not in VALID_ROLES:
             raise HTTPException(400, f"Invalid role: {data.role}")
-        # Never demote the last site_admin — that would lock everyone out.
+        # Never demote the last active site_admin（含自我降权）— 否则管理入口会被永久锁死
+        if user.id == admin.id and data.role != "site_admin":
+            raise HTTPException(400, "不能降级当前登录的站点管理员账号")
         if user.role == "site_admin" and data.role != "site_admin":
             site_admin_count = (
-                db.query(UserModel).filter(UserModel.role == "site_admin").count()
+                db.query(UserModel)
+                .filter(
+                    UserModel.role == "site_admin",
+                    UserModel.status == "approved",
+                    UserModel.id != user.id,
+                )
+                .count()
             )
-            if site_admin_count <= 1:
+            if site_admin_count <= 0:
                 raise HTTPException(400, "Cannot demote the last site admin")
         user.role = data.role
 

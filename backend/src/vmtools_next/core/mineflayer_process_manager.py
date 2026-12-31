@@ -341,14 +341,17 @@ class MineflayerProcessManager:
                     plain_password = reveal_secret(account_profile.password_secret) or ""
 
             # 环境变量
-            env = os.environ.copy()
+            from vmtools_next.core.mcc_security import sanitized_child_env
+            env = sanitized_child_env()
             env["VMT_INSTANCE_ID"] = instance.instance_id
             if plain_password:
                 env["MC_PASSWORD"] = plain_password  # 密码不进 argv（M2）
             # viewer 鉴权：把后端 JWT 密钥传给 bot 进程，viewer.js 用它校验
             # /viewer/?t=<token> 与 socket.io cookie（见 mineflayer-bots/viewer.js）
             if viewer_port > 0:
-                env["VMT_VIEWER_SECRET"] = get_config().server.secret_key
+                # 仅下发 viewer 专用派生密钥，绝不下发主 JWT secret_key
+                from vmtools_next.core.mcc_security import derive_viewer_secret
+                env["VMT_VIEWER_SECRET"] = derive_viewer_secret()
             if extra_env:
                 # ⚠️ 2026-10-20 审查修复（中等·环境变量可覆盖密钥/Node 预加载）：
                 #   原实现无条件 env.update(extra_env)，发生在 MC_PASSWORD /
@@ -470,6 +473,19 @@ class MineflayerProcessManager:
         ``preserve_desired_state=True`` 用于服务关闭（shutdown）：只停进程、
         保留 desired_state=running，重启后自动恢复；用户主动停止时传 False。
         """
+        # 与 start_instance 共用实例锁：串行化并发 start/stop，并让 _stop_requested()
+        # 在 stop 期间真正返回 True（原实现不持锁，退出监控可能误判为用户未停止）。
+        lock = self._locks.setdefault(instance_id, asyncio.Lock())
+        async with lock:
+            return await self._stop_instance_locked(
+                instance_id, force=force, timeout_seconds=timeout_seconds,
+                preserve_desired_state=preserve_desired_state,
+            )
+
+    async def _stop_instance_locked(self, instance_id: str,
+                                     force: bool = False,
+                                     timeout_seconds: float = 10.0,
+                                     preserve_desired_state: bool = False) -> dict:
         # 先同步 desired_state=stopped（用户主动停止），
         # 避免 _watch_exit_loop 在进程退出时仍读到 running 而竞态自动重启
         # （历史bug：stop 后实例又自己启动，desired_state 停留在 running）。

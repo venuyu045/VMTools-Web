@@ -7,7 +7,7 @@
         <span class="mono cfg-header">MCC 全局配置</span>
       </template>
 
-      <el-form :model="mccForm" label-width="150px" size="default">
+      <el-form :model="mccForm" label-width="150px" size="default" @submit.prevent>
         <el-form-item label="实例根目录">
           <el-input v-model="mccForm.instance_root" placeholder="/opt/vmtools/mcc-instances" />
           <div class="field-hint">所有 MCC 实例存放的根目录</div>
@@ -39,8 +39,8 @@
         </el-form-item>
 
         <el-form-item>
-          <button class="pixel-btn" @click="saveMccConfig" :disabled="saving">保存配置</button>
-          <button class="pixel-btn outline" style="margin-left: 10px" @click="loadMccConfig">重置</button>
+          <button type="button" class="pixel-btn" @click="saveMccConfig" :disabled="saving || !mccLoaded">保存配置</button>
+          <button type="button" class="pixel-btn outline" style="margin-left: 10px" @click="loadMccConfig">重置</button>
         </el-form-item>
       </el-form>
     </el-card>
@@ -64,6 +64,7 @@ import { errMsg } from '@/utils/error'
 
 const configStore = useConfigStore()
 const saving = ref(false)
+const mccLoaded = ref(false)
 
 const mccForm = reactive({
   instance_root: '',
@@ -86,12 +87,22 @@ async function loadMccConfig() {
     mccForm.max_instances = data.max_instances || 20
     mccForm.log_retention_days = data.log_retention_days || 14
     launchCommandStr.value = (data.launch_command || []).join(',')
+    mccLoaded.value = true
   } catch {
+    mccLoaded.value = false
     ElMessage.error('加载 MCC 配置失败')
   }
 }
 
 async function saveMccConfig() {
+  if (!mccLoaded.value) {
+    ElMessage.warning('配置尚未成功加载，禁止保存以免覆盖')
+    return
+  }
+  if (mccForm.instance_start_port > mccForm.instance_end_port) {
+    ElMessage.warning('端口范围起始值不能大于结束值')
+    return
+  }
   saving.value = true
   try {
     const payload: Record<string, any> = {

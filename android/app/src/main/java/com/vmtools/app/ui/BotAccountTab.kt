@@ -232,6 +232,8 @@ fun BotAccountTab(
                     fillForm(save.data.config)
                     state = UiState.Success(save.data.config)
                     diffText = save.data.diff
+                    // 后端保存账号配置会解除模板关联（account_profile_id=None），本地同步清空当前模板标记
+                    currentProfileId = ""
                     if (restartAfter) {
                         val rr = withContext(Dispatchers.IO) {
                             ApiClient.instanceAction(session.baseUrl, session.token, iid, "restart")

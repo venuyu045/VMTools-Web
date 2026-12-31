@@ -631,8 +631,8 @@ _REPORT_WINDOW_S = 60.0
 _REPORT_MAX_PER_WINDOW = 120
 
 
-def _resolve_reporter_identity(authorization: Optional[str]) -> str:
-    """校验 mod token（fashion/ping）或网页 JWT，返回上报者标识。"""
+def _resolve_reporter_identity(authorization: Optional[str], db: Optional[Session] = None) -> str:
+    """校验 mod token（fashion/ping）或管理员网页 JWT，返回上报者标识。"""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Missing Bearer token")
     token = authorization[7:].strip()
@@ -652,7 +652,15 @@ def _resolve_reporter_identity(authorization: Optional[str]) -> str:
         pass
     try:
         web_claims = decode_web_token(token)
-        return str(web_claims.get("sub") or "web")
+        user_id = str(web_claims.get("sub") or "")
+        if not user_id or db is None:
+            raise HTTPException(401, "Invalid or expired token")
+        # 普通网页登录用户不得改写仓库库存：仅管理员可走网页 JWT 上报
+        from vmtools_next.data.models.auth import UserModel
+        user = db.query(UserModel).filter(UserModel.id == user_id).first()
+        if not user or user.status != "approved" or user.role not in ("admin", "site_admin"):
+            raise HTTPException(403, "仅 Mod 客户端或管理员可上报容器内容")
+        return user_id
     except FashionAuthError:
         raise HTTPException(401, "Invalid or expired token")
 
@@ -676,7 +684,7 @@ def report_container_contents(
     """接收玩家客户端开/关箱子后的单箱内容快照，做差量更新（Plan A）。"""
     from vmtools_next.core.warehouse_incremental import report_container_snapshot
 
-    reporter = _resolve_reporter_identity(authorization)
+    reporter = _resolve_reporter_identity(authorization, db)
     _check_report_rate_limit(reporter)
     return report_container_snapshot(
         db,

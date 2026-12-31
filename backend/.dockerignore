@@ -1,0 +1,13 @@
+# 旧 backend/deploy 构建上下文（context: backend）排除本地敏感配置与产物
+config/config.yaml
+config/config.*.yaml
+!config/config.yaml.example
+config/.site_admin_password
+.env
+.env.*
+*.db
+*.sqlite*
+__pycache__/
+.pytest_cache/
+data/
+logs/

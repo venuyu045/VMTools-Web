@@ -790,6 +790,13 @@ def dissolve_coop_room(
     db.execute(delete(CoopRoomCompletedModel).where(CoopRoomCompletedModel.room_id == room_id))
     db.execute(delete(CoopRoomZoneModel).where(CoopRoomZoneModel.room_id == room_id))
     db.execute(delete(CoopRoomMemberModel).where(CoopRoomMemberModel.room_id == room_id))
+    # 同步清理 container-debug 残留：否则 room_id 从 coop_rooms 消失后会按“旧公开房”放行
+    try:
+        from vmtools_next.data.models.container_debug import ContainerDebugStateModel
+        db.execute(delete(ContainerDebugStateModel).where(
+            ContainerDebugStateModel.room_id == room_id))
+    except Exception:
+        pass
     db.delete(room)
     db.commit()
     return CoopOkResponse()

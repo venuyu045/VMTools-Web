@@ -339,6 +339,17 @@ class MapArtCoordinator(BaseCoordinator):
                            f"{loop.region.z_end}] 进入待接管队列")
         else:
             self._activity("info", f"bot {bot_id} 已移除（其区域已完成）")
+        # 移除最后一个 bot / 剩余 bot 都已收工时必须显式收尾，否则任务悬挂在 running
+        if not self._completion_notified:
+            if not self._loops:
+                asyncio.create_task(self.finish_task(
+                    failed=bool(self._pending_regions),
+                    reason=("已移除全部 Bot，仍有待接管区域" if self._pending_regions else "")))
+            elif set(self._loops.keys()) <= set(self._done_loops):
+                asyncio.create_task(self.finish_task(
+                    failed=bool(self._failed_loops or self._pending_regions),
+                    reason=(f"{len(self._failed_loops)} 个 Bot 区域未完成"
+                            if self._failed_loops else "")))
         return True
 
     # ── 完成判定 ──
@@ -347,7 +358,7 @@ class MapArtCoordinator(BaseCoordinator):
         super()._on_loop_done(bot_id)
         if self._completion_notified or not self._loops:
             return
-        if len(self._done_loops) >= len(self._loops):
+        if set(self._loops.keys()) <= set(self._done_loops):
             asyncio.create_task(self.finish_task(
                 failed=bool(self._failed_loops),
                 reason=(f"{len(self._failed_loops)} 个 Bot 区域未完成" if self._failed_loops else "")))

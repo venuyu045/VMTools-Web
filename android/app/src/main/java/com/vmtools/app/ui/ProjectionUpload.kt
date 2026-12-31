@@ -207,7 +207,10 @@ object ProjectionApi {
             .put("rotation", rotation)
             .put("build_mode", buildMode)
             .put("bot_ids", ids)
-        return ApiClient.request("POST", baseUrl, "/api/build/map-art/tasks", body, token)
+        // 大投影创建任务会再次解析并批量插入方块，耗时可能超过默认 30 秒；放宽到 120 秒
+        return ApiClient.request(
+            "POST", baseUrl, "/api/build/map-art/tasks", body, token, readTimeoutMs = 120_000,
+        )
     }
 
     /**
@@ -238,7 +241,7 @@ object ProjectionApi {
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
-            if (contentLength >= 0) {
+            if (contentLength > 0L) {
                 conn.setFixedLengthStreamingMode(header.size.toLong() + contentLength + trailer.size)
             } else {
                 conn.setChunkedStreamingMode(0)
@@ -655,15 +658,18 @@ private fun readProjectionFile(context: Context, uri: Uri): PickedProjectionFile
         }
     } catch (_: Exception) { actualSize = -1L }
     val size = when {
-        declaredSize >= 0 -> declaredSize
-        actualSize >= 0 -> actualSize
+        // SIZE 为 0 在部分 ContentProvider 表示未知，不能当作真实长度（固定长度流式上传会失败）
+        declaredSize > 0L -> declaredSize
+        actualSize > 0L -> actualSize
         else -> -1L
     }
     if (size > PROJECTION_MAX_BYTES) {
         throw IllegalArgumentException("文件过大（超过 50MB 上限），请选择更小的投影文件")
     }
     // 不再 readBytes()（50MB 全量读 + multipart 复制 = 2~3×内存）：上传时流式读 + copyTo。
-    return PickedProjectionFile(name, uri, size)
+    // 服务端历史上按小写 .litematic 校验；统一规范扩展名，兼容 .LITEMATIC 文件名
+    val normalizedName = name.dropLast(".litematic".length) + ".litematic"
+    return PickedProjectionFile(normalizedName, uri, size)
 }
 
 /** 把 ApiResult.Err 转成中文提示（401/403 的英文 detail 归一到中文）。 */

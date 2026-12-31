@@ -442,11 +442,31 @@ function createCombatHandlers(bot, ctx = {}) {
   }
 
   function stopTimers() {
+    // 停止前统一清掉旧状态的移动控制与一次性技巧定时器，避免耐久停止/模式切换后继续冲刺
+    if (autoAttack) {
+      autoAttack.enabled = false;
+      clearCombatControls(autoAttack);
+    }
+    if (guard) {
+      guard.enabled = false;
+      clearCombatControls(guard);
+    }
     if (autoAttack && autoAttack.timer) { clearInterval(autoAttack.timer); autoAttack.timer = null; }
     if (guard && guard.timer) { clearInterval(guard.timer); guard.timer = null; }
   }
 
   async function combatTick(state) {
+    // 防止 setInterval 在上一次 await（冷却/寻路）未完成时重入，集中发出多个攻击包
+    if (!state || !state.enabled || state.tickBusy) return;
+    state.tickBusy = true;
+    try {
+      return await combatTickInner(state);
+    } finally {
+      state.tickBusy = false;
+    }
+  }
+
+  async function combatTickInner(state) {
     if (!state || !state.enabled) return;
     // PVP 模式（move_to_target=true，非守护）：走高版本攻击逻辑
     if (state.move_to_target && state.mode !== 'guard') return pvpTick(state);

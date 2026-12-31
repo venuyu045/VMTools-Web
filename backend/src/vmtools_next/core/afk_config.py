@@ -203,14 +203,31 @@ def get_afk_plugin_defaults(plugin_name: str) -> dict[str, Any]:
     return dict(val) if isinstance(val, dict) else {}
 
 
-def _find_override(cfg: AfkConfig, keys: list[str]) -> dict[str, Any]:
-    for key in keys:
+def _collect_override(cfg: AfkConfig, keys: list[str]) -> tuple[dict[str, Any], str]:
+    """合并多个键（instance_id / slug / bot_id）的覆盖项：越靠前优先级越高。
+
+    只取第一个非空覆盖会丢失旧版写在 slug/bot_id 下的其它自定义字段（如
+    chunk_keep_radius），因此按优先级从低到高合并，并返回实际命中的最高优先键。
+    """
+    merged: dict[str, Any] = {}
+    source = ""
+    for key in reversed(keys):
         if not key:
             continue
         ov = cfg.bot_overrides.get(key)
         if isinstance(ov, dict):
-            return dict(ov)
-    return {}
+            merged.update(ov)
+            source = key
+    # source 需要是 keys 中优先级最高且存在的键
+    for key in keys:
+        if key and isinstance(cfg.bot_overrides.get(key), dict):
+            source = key
+            break
+    return merged, source
+
+
+def _find_override(cfg: AfkConfig, keys: list[str]) -> dict[str, Any]:
+    return _collect_override(cfg, keys)[0]
 
 
 def resolve_bot_runtime_config(
@@ -230,7 +247,7 @@ def resolve_bot_runtime_config(
             warn_rss_mb=0,
         )
 
-    override = _find_override(cfg, [instance_id, slug, bot_id])
+    override = _find_override(cfg, [instance_id, slug, bot_id]).copy()
     profile_name = str(override.pop("profile", cfg.default_profile) or "normal").strip().lower()
     base_profile = cfg.profiles.get(profile_name) or cfg.profiles.get("normal") or AfkProfileConfig()
 
@@ -298,13 +315,7 @@ def get_bot_runtime_profile_info(
 ) -> dict[str, Any]:
     """返回指定 Bot 当前解析出的运行模式信息（供 App / 网页展示）。"""
     cfg = load_afk_config()
-    override_key = ""
-    override_dict: dict[str, Any] = {}
-    for key in (instance_id, slug, bot_id):
-        if key and isinstance(cfg.bot_overrides.get(key), dict):
-            override_key = key
-            override_dict = dict(cfg.bot_overrides[key])
-            break
+    override_dict, override_key = _collect_override(cfg, [instance_id, slug, bot_id])
 
     raw_profile = str(override_dict.get("profile") or cfg.default_profile or "normal").strip().lower()
     if raw_profile not in cfg.profiles:

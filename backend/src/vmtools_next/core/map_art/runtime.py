@@ -47,12 +47,24 @@ logger = logging.getLogger("vmtools.map_art.runtime")
 
 
 def _restock_serialized(fn):
-    """串行化补货协程（并发开箱会让 mineflayer 窗口状态互相覆盖）。"""
+    """串行化补货协程（并发开箱会让 mineflayer 窗口状态互相覆盖）。
+
+    允许同一 asyncio Task 重入：补货持锁期间 _move_to → _ensure_scaffold_material
+    可能再次调用 _do_full_restock；若直接再次 await 非重入 Lock 会永久死锁。
+    不同 Task 仍严格串行，防止并发开箱互相覆盖窗口状态。
+    """
 
     @functools.wraps(fn)
     async def wrapper(self, *args, **kwargs):
-        async with self._restock_lock:
+        task = asyncio.current_task()
+        if getattr(self, "_restock_owner", None) is task:
             return await fn(self, *args, **kwargs)
+        async with self._restock_lock:
+            self._restock_owner = task
+            try:
+                return await fn(self, *args, **kwargs)
+            finally:
+                self._restock_owner = None
 
     return wrapper
 
@@ -117,6 +129,7 @@ class BotRuntime:
         self._stopped = False
         self._stop_requested = asyncio.Event()  # 列式引擎的停止信号（strip 也统一用）
         self._restock_lock = asyncio.Lock()
+        self._restock_owner = None  # 当前持锁的 asyncio.Task（支持同 Task 重入）
 
         # ── 手持物品缓存 ──
         self._current_item: Optional[str] = None
@@ -129,7 +142,7 @@ class BotRuntime:
         self._restocker: Optional[ShulkerRestocker] = None
         self._supply_box = supply_box
         self._supply_boxes: dict[str, list[tuple[int, int, int]]] = supply_boxes or {}
-        self._supply_cfg: dict = dict(supply_config or self.settings.default_supply_config())
+        self._supply_cfg: dict = self._merge_supply_cfg(supply_config or {})
         # 补货前热加载任务级配置（运行中改暂存/前往/返回指令即时生效）的节流时间戳
         self._supply_reload_ts: float = 0.0
         self._reload_supply_derived()
@@ -371,7 +384,9 @@ class BotRuntime:
             return rep
 
         actual_map: dict[tuple[int, int], Optional[str]] = {}
-        if scan and allow_scan and len(cell_list) >= 32:
+        scan_attempted = bool(scan and allow_scan and len(cell_list) >= 32)
+        scan_failed = False
+        if scan_attempted:
             xs = [c[0] for c in cell_list]
             zs = [c[2] for c in cell_list]
             for (x0, x1) in tile_ranges(min(xs), max(xs)):
@@ -386,11 +401,16 @@ class BotRuntime:
                             actual_map[(b.get("x"), b.get("z"))] = (
                                 None if raw is None else str(raw).split("[")[0])
                     except Exception as e:
-                        logger.warning("[%s] region scan failed (%s), fallback per-cell", self.bot_id, e)
-                        actual_map = {}
+                        logger.warning("[%s] region scan failed (%s)", self.bot_id, e)
+                        scan_failed = True
                         break
-                if not actual_map:
+                if scan_failed:
                     break
+            # 区块扫描失败/空结果时不能退化逐格把未加载区域判成 air/缺块；
+            # 保守按 unloaded 处理，等待后续对账再确认。
+            if scan_failed or not actual_map:
+                rep.unloaded = len(cell_list)
+                return rep
 
         verified: list[tuple[int, int, int]] = []
         reset: list[tuple[int, int, int]] = []
@@ -409,7 +429,9 @@ class BotRuntime:
                     v = await self.mcp.get_world_block_at(wx, wy, wz)
                     actual = self._normalize_item_id((v.get("name") or "air").split("[")[0])
                 except Exception:
-                    actual = "air"
+                    # 读取异常（如区块未加载/连接抖动）不判缺块，避免误触发全图补放
+                    rep.unloaded += 1
+                    continue
             exp = self._normalize_item_id(expected)
             if actual == exp:
                 rep.ok += 1
@@ -529,6 +551,26 @@ class BotRuntime:
             _cfg.get("warehouse_anchor") or _cfg.get("anchor_home") or ""
         ).strip()
 
+    def _merge_supply_cfg(self, incoming: dict | None) -> dict:
+        """合并补货配置并补齐空/缺失的四个指令默认值。
+
+        store.load_task_config 对缺键返回空串（不是缺键），旧代码用
+        .get(key, 默认) 不会回退到默认，导致 save/go/return 为空、补货与睡觉永久失败。
+        """
+        base = self.settings.default_supply_config()
+        merged: dict = dict(base)
+        for src in (getattr(self, "_supply_cfg", None) or {}, incoming or {}):
+            if not isinstance(src, dict):
+                continue
+            for k, v in src.items():
+                if v is None or v == "":
+                    continue
+                merged[k] = v
+        for k in ("go", "save", "return", "return_fixed"):
+            if not str(merged.get(k) or "").strip():
+                merged[k] = base.get(k, "")
+        return merged
+
     async def _refresh_supply_cfg(self) -> None:
         """补货前从 DB 热加载任务级补货配置，使运行中在 UI 修改的暂存/前往/返回指令即时生效。
 
@@ -548,12 +590,7 @@ class BotRuntime:
             return
         if not isinstance(cfg, dict) or not cfg:
             return
-        merged = dict(self._supply_cfg or {})
-        for k, v in cfg.items():
-            if v is None or v == "":
-                continue
-            merged[k] = v
-        self._supply_cfg = merged
+        self._supply_cfg = self._merge_supply_cfg(cfg)
         self._reload_supply_derived()
 
     async def _send_save_checked(self, cmd: str) -> bool:
@@ -1402,10 +1439,10 @@ class BotRuntime:
                             # walk_toward 只移动 x/z：校验 bot 实际高度与目标站立层
                             # 一致（防 bot 掉下平台后 x/z 到位但高度错误继续放置）
                             p2 = await self._get_player_pos_full()
-                            if p2 and abs(float(p2[2]) - y) > 1.5:
+                            if p2 and abs(float(p2[1]) - y) > 1.5:
                                 self._last_move_fail_reason = "height"
                                 self._activity("debug",
-                                               f"直走到位但高度不符（目标y={y}，实际y={p2[2]:.1f}），回退寻路")
+                                               f"直走到位但高度不符（目标y={y}，实际y={p2[1]:.1f}），回退寻路")
                                 return await self._move_to(x, y, z, max_offset=1,
                                                            label=label or f"step({x},{z})",
                                                            verify_height=True)
@@ -1711,12 +1748,13 @@ class BotRuntime:
         last_status 仅作为实时查询失败时的兜底（避免用过期数据误判"不在建造区域"）。
         """
         p = await self._get_player_pos_full()
-        return (p[0], p[1]) if p else None
+        # 统一三元组顺序为 (x, y, z)：X/Z 为索引 0/2
+        return (p[0], p[2]) if p else None
 
     async def _get_player_pos_full(self) -> Optional[tuple[float, float, float]]:
-        """获取 bot 当前位置 (x, z, y)（实时优先，缓存兜底）；获取不到返回 None。
+        """获取 bot 当前位置 (x, y, z)（实时优先，缓存兜底）；获取不到返回 None。
 
-        y 供 _near_build_area 高度校验（D2）；实时 get_player_state 返回 location 字段。
+        所有调用方统一按 (x, y, z) 索引（历史曾返回 (x,z,y) 导致卡滞/坠落判据错位）。
         """
         def _extract3(st: dict) -> Optional[tuple[float, float, float]]:
             if not isinstance(st, dict):
@@ -1727,10 +1765,10 @@ class BotRuntime:
             if isinstance(pos, dict):
                 x, y, z = pos.get("x"), pos.get("y"), pos.get("z")
                 if all(isinstance(v, (int, float)) for v in (x, y, z)):
-                    return (float(x), float(z), float(y))
+                    return (float(x), float(y), float(z))
             elif isinstance(pos, (list, tuple)) and len(pos) >= 3:
                 if all(isinstance(v, (int, float)) for v in pos[:3]):
-                    return (float(pos[0]), float(pos[2]), float(pos[1]))
+                    return (float(pos[0]), float(pos[1]), float(pos[2]))
             return None
         # 1) 实时查询优先（~几百 ms，避免用过期的 5s 推送缓存）
         try:
@@ -1970,7 +2008,7 @@ class BotRuntime:
                     continue
                 self._activity("warn", "传送后多次尝试仍无法获取 bot 位置——判定传送未生效")
                 return "teleport_no_effect"
-            x, z, y = p
+            x, y, z = p
             expected_y = self.origin_y + self._stand_y_offset  # 站立层（平台顶）
             # ⚠️ 2026-08-16 修复：bot 坐标 y = 脚的位置。站在地图画方块（y=69）上
             # 脚 y=70（偏差1.0）是正常位置（边放边踩后站在已放方块上），
@@ -2003,7 +2041,7 @@ class BotRuntime:
                     self._activity("debug",
                                    f"传送后位置验证通过（{x:.0f},{z:.0f},y={y:.0f}），复查位置获取失败视为通过")
                     return None
-                x2, z2, y2 = p2
+                x2, y2, z2 = p2
                 if (abs(x2 - x) > 3.0 or abs(z2 - z) > 3.0
                         or abs(float(y2) - expected_y) > self._verify_y_tol):
                     self._activity("warn",
@@ -2210,6 +2248,10 @@ class BotRuntime:
         2026-08-14：蹲搭需要用手头的方块，背包只有食物/工具时搭不了——先补货
         （从配置的潜影盒拿任务材料）再蹲搭。
         """
+        # 补货/睡觉持锁期间禁止再触发补货（同 Task 嵌套调用会造成递归/死锁）
+        if getattr(self, "_restock_owner", None) is asyncio.current_task():
+            self._activity("debug", "补货/睡眠持锁期间跳过蹲搭材料补货，避免重入死锁")
+            return False
         # 任务需要的材料集合（这些必然是方块；2026-08-14 统一归一化去前缀）
         task_materials: set[str] = set()
         for (_x, _z), bid in self.block_matrix.items():
@@ -2335,7 +2377,11 @@ class BotRuntime:
             inv = []
             for s in items:
                 raw = (s.get("type", "") or "").split("[")[0]
-                inv.append({"item": raw, "count": s.get("count", 0), "slot": s.get("slot")})
+                slot = s.get("slot")
+                # 仅主背包+快捷栏 (0..35) 允许作为杂物丢弃；跳过盔甲/副手/合成/越界槽位
+                if not isinstance(slot, int) or not (0 <= slot < 36):
+                    continue
+                inv.append({"item": raw, "count": s.get("count", 0), "slot": slot})
             keep = self._junk_keep_set()
             junk = select_junk_to_drop(inv, keep=keep, free_slots=free, threshold=threshold)
             if not junk:

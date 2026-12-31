@@ -3,8 +3,7 @@
 ⚠️  Requires deployed server.
     Run on the server: pytest tests/phase1/test_integration.py -v --run-integration
 
-    Authentication: uses admin account VenusYu. Set SITE_ADMIN_PASSWORD env var
-    or defaults to 'jxy080405'.
+    Authentication: requires env VMT_INTEGRATION_ADMIN_USER / VMT_INTEGRATION_ADMIN_PASS
 
 Covers:
   - Projection file upload → metadata extraction
@@ -26,8 +25,13 @@ BASE_URL = "http://127.0.0.1:8080"
 API_URL = f"{BASE_URL}/api/build/map-art"
 AUTH_URL = f"{BASE_URL}/api/auth"
 
-ADMIN_USER = "VenusYu"
-ADMIN_PASS = os.environ.get("SITE_ADMIN_PASSWORD", "jxy080405")
+ADMIN_USER = os.environ.get("VMT_INTEGRATION_ADMIN_USER", "")
+ADMIN_PASS = os.environ.get("VMT_INTEGRATION_ADMIN_PASS", "")
+if not ADMIN_USER or not ADMIN_PASS:
+    pytest.skip(
+        "缺少 VMT_INTEGRATION_ADMIN_USER / VMT_INTEGRATION_ADMIN_PASS，跳过真实服务集成测试",
+        allow_module_level=True,
+    )
 
 _token: str = ""
 
@@ -103,11 +107,13 @@ class TestProjectionUpload:
         """Upload a synthetic 32×32 Litematic and verify metadata."""
         p = generate_test_litematic()
         try:
+            await ensure_auth()
             async with httpx.AsyncClient(base_url=API_URL, timeout=30) as c:
                 with open(p, "rb") as f:
                     r = await c.post(
                         "/projections/upload",
                         files={"file": ("test_32x32.litematic", f, "application/octet-stream")},
+                        headers=_headers(),
                     )
                 assert r.status_code == 200, f"Upload failed: {r.status_code} {r.text}"
                 data = r.json()

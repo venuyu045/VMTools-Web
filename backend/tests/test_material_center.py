@@ -319,11 +319,14 @@ class _Env(unittest.TestCase):
         r = self.client.post(PATH + f"/machines/{p['id']}/afk",
                              json={"enable": True, "bot_id": "bot-afk-1"})
         self.assertEqual(200, r.status_code)
-        self.assertTrue(r.json()["keep_loaded"])
+        # 未接入 Bot 网关时默认 dry_run=True：只返回计划，不能把假状态写入数据库
+        self.assertTrue(r.json()["dry_run"])
+        self.assertFalse(r.json()["called_gateway"])
+        self.assertFalse(r.json()["keep_loaded"])
         pts = self.client.get(PATH + "/points").json()["items"]
-        self.assertTrue(next(x for x in pts if x["id"] == p["id"])["keep_loaded"])
+        self.assertFalse(next(x for x in pts if x["id"] == p["id"])["keep_loaded"])
         ov = self.client.get(PATH + "/overview").json()
-        self.assertTrue(any(b["bot_id"] == "bot-afk-1" and b["status_text"] == "挂机中"
+        self.assertFalse(any(b["bot_id"] == "bot-afk-1" and b["status_text"] == "挂机中"
                             for b in ov["bot_states"]))
 
     def test_machine_monitor_pure_helpers_and_gateway(self):
@@ -360,9 +363,11 @@ class _Env(unittest.TestCase):
         r = machine_monitor.toggle_switch(p, "on", gateway=gw, dry_run=False)
         self.assertEqual(("toggle", "on", None), calls[0])
         r = machine_monitor.request_afk(p, True, gateway=gw, dry_run=True)
-        self.assertEqual("bot-idle-9", r["bot_id"]); self.assertTrue(p.keep_loaded)
+        self.assertEqual("bot-idle-9", r["bot_id"]); self.assertFalse(p.keep_loaded)
+        self.assertTrue(r["dry_run"]); self.assertFalse(r["called_gateway"])
         self.assertEqual(1, len(calls))  # dry_run 还没调
         r = machine_monitor.request_afk(p, True, gateway=gw, dry_run=False)
+        self.assertTrue(p.keep_loaded)
         self.assertEqual(("afk", "bot-idle-9", True), calls[-1])
 
     # ── 低库存规则评估 ────────────────────────────────────────────────

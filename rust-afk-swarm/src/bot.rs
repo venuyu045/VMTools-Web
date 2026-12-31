@@ -1225,10 +1225,14 @@ async fn run_single_session(
                     Some(BotCmd::Stop) | None => return Ok(SessionExit::Stop),
                     Some(BotCmd::SendChat(text)) if state == ConnState::Play => {
                         if let Some(shim_res) = ess_shim.handle(&text, &real_name, (pos.x, pos.y, pos.z)) {
-                            if let Ok(Some(tp_cmd)) = shim_res {
-                                if let Some(body) = write_chat_command(&tp_cmd) {
-                                    stream.send_packet(pkt::PLAY_CHAT_COMMAND, &body).await.map_err(|e| transient(e.to_string(), play_started_at))?;
+                            match shim_res {
+                                Ok(Some(tp_cmd)) => {
+                                    if let Some(body) = write_chat_command(&tp_cmd) {
+                                        stream.send_packet(pkt::PLAY_CHAT_COMMAND, &body).await.map_err(|e| transient(e.to_string(), play_started_at))?;
+                                    }
                                 }
+                                Ok(None) => {}
+                                Err(reason) => eprintln!("ESS 模拟命令失败({}): {}", text, reason),
                             }
                         } else if text.starts_with('/') {
                             if let Some(body) = write_chat_command(&text) {
@@ -1240,10 +1244,14 @@ async fn run_single_session(
                     }
                     Some(BotCmd::RunCommand(cmd_text)) if state == ConnState::Play => {
                         if let Some(shim_res) = ess_shim.handle(&cmd_text, &real_name, (pos.x, pos.y, pos.z)) {
-                            if let Ok(Some(tp_cmd)) = shim_res {
-                                if let Some(body) = write_chat_command(&tp_cmd) {
-                                    stream.send_packet(pkt::PLAY_CHAT_COMMAND, &body).await.map_err(|e| transient(e.to_string(), play_started_at))?;
+                            match shim_res {
+                                Ok(Some(tp_cmd)) => {
+                                    if let Some(body) = write_chat_command(&tp_cmd) {
+                                        stream.send_packet(pkt::PLAY_CHAT_COMMAND, &body).await.map_err(|e| transient(e.to_string(), play_started_at))?;
+                                    }
                                 }
+                                Ok(None) => {}
+                                Err(reason) => eprintln!("ESS 模拟命令失败({}): {}", cmd_text, reason),
                             }
                         } else if let Some(body) = write_chat_command(&cmd_text) {
                             stream.send_packet(pkt::PLAY_CHAT_COMMAND, &body).await.map_err(|e| transient(e.to_string(), play_started_at))?;
@@ -1609,7 +1617,7 @@ async fn run_single_session(
                             let cx_opt = accurate_v3.as_ref().filter(|v| v.eligible).map(|v| v.cursor_x);
                             let req = PlaceRequest {
                                 x, y, z, face, trust_down, place_in_air, ref_self,
-                                force_look_ignore: force_look_ignore || cx_opt.is_some(),
+                                force_look_ignore,
                                 look_yaw, look_pitch,
                                 accurate_placement_v3: cx_opt.is_some(),
                                 cursor_x: cx_opt,
@@ -3134,7 +3142,7 @@ async fn handle_generic_rpc(
             }
 
             let offer_pick = villager_trade.pick_best_offer(&targets_vec, max_price);
-            let (trade_idx, price, out_item, out_cnt, cost_item, rem_uses) = match offer_pick {
+            let (trade_idx, price, out_item, out_cnt, cost_item, rem_uses, cost2_item, cost2_cnt) = match offer_pick {
                 Ok(t) => t,
                 Err(reason) => {
                     if let Some(wid) = villager_trade.window.as_ref().map(|w| w.window_id) {
@@ -3157,7 +3165,11 @@ async fn handle_generic_rpc(
             let wid = villager_trade.window.as_ref().map(|w| w.window_id).unwrap_or(0);
             let offers_count = villager_trade.window.as_ref().map(|w| w.offers.len()).unwrap_or(0);
             let have_cost = inventory.count_item(&cost_item);
-            let afford = (have_cost / price.max(1)).max(0);
+            let mut afford = (have_cost / price.max(1)).max(0);
+            if let Some(second) = cost2_item.as_ref() {
+                let have_second = inventory.count_item(second);
+                afford = afford.min((have_second / cost2_cnt.max(1)).max(0));
+            }
             let mut max_times = rem_uses.min(afford);
             if let Some(cap) = count_cap {
                 max_times = max_times.min(cap);

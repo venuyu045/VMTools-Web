@@ -176,8 +176,15 @@ class MccProcessManager:
         Session2 = get_session_factory()
         db2 = Session2()
         try:
+            # 仅更新 MCC 引擎实例：该批量 UPDATE 若不区分引擎，会把仍在运行的
+            # mineflayer / rust_afk 实例状态误刷为 stopped（kill-all 场景）。
+            from sqlalchemy import or_ as _or
             db2.query(MccInstanceModel).filter(
                 MccInstanceModel.status.in_(["running", "stopping"]),
+                _or_(
+                    MccInstanceModel.bot_engine == "mcc",
+                    MccInstanceModel.bot_engine.is_(None),
+                ),
             ).update({"status": "stopped", "pid": None, "exit_code": None, "last_stopped_at": datetime.now(timezone.utc)}, synchronize_session=False)
             db2.commit()
         except Exception as exc:
@@ -277,7 +284,8 @@ class MccProcessManager:
                     if not target_binary.exists():
                         raise FileNotFoundError(f"MCC executable not found: {target_binary}")
 
-                env = os.environ.copy()
+                from vmtools_next.core.mcc_security import sanitized_child_env
+                env = sanitized_child_env()
                 env[instance.mcp_auth_token_env] = reveal_secret(instance.mcp_auth_token_secret) or ""
                 env["MCC_MCP_PORT"] = str(instance.mcp_port)
                 env["MCC_MCP_HOST"] = instance.mcp_host

@@ -638,7 +638,19 @@ class TaskScheduler:
                     break
                 if self._bot_busy(r.bot_id, db):
                     continue
-                r.status = "running"
+                # 原子抢占：UPDATE ... WHERE status='pending'，rowcount=1 才算领取成功，
+                # 防止并发 schedule_once 重复领取同一 run 并双跑（与地图画领取逻辑一致）。
+                res = db.execute(
+                    update(LogisticsTaskRunModel)
+                    .where(
+                        LogisticsTaskRunModel.run_id == r.run_id,
+                        LogisticsTaskRunModel.status == "pending",
+                    )
+                    .values(status="running", started_at=datetime.now(timezone.utc))
+                )
+                if res.rowcount != 1:
+                    db.rollback()
+                    continue
                 db.commit()
                 candidates.append(r.run_id)
         finally:

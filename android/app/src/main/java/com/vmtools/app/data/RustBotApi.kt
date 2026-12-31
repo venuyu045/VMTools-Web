@@ -12,8 +12,8 @@ import org.json.JSONObject
  *   响应体：后端透传 Rust WS 返回结果（兼容 `{ "success": true, "data": { ... } }`
  *   或直接扁平 JSON 对象）。
  *
- * 已确认后端目前（`app.py` / `mcc_instances.py`）尚未注册该通用 RPC 代理端点；
- * 本客户端已按上述统一契约封装完毕，并兼容 `success=false` 与 `error` / `detail` 错误提示。
+ * 后端已注册该通用 RPC 代理端点（`POST /api/app/bots/{instance_id}/rpc`）；
+ * 本客户端兼容外层包装与内层 Rust 结果的 `success=false` 与 `error` / `reason` / `detail` 错误提示。
  */
 
 /** Rust 进程内存快照（`get_memory`）。 */
@@ -101,13 +101,8 @@ object RustBotApi {
             .put("params", params)
         val path = "/api/app/bots/${ApiClient.encPath(instanceId)}/rpc"
         return when (val r = ApiClient.request("POST", baseUrl, path, body, token)) {
-            is ApiResult.Err -> {
-                if (r.code == 404) {
-                    ApiResult.Err("后端尚未提供 RPC 代理接口 $path（方法：$method）", 404)
-                } else {
-                    r
-                }
-            }
+            // 404 可能是后端未注册，也可能是实例不存在；直接透传服务端 detail 避免误导排障
+            is ApiResult.Err -> r
             is ApiResult.Ok -> {
                 val root = r.data
                 if (root.has("success") && !root.optBoolean("success", true)) {
@@ -118,7 +113,18 @@ object RustBotApi {
                 } else {
                     // 若响应以 {"success": true, "data": {...}} 包装，则自动解包 data；否则直接返回 root
                     val inner = root.optJSONObject("data")
-                    ApiResult.Ok(inner ?: root)
+                    val payload = inner ?: root
+                    // 后端代理外层固定 success=true，真正的操作成败在内层 Rust 结果中
+                    if (payload.has("success") && !payload.optBoolean("success", true)) {
+                        val errText = payload.str("error").ifBlank {
+                            payload.str("reason").ifBlank {
+                                payload.str("message").ifBlank { "RPC 调用失败：$method" }
+                            }
+                        }
+                        ApiResult.Err(errText)
+                    } else {
+                        ApiResult.Ok(payload)
+                    }
                 }
             }
         }
@@ -200,10 +206,10 @@ object RustBotApi {
         callRpc(baseUrl, token, instanceId, "cancel_move")
 
     fun jump(baseUrl: String, token: String, instanceId: String): ApiResult<JSONObject> =
-        callRpc(baseUrl, token, instanceId, "set_control", JSONObject().put("direction", "jump").put("state", true))
+        callRpc(baseUrl, token, instanceId, "jump")
 
     fun setSneak(baseUrl: String, token: String, instanceId: String, sneak: Boolean): ApiResult<JSONObject> =
-        callRpc(baseUrl, token, instanceId, "set_control", JSONObject().put("direction", "sneak").put("state", sneak))
+        callRpc(baseUrl, token, instanceId, "set_control", JSONObject().put("control", "sneak").put("state", sneak))
 
     /* ───────────────────────── 方块与扫描 ───────────────────────── */
 
@@ -273,10 +279,12 @@ object RustBotApi {
         when (val r = callRpc(baseUrl, token, instanceId, "printer_status")) {
             is ApiResult.Err -> r
             is ApiResult.Ok -> {
-                val o = r.data
+                // Rust printer_status 返回 {"success":true,"status":{state,done,total,progress(0~1),...}}
+                val o = r.data.optJSONObject("status") ?: r.data
                 val done = o.int("done", 0)
                 val total = o.int("total", 0)
-                val rawProgress = o.numOrNull("progress") ?: if (total > 0) done.toDouble() * 100.0 / total.toDouble() else 0.0
+                val rawProgress = o.numOrNull("progress")?.let { if (it <= 1.0) it * 100.0 else it }
+                    ?: if (total > 0) done.toDouble() * 100.0 / total.toDouble() else 0.0
                 val missingField = o.opt("missing")
                 val missingCount = when (missingField) {
                     is Number -> missingField.toInt()
@@ -355,7 +363,7 @@ object RustBotApi {
     ): ApiResult<JSONObject> {
         val params = JSONObject()
             .put("trade_index", tradeIndex)
-            .put("max_trades", maxTrades.coerceAtLeast(1))
+            .put("count_cap", maxTrades.coerceAtLeast(1))
             .put("auto_drop", autoDrop)
         if (entityId != null && entityId > 0) params.put("entity_id", entityId)
         return callRpc(baseUrl, token, instanceId, "villager_trade_burst", params)
@@ -370,8 +378,13 @@ object RustBotApi {
                     RustVillagerTradeState(
                         active = o.bool("active", o.bool("running", false)),
                         autoDrop = o.bool("auto_drop", false),
-                        completedTrades = o.int("completed_trades", o.int("count", 0)),
-                        lastMessage = o.str("message").ifBlank { o.str("state") },
+                        completedTrades = o.int(
+                            "total_trades",
+                            o.int("completed_trades", o.int("count", 0)),
+                        ),
+                        lastMessage = o.str("last_error").ifBlank {
+                            o.str("message").ifBlank { o.str("state") }
+                        },
                     )
                 )
             }
@@ -392,7 +405,10 @@ object RustBotApi {
                         worldAge = o.lngOrNull("world_age"),
                         isDay = isDay,
                         isRaining = o.bool("is_raining", o.bool("raining", false)),
-                        isThundering = o.bool("is_thundering", o.bool("thundering", false)),
+                        isThundering = o.bool(
+                            "is_thunder",
+                            o.bool("is_thundering", o.bool("thundering", false)),
+                        ),
                         isSleeping = o.bool("is_sleeping", o.bool("sleeping", false)),
                         dimension = o.str("dimension"),
                     )
@@ -413,9 +429,9 @@ object RustBotApi {
                 val o = r.data
                 ApiResult.Ok(
                     RustServuxStatus(
-                        supported = o.bool("supported", o.bool("ok", false)),
+                        supported = o.bool("handshake_ok", o.bool("supported", o.bool("ok", false))),
                         protocolVersion = o.str("protocol_version").ifBlank { o.str("version") },
-                        message = o.str("message").ifBlank { o.str("status") },
+                        message = o.str("last_error").ifBlank { o.str("message").ifBlank { o.str("status") } },
                     )
                 )
             }

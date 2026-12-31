@@ -344,26 +344,34 @@ def request_afk(
                 chosen = None
     if enable and not chosen:
         chosen = "idle-bot"
-    point.keep_loaded = bool(enable)
-    if enable:
-        point.afk_bot_id = chosen
     called = False
-    if not dry_run and gateway is not None and getattr(gateway, "request_afk", None):
-        try:
-            gateway.request_afk(point=point, bot_id=chosen or "", enable=bool(enable))
-        except TypeError:
-            gateway.request_afk(point, chosen or "", bool(enable))
-        called = True
+    if not dry_run:
+        point.keep_loaded = bool(enable)
+        if enable:
+            point.afk_bot_id = chosen
+        if gateway is not None and getattr(gateway, "request_afk", None):
+            try:
+                gateway.request_afk(point=point, bot_id=chosen or "", enable=bool(enable))
+            except TypeError:
+                gateway.request_afk(point, chosen or "", bool(enable))
+            called = True
+    effective = bool(enable) and not dry_run
+    if dry_run or not called:
+        msg = "未接入 Bot 网关，本次仅生成计划（未实际执行挂假人/取消，未写入状态）"
+    else:
+        msg = "已让空闲 Bot 上线并 TPA 过来挂假人" if enable else "已取消挂假人"
     return {
-        "ok": True,
+        "ok": bool(called) if not dry_run else True,
         "point_id": point.id,
-        "keep_loaded": bool(enable),
-        "afk_bot_id": point.afk_bot_id if enable else None,
+        "requested": bool(enable),
+        "keep_loaded": bool(point.keep_loaded),
+        "afk_bot_id": point.afk_bot_id if point.keep_loaded else None,
         "bot_id": chosen,
         "dry_run": dry_run,
         "called_gateway": called,
-        "status_text": TEXT_AFK if enable else "空闲",
-        "message": ("已让空闲 Bot 上线并 TPA 过来挂假人" if enable else "已取消挂假人"),
+        "effective": effective,
+        "status_text": TEXT_AFK if point.keep_loaded else "空闲",
+        "message": msg,
     }
 
 

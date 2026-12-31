@@ -109,7 +109,7 @@ def _status_response(instance: MccInstanceModel, result: dict, message: str = ""
 @router.get("/account-profiles", response_model=MccAccountProfileListResponse)
 def list_account_profiles(
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     profiles = profile_service.list_profiles(db, user)
     return MccAccountProfileListResponse(
@@ -122,7 +122,7 @@ def list_account_profiles(
 def create_account_profile(
     data: MccAccountProfileCreate,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     profile = profile_service.create_profile(db, user, data)
     audit.log(db, user=user, action="account_profile.create", resource_type="account_profile", after=data.model_dump())
@@ -136,7 +136,7 @@ def update_account_profile(
     profile_id: str,
     data: MccAccountProfileUpdate,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     profile = profile_service.update_profile(db, user, profile_id, data)
     audit.log(db, user=user, action="account_profile.update", resource_type="account_profile", resource_path=profile_id, after=data.model_dump(exclude_unset=True))
@@ -149,7 +149,7 @@ def update_account_profile(
 def delete_account_profile(
     profile_id: str,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     profile_service.delete_profile(db, user, profile_id)
     audit.log(db, user=user, action="account_profile.delete", resource_type="account_profile", resource_path=profile_id)
@@ -161,7 +161,7 @@ def delete_account_profile(
 def list_instances(
     status: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     items = service.list_instances(db, user, status=status)
     return MccInstanceListResponse(items=items, total=len(items))
@@ -171,7 +171,7 @@ def list_instances(
 def create_instance(
     data: MccInstanceCreate,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     try:
         instance = service.create_instance(db, user, data)
@@ -192,7 +192,7 @@ def create_instance(
 def get_instance(
     instance_id: str,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     return service.get_instance(db, user, instance_id)
 
@@ -204,6 +204,14 @@ def update_instance(
     db: Session = Depends(get_db),
     user: UserModel = Depends(require_admin),
 ):
+    current = service.get_instance(db, user, instance_id)
+    # 运行中切换引擎会让旧进程留在原 ProcessManager 中失去管理（stop/terminal 走错管理器）
+    if (
+        data.bot_engine is not None
+        and (data.bot_engine or "mcc") != (getattr(current, "bot_engine", "mcc") or "mcc")
+        and str(current.status or "").lower() in ("running", "starting", "stopping")
+    ):
+        raise HTTPException(status_code=400, detail="实例运行中，请先停止后再切换 bot_engine")
     instance = service.update_instance(db, user, instance_id, data)
     audit.log(db, user=user, action="instance.update", instance_id=instance_id, after=data.model_dump(exclude_unset=True))
     db.commit()
@@ -218,7 +226,7 @@ def delete_instance(
     user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
-    if instance.status == "running":
+    if str(instance.status or "").lower() in ("running", "starting", "stopping"):
         raise HTTPException(status_code=400, detail="Stop the MCC instance before deleting it")
     instance.deleted_at = datetime.now(timezone.utc)
     instance.status = "deleted"
@@ -296,6 +304,7 @@ async def kill_all_instances(
     # Engine 3 checks manager_mcc to decide whether an orphan sweep is needed.
     manager_mcc = None
     manager_mf = None
+    manager_rust = None
 
     # Engine 1: MCC process manager (may be None if mineflayer is active)
     try:
@@ -325,6 +334,15 @@ async def kill_all_instances(
                 logger.warning("kill-all: Mineflayer engine error: {}", exc)
     except Exception as exc:
         logger.warning("kill-all: Mineflayer manager unavailable: {}", exc)
+
+    # Engine 2b: Rust AFK 引擎（独立 ProcessManager 实例，不能由 Mineflayer 管理器代停）
+    try:
+        manager_rust = _process_manager("rust_afk")
+        if manager_rust:
+            await manager_rust.stop_all(preserve_desired_state=False)
+            results.append({"instance_id": "rust_afk", "status": "killed", "message": "rust_afk stop_all"})
+    except Exception as exc:
+        logger.warning("kill-all: Rust AFK engine error: {}", exc)
 
     # Engine 3 (belt & braces): 仅当 MCC 引擎不可用时才额外扫一次孤儿进程
     # （MCC 引擎的 stop_all_instances 内部已包含 psutil 全进程扫描，避免重复）
@@ -436,7 +454,7 @@ async def restart_instance(
 def get_status(
     instance_id: str,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     return service.get_instance(db, user, instance_id)
 
@@ -555,7 +573,7 @@ def list_files(
     instance_id: str,
     path: str = Query(default=""),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -572,7 +590,7 @@ def file_tree(
     instance_id: str,
     path: str = Query(default=""),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -584,7 +602,7 @@ def download_file(
     instance_id: str,
     path: str = Query(min_length=1, max_length=512),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -599,7 +617,7 @@ def read_file(
     instance_id: str,
     path: str = Query(min_length=1, max_length=512),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -622,7 +640,7 @@ def save_file(
     instance_id: str,
     data: MccFileWriteRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -645,7 +663,7 @@ def create_file(
     instance_id: str,
     data: MccFileCreateRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -660,7 +678,7 @@ def create_directory(
     instance_id: str,
     data: MccDirectoryCreateRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -675,7 +693,7 @@ def upload_file(
     instance_id: str,
     data: MccFileCreateRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -690,7 +708,7 @@ def delete_file(
     instance_id: str,
     path: str = Query(min_length=1, max_length=512),
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -705,7 +723,7 @@ def rename_file(
     instance_id: str,
     data: MccFileRenameRequest,
     db: Session = Depends(get_db),
-    user: UserModel = Depends(get_current_user),
+    user: UserModel = Depends(require_admin),
 ):
     instance = service.get_instance(db, user, instance_id)
     _check_file_permission(instance, user)
@@ -847,7 +865,12 @@ async def update_instance_runtime_profile(
             status_code=400,
             detail=f"不支持的模式: {target_profile!r}，可选: {', '.join(VALID_PROFILES)}",
         )
-    restart = bool((data or {}).get("restart", False))
+    raw_restart = (data or {}).get("restart", False)
+    # 兼容前端 JSON 布尔与字符串；避免 "false" 被 bool() 误判为 True
+    if isinstance(raw_restart, str):
+        restart = raw_restart.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        restart = bool(raw_restart)
 
     info = set_bot_runtime_profile(
         instance_id=instance.instance_id,

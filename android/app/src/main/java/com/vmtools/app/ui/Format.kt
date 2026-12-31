@@ -370,11 +370,11 @@ fun itemNameZhFallback(raw: String): String {
 
 /**
  * 综合判断是否允许在线编辑文件：
- * - 后端返回不可编辑或文件 > 2 MB 一律禁编辑；
+ * - 后端返回不可编辑或文件 > 512 KB（后端 read_file 上限）一律禁编辑；
  * - 拦截常见二进制/可执行文件与 linux-x64 等架构产物；
  * - 放行 Dockerfile / Makefile / .env / .gitignore 等常见无后缀纯文本配置。
  */
-const val MAX_EDITABLE_FILE_BYTES = 2L * 1024L * 1024L
+const val MAX_EDITABLE_FILE_BYTES = 512L * 1024L
 
 private val EDITABLE_EXACT_NAMES = setOf(
     "dockerfile", "makefile", "readme", "license", "notice", "changelog",

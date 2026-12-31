@@ -98,7 +98,7 @@ impl PrinterState {
 
 /// 打印机配置（字段与 `handlers/printer.js` 及任务书完整对齐）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PrinterConfig {
     pub safe_mode: bool,
     pub max_packets_per_sec: u32,
@@ -111,7 +111,8 @@ pub struct PrinterConfig {
     pub accurate_placement_v3: bool,
     pub allow_replace: bool,
     pub skip_blocks: Vec<String>,
-    /// 楼梯朝向策略：`"none"` | `"stand"`。
+    /// 楼梯朝向策略：`"none"` | `"stand"`（兼容既有 snake_case 调用方）。
+    #[serde(alias = "stair_facing_mode")]
     pub stair_facing_mode: String,
     pub dig_delay_ms: u64,
     pub state_mismatch_max: u32,
@@ -868,7 +869,9 @@ impl PrinterEngine {
             || cfg.strip_band_step != self.config.strip_band_step
             || cfg.strip_band_axis != self.config.strip_band_axis
             || cfg.band_scan != self.config.band_scan
-            || cfg.band_margin != self.config.band_margin;
+            || cfg.band_margin != self.config.band_margin
+            || cfg.strip_band_center != self.config.strip_band_center
+            || cfg.strip_start_direction != self.config.strip_start_direction;
         cfg.sanitize();
         self.config = cfg;
         if reband && self.job.is_some() {
@@ -954,9 +957,6 @@ impl PrinterEngine {
         if self.state == PrinterState::Completed {
             return PrinterTickAction::Completed;
         }
-        if let PrinterState::Failed { .. } = &self.state {
-            return PrinterTickAction::Idle;
-        }
         if self.state == PrinterState::Failed {
             return PrinterTickAction::Failed {
                 reason: "printer_failed".to_string(),
@@ -971,10 +971,12 @@ impl PrinterEngine {
             return PrinterTickAction::Completed;
         }
 
-        // 若启用批量校验且已有待校验批次，优先触发批量校验回收结果
-        if self.config.batch_verify && !self.pending_verify.is_empty() {
-            let max_batch = self.effective_batch_size();
-            if self.pending_verify.len() >= max_batch || !self.has_immediate_candidate(now_ms, bot_pos)
+        // verify=true 时（无论 batch_verify 开关）都要世界读回校验，不能直接计完成
+        if self.config.verify && !self.pending_verify.is_empty() {
+            let max_batch = if self.config.batch_verify { self.effective_batch_size() } else { 1 };
+            if !self.config.batch_verify
+                || self.pending_verify.len() >= max_batch
+                || !self.has_immediate_candidate(now_ms, bot_pos)
             {
                 let targets: Vec<BlockPos> = self
                     .pending_verify
@@ -985,6 +987,7 @@ impl PrinterEngine {
                         y: t.y,
                         z: t.z,
                     })
+                    .take(max_batch)
                     .collect();
                 if !targets.is_empty() {
                     return PrinterTickAction::BatchVerify {
@@ -1242,15 +1245,9 @@ impl PrinterEngine {
             if self.remaining.is_empty() {
                 self.state = PrinterState::Completed;
             }
-        } else if self.config.batch_verify {
-            if !self.pending_verify.contains(&key) {
-                self.pending_verify.push(key);
-            }
-        } else {
-            self.mark_placed(&key, true);
-            if self.remaining.is_empty() {
-                self.state = PrinterState::Completed;
-            }
+        } else if !self.pending_verify.contains(&key) {
+            // verify=true 必须经过世界读回校验（batch_verify=false 时单块校验）
+            self.pending_verify.push(key);
         }
     }
 

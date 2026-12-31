@@ -488,7 +488,8 @@ def tasks_overview(
             "name": f"仓库扫描·{wh_name_map.get(s.warehouse_id, s.warehouse_id)}",
             "status": s.status,
             "status_label": _SCAN_STATUS_LABEL.get(s.status, s.status),
-            "progress": {"percent": round((s.progress or 0.0) * 100, 1)},
+            # ScanQueueModel.progress 本身已是 0~100 百分数（见 scan_queue_manager.py）
+            "progress": {"percent": round(max(0.0, min(100.0, s.progress or 0.0)), 1)},
             "bots": [{"bot_id": s.bot_id, "bot_name": s.bot_id}],
             "engine": "mineflayer",
             "detail_url": "/warehouses",

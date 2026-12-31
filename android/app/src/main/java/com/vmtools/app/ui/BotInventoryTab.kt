@@ -26,12 +26,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,12 +59,22 @@ import com.vmtools.app.data.Session
 import com.vmtools.app.data.str
 import com.vmtools.app.ui.theme.VmColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+/**
+ * 移动控制发送使用独立于 Compose 组合生命周期的应用级作用域：
+ * 离开页面/切换分段导致 composition scope 被取消时，方向键松开（state=false）请求仍能发出，
+ * 避免 Bot 在服务端一直保持移动状态。
+ */
+private val BotControlScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 /**
  * 背包 Tab（MF 独有，重构版）：
@@ -640,9 +652,11 @@ private fun InvMoveControlPad(
     }
 
     val controlMutex = remember(botId) { kotlinx.coroutines.sync.Mutex() }
+    val pressedDirections = remember(botId) { mutableSetOf<String>() }
     fun sendControl(direction: String, state: Boolean) {
-        scope.launch {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+        if (state) pressedDirections.add(direction) else pressedDirections.remove(direction)
+        BotControlScope.launch {
+            withContext(NonCancellable) {
                 controlMutex.lock()
                 try {
                     when (val r = withContext(Dispatchers.IO) { BotManageApi.control(session.baseUrl, session.token, botId, direction, state) }) {
@@ -651,6 +665,21 @@ private fun InvMoveControlPad(
                     }
                 } finally {
                     controlMutex.unlock()
+                }
+            }
+        }
+    }
+
+    // 离开组合时兜底释放仍按下的方向键
+    DisposableEffect(botId) {
+        onDispose {
+            val dirs = pressedDirections.toList()
+            pressedDirections.clear()
+            for (d in dirs) {
+                BotControlScope.launch {
+                    withContext(Dispatchers.IO) {
+                        runCatching { BotManageApi.control(session.baseUrl, session.token, botId, d, false) }
+                    }
                 }
             }
         }
@@ -903,6 +932,20 @@ private fun InvContainerPanel(
     // v0.4.0 C4：容器窗口栈 + 「用方块打开」确认弹窗开关。
     val winStack = remember(botId) { mutableStateListOf<ContainerWin>() }
     var blockOpenConfirm by remember(botId) { mutableStateOf(false) }
+    // 离开容器面板（切段/返回/切换实例）时自动关闭服务端窗口，避免残留窗口状态
+    val latestActiveId by rememberUpdatedState(activeId)
+    DisposableEffect(botId) {
+        onDispose {
+            val cid = latestActiveId
+            if (!cid.isNullOrBlank()) {
+                BotControlScope.launch {
+                    withContext(Dispatchers.IO) {
+                        runCatching { BotManageApi.closeContainer(session.baseUrl, session.token, botId, cid) }
+                    }
+                }
+            }
+        }
+    }
 
     fun scan() {
         if (scanning) return
@@ -938,11 +981,19 @@ private fun InvContainerPanel(
                         activeId = cid
                         activeBlock = r.data.str("block_name").ifBlank { c.name }
                         activeSlots = r.data.optInt("slot_count")
-                        activeCoord = Triple(c.x, c.y, c.z)
+                        val posObj = r.data.optJSONObject("position")
+                        val actualX = posObj?.optInt("x", c.x) ?: c.x
+                        val actualY = posObj?.optInt("y", c.y) ?: c.y
+                        val actualZ = posObj?.optInt("z", c.z) ?: c.z
+                        activeCoord = Triple(actualX, actualY, actualZ)
                         snapItems = emptyList()
                         selectedSlot = null
                         snapTick += 1
-                        onMessage("已打开容器：${invBlockNameZh(activeBlock)}")
+                        if (r.data.optBoolean("fallback_used", false)) {
+                            onMessage("目标位置无容器，已打开附近容器：${invBlockNameZh(activeBlock)} ($actualX,$actualY,$actualZ)")
+                        } else {
+                            onMessage("已打开容器：${invBlockNameZh(activeBlock)}")
+                        }
                     }
                 }
                 is ApiResult.Err -> if (r.code == 401) onUnauthorized("登录已过期，请重新登录") else onError("打开容器失败：${r.message}")
@@ -965,16 +1016,37 @@ private fun InvContainerPanel(
         snapLoading = false
     }
 
-    fun clickSlot(slot: Int, mouseButton: Int) {
+    fun clickSlot(slot: Int, mouseButton: Int, mode: Int = 0) {
         if (busy) return
         val cid = activeId ?: return
         busy = true
         scope.launch {
             when (val r = withContext(Dispatchers.IO) {
-                BotManageApi.inventoryClick(session.baseUrl, session.token, botId, "container", slot, mouseButton, cid)
+                BotManageApi.inventoryClick(session.baseUrl, session.token, botId, "container", slot, mouseButton, cid, mode)
             }) {
                 is ApiResult.Ok -> {
-                    onMessage(if (mouseButton == 0) "已点击槽位 ${slot + 1}" else "已右键半组：槽位 ${slot + 1}")
+                    val newCid = r.data.str("new_container_id")
+                    if (newCid.isNotBlank()) {
+                        // 快捷潜影盒等场景：点击后服务器弹出新窗口，切换并压栈旧窗口
+                        val prevId = activeId
+                        if (prevId != null) {
+                            winStack.add(ContainerWin(prevId, activeBlock, activeSlots, activeCoord))
+                        }
+                        activeId = newCid
+                        activeBlock = "容器"
+                        activeSlots = 27
+                        snapItems = emptyList()
+                        snapTick += 1
+                        onMessage("已切换到新打开的容器")
+                    } else {
+                        val holding = r.data.optBoolean("holding", false)
+                        val actionText = when {
+                            mode == 1 -> "已快速转移槽位 ${slot + 1}"
+                            mouseButton == 0 -> "已点击槽位 ${slot + 1}"
+                            else -> "已右键半组：槽位 ${slot + 1}"
+                        }
+                        onMessage(if (holding) "$actionText（光标上有物品）" else actionText)
+                    }
                     selectedSlot = null
                     snapTick += 1
                 }
@@ -1012,17 +1084,26 @@ private fun InvContainerPanel(
         if (winStack.isEmpty() || busy) return
         busy = true
         scope.launch {
-            withContext(Dispatchers.IO) { BotManageApi.closeContainer(session.baseUrl, session.token, botId, cid) }
-            val prev = winStack.removeAt(winStack.lastIndex)
-            activeId = prev.id
-            activeBlock = prev.block
-            activeSlots = prev.slots
-            activeCoord = prev.coord
-            snapItems = emptyList()
-            selectedSlot = null
-            snapTick += 1
+            when (val r = withContext(Dispatchers.IO) {
+                BotManageApi.closeContainer(session.baseUrl, session.token, botId, cid)
+            }) {
+                is ApiResult.Ok -> {
+                    val prev = winStack.removeAt(winStack.lastIndex)
+                    activeId = prev.id
+                    activeBlock = prev.block
+                    activeSlots = prev.slots
+                    activeCoord = prev.coord
+                    snapItems = emptyList()
+                    selectedSlot = null
+                    snapTick += 1
+                    onMessage("已返回上一层容器")
+                }
+                is ApiResult.Err -> {
+                    if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
+                    else onError("返回上层失败：${r.message}")
+                }
+            }
             busy = false
-            onMessage("已返回上一层容器")
         }
     }
 
@@ -1145,6 +1226,7 @@ private fun InvContainerPanel(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PillButton("左键拿/放", onClick = { clickSlot(sel, 0) }, modifier = Modifier.weight(1f), bg = VmColors.Ink, fg = VmColors.White, enabled = !busy, fontSize = 12)
                         SoftPillButton("右键半组", onClick = { clickSlot(sel, 1) }, modifier = Modifier.weight(1f), fg = VmColors.AccentDeep, bg = VmColors.AccentSoft, enabled = !busy, fontSize = 12)
+                        SoftPillButton("快速转移", onClick = { clickSlot(sel, 0, 1) }, modifier = Modifier.weight(1f), fg = VmColors.Info, bg = VmColors.InfoBg, enabled = !busy, fontSize = 12)
                         OutlinedPillButton("取消", onClick = { selectedSlot = null }, fontSize = 12)
                     }
                 }

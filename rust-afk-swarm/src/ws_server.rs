@@ -16,8 +16,9 @@ use crate::config::BotConfig;
 use crate::features::CombatConfig;
 use crate::swarm::{read_self_rss_mb, SwarmManager};
 
-const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
-const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
+// 对齐 Python/Node 侧对大 JSON（printer_load_job/3D 投影）的承载能力，避免 256KB 单帧直接断链
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 单条 WebSocket 连接允许的最大并发在途请求数（支持 Servux 16~64 并发流水线且防洪泛）。
 const MAX_INFLIGHT_WS_REQS: usize = 64;
 

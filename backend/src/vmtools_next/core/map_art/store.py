@@ -140,6 +140,10 @@ class MapArtStore:
                                 out["supply_config"]["path_mode"] = str(d.get("path_mode"))
                             if d.get("strip_reset_mode"):
                                 out["supply_config"]["strip_reset_mode"] = str(d.get("strip_reset_mode"))
+                            if "place_in_air" in d:
+                                out["supply_config"]["place_in_air"] = bool(d.get("place_in_air"))
+                            if d.get("warehouse_dimension"):
+                                out["supply_config"]["warehouse_dimension"] = str(d.get("warehouse_dimension"))
                     except Exception:
                         pass
                 # 任务级潜影盒 + 全局仓库（任务级优先）

@@ -190,6 +190,16 @@ class MccSessionPool:
 
         if connected:
             logger.info("Bot %s connected to MCP at %s:%d", bot_id, host, port)
+            # 初始化事件游标到当前最新事件，避免首次/重连后把最近 50 条历史事件重复派发
+            try:
+                latest = await client.get_recent_events(after_id=0, max_count=50)
+                _ldata = latest.get("data") if isinstance(latest, dict) and isinstance(latest.get("data"), dict) else latest
+                _events = _ldata.get("events", []) if isinstance(_ldata, dict) else []
+                _max_id = max((int(e.get("id", 0) or 0) for e in _events if isinstance(e, dict)), default=0)
+                if _max_id > 0:
+                    self._last_event_ids[bot_id] = _max_id
+            except Exception as _e:
+                logger.debug("Init event cursor failed for %s: %s", bot_id, _e)
             # 连接成功立即同步在线状态到前端
             await self._persist_bot_state(bot_id, "online")
         else:
@@ -236,7 +246,17 @@ class MccSessionPool:
             try:
                 for bot_id, client in list(self._clients.items()):
                     if not client.is_connected:
-                        continue
+                        # 瞬时 ConnectError 后 _connected 会变 False；用一次查询探测恢复，
+                        # 连续失败才置 error/offline，避免永久假在线且不再更新状态。
+                        try:
+                            await client.get_session_status()
+                        except MccMcpError as e:
+                            self._consecutive_failures[bot_id] = self._consecutive_failures.get(bot_id, 0) + 1
+                            if self._consecutive_failures[bot_id] >= 3:
+                                self._bot_status[bot_id]["status"] = "error"
+                                logger.warning("Bot %s reconnect probe failed 3x: %s", bot_id, e)
+                                await self._persist_bot_state(bot_id, "offline")
+                            continue
                     try:
                         await client.get_session_status()
                         self._bot_status[bot_id]["status"] = "online"
@@ -269,13 +289,21 @@ class MccSessionPool:
                     try:
                         last_id = self._last_event_ids.get(bot_id, 0)
                         result = await client.get_recent_events(after_id=last_id, max_count=50)
-                        events = result.get("events", [])
+                        edata = result.get("data") if isinstance(result, dict) and isinstance(result.get("data"), dict) else result
+                        events = edata.get("events", []) if isinstance(edata, dict) else []
                         for event in events:
-                            event_id = event.get("id", 0)
+                            if not isinstance(event, dict):
+                                continue
+                            event_id = int(event.get("id", 0) or 0)
+                            if event_id <= last_id:
+                                continue
+                            last_id = event_id
+                            self._last_event_ids[bot_id] = event_id
                             event_type = event.get("type", "unknown")
-                            if event_id > last_id:
-                                self._last_event_ids[bot_id] = event_id
-                            await self._dispatcher.dispatch(event_type, bot_id, event)
+                            try:
+                                await self._dispatcher.dispatch(event_type, bot_id, event)
+                            except Exception as _de:
+                                logger.warning("Dispatch event failed for %s: %s", bot_id, _de)
                     except MccMcpError:
                         pass  # Silently skip polling errors
             except Exception as e:

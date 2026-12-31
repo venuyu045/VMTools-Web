@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 from typing import Optional
 
@@ -101,8 +102,42 @@ class ConfigMigrator:
                     if value is not None:
                         ConfigMigrator._set_nested(yaml_config, yaml_path_str, value)
 
-            with open(yaml_path, "w", encoding="utf-8") as f:
-                yaml.dump(yaml_config, f, default_flow_style=False, allow_unicode=True)
+            # 合并写入：保留目标文件中已有的密钥/其它段落，只覆盖本次迁移映射到的键；
+            # 先备份再原子替换，避免迁移接口意外清空线上 config.yaml。
+            target = pathlib.Path(yaml_path)
+            existing: dict = {}
+            if target.is_file():
+                try:
+                    loaded = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception as exc:
+                    logger.warning("读取既有配置失败，将跳过覆盖以保护现场: %s", exc)
+                    return False
+
+            def _merge(dst: dict, src: dict) -> None:
+                for k, v in src.items():
+                    if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                        _merge(dst[k], v)
+                    else:
+                        dst[k] = v
+
+            merged = existing
+            _merge(merged, yaml_config)
+            if target.is_file():
+                try:
+                    target.with_name(target.name + ".bak").write_text(
+                        target.read_text(encoding="utf-8"), encoding="utf-8"
+                    )
+                except Exception as exc:
+                    logger.warning("备份既有配置失败（继续迁移）: %s", exc)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.with_name(target.name + ".tmp")
+            tmp_path.write_text(
+                yaml.safe_dump(merged, allow_unicode=True, default_flow_style=False, sort_keys=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, target)
 
             logger.info("Config migrated: %s → %s (%d keys)", json_path, yaml_path, len(yaml_config))
             return True

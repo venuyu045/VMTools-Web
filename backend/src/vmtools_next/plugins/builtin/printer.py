@@ -327,7 +327,8 @@ class Plugin(IPlugin):
             except Exception as exc:
                 logger.error("Bot {} 自动打印失败：{}", bot_id, exc)
             finally:
-                self._tasks.pop(bot_id, None)
+                if self._tasks.get(bot_id) is asyncio.current_task():
+                    self._tasks.pop(bot_id, None)
 
         old = self._tasks.get(bot_id)
         if old and not old.done():
@@ -564,7 +565,8 @@ class Plugin(IPlugin):
             except Exception as exc:
                 logger.error("Bot {} 协调建造异常：{}", bot_id, exc)
             finally:
-                self._coord_tasks.pop(bot_id, None)
+                if self._coord_tasks.get(bot_id) is asyncio.current_task():
+                    self._coord_tasks.pop(bot_id, None)
 
         old = self._coord_tasks.get(bot_id)
         if old and not old.done():
@@ -577,6 +579,9 @@ class Plugin(IPlugin):
         if client is None or not client.is_connected:
             return {"success": False, "error": f"bot {bot_id} 未连接"}
         self._auto_started.discard(bot_id)
+        task = self._coord_tasks.pop(bot_id, None)
+        if task and not task.done():
+            task.cancel()
         return await client.printer_stop()
 
     async def printer_status(self, bot_id: str | None = None) -> dict:

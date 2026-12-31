@@ -8,7 +8,7 @@
     <div class="gsce-toolbar">
       <el-button size="small" @click="addRow">+ 添加颜色</el-button>
       <span class="gsce-spacer" />
-      <el-button size="small" type="primary" :loading="saving" @click="doSave">保存全局补货指令</el-button>
+      <el-button size="small" type="primary" :loading="saving" :disabled="!loaded || loading" @click="doSave">保存全局补货指令</el-button>
     </div>
 
     <div v-if="loading" class="gsce-empty">加载中…</div>
@@ -46,18 +46,22 @@ interface Row {
 }
 
 const loading = ref(false)
+const loaded = ref(false)
 const saving = ref(false)
 const rows = ref<Row[]>([])
 
 async function load() {
   loading.value = true
+  loaded.value = false
   try {
     const { data } = await mapArtApi.getGlobalSupplyCommands()
     rows.value = Object.entries(data?.item_commands || {}).map(([color, command]) => ({
       color,
       command: command || '',
     }))
+    loaded.value = true
   } catch (e) {
+    loaded.value = false
     ElMessage.error(errMsg(e, '加载全局补货指令失败'))
   } finally {
     loading.value = false

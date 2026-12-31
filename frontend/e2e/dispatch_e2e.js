@@ -25,7 +25,10 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const PY = path.join(ROOT, 'backend', '.venv', 'bin', 'python');
 const SHOT_DIR = path.join(ROOT, 'docs', 'dev', '截图-调度中心-2026-12-11');
 const GAME_ID = 'VenusYu';
-const PW = 'E2ePass2026';
+const PW = process.env.E2E_PASSWORD || '';
+if (!PW) {
+  throw new Error('缺少 E2E_PASSWORD 环境变量（不再提供默认口令）');
+}
 const CANVAS_TASK = '1c67b5fd3380';       // 256 块、block_states 全未放置，适合增量测试
 const PAUSE_USER_TASK = '567b313e911b';   // 用于验证「不恢复 PAUSED_BY_USER」
 

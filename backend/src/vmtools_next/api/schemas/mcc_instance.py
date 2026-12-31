@@ -36,6 +36,14 @@ class MccInstanceCreate(BaseModel):
             raise ValueError("binary_mode must be symlink, copy, or external")
         return value
 
+    @field_validator("bot_engine")
+    @classmethod
+    def validate_bot_engine(cls, value: str) -> str:
+        value = (value or "mcc").strip().lower()
+        if value not in {"mcc", "mineflayer", "rust_afk"}:
+            raise ValueError("bot_engine must be mcc, mineflayer, or rust_afk")
+        return value
+
 
 class MccInstanceUpdate(BaseModel):
     display_name: Optional[str] = None
@@ -47,6 +55,16 @@ class MccInstanceUpdate(BaseModel):
     mc_version: Optional[str] = None
     auto_reconnect: Optional[bool] = None
     bot_engine: Optional[str] = None  # "mcc" | "mineflayer" | "rust_afk"
+
+    @field_validator("bot_engine")
+    @classmethod
+    def validate_bot_engine_update(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        value = value.strip().lower()
+        if value not in {"mcc", "mineflayer", "rust_afk"}:
+            raise ValueError("bot_engine must be mcc, mineflayer, or rust_afk")
+        return value
 
 
 class MccInstanceStartRequest(BaseModel):

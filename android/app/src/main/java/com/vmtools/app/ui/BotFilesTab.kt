@@ -108,7 +108,9 @@ fun BotFilesTab(
     fun reportError(r: ApiResult.Err, prefix: String) {
         when {
             r.code == 401 -> onUnauthorized("登录已过期，请重新登录")
-            r.code == 403 -> permissionDenied = true
+            // 单次操作（保存/上传/重命名等）的 403 只提示该操作被拒绝，
+            // 不能把整个文件浏览器替换成「无权限访问」空态（只有列表加载 403 才代表实例级无权限）。
+            r.code == 403 -> errorMsg = "$prefix：没有权限执行该操作"
             else -> errorMsg = "$prefix：${r.message}"
         }
     }
@@ -175,7 +177,7 @@ fun BotFilesTab(
             openDirectory(file.path)
             return
         }
-        // 综合判定：禁止二进制/可执行文件与 > 2MB 大文件进入在线编辑器
+        // 综合判定：禁止二进制/可执行文件与 > 512KB 大文件进入在线编辑器
         val canEdit = isEditableBotFile(file.name, file.size, file.editable)
         if (!canEdit) {
             infoTarget = file
@@ -212,7 +214,7 @@ fun BotFilesTab(
         errorMsg = null
         scope.launch {
             val r = withContext(Dispatchers.IO) {
-                BotManageApi.saveFile(session.baseUrl, session.token, iid, e.path, savingContent)
+                BotManageApi.saveFile(session.baseUrl, session.token, iid, e.path, savingContent, e.encoding)
             }
             busy = false
             when (r) {
@@ -261,8 +263,7 @@ fun BotFilesTab(
                 is ApiResult.Err -> {
                     if (r.code == 401) onUnauthorized("登录已过期，请重新登录")
                     else if (r.code == 403) {
-                        permissionDenied = true
-                        dialogKind = null
+                        dialogError = "操作失败：没有权限"
                     } else dialogError = "操作失败：${r.message}"
                 }
             }
@@ -626,7 +627,7 @@ fun BotFilesTab(
                             "在线编辑",
                             when {
                                 canEdit -> "支持"
-                                info.size > MAX_EDITABLE_FILE_BYTES -> "禁止（超过 2 MB）"
+                                info.size > MAX_EDITABLE_FILE_BYTES -> "禁止（超过 512 KB）"
                                 else -> "禁止（二进制或受保护类型）"
                             },
                         )

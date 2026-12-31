@@ -34,12 +34,18 @@ class MccMiniHudAdapter(AbstractMiniHudAdapter):
             if not open_result.get("success", False):
                 return ReadResult.failed(f"Failed to open container: {open_result}")
 
-            inv_id = open_result.get("inventoryId", 0)
+            od = open_result.get("data") if isinstance(open_result.get("data"), dict) else open_result
+            inv_id = od.get("inventoryId", open_result.get("inventoryId", 0)) or 0
 
             # 2. Read inventory snapshot (with timeout matching the caller's intent)
             snapshot = await self._mcc.get_inventory_snapshot(inv_id)
+            sd = snapshot.get("data") if isinstance(snapshot.get("data"), dict) else snapshot
+            if isinstance(snapshot, dict) and snapshot.get("success") is False:
+                return ReadResult.failed(str(snapshot.get("error") or "inventory snapshot failed"))
             items = []
-            for slot in snapshot.get("items", []):
+            for slot in (sd.get("items") or snapshot.get("items") or []):
+                if not isinstance(slot, dict):
+                    continue
                 item = MaterialStack(
                     item_id=slot.get("type", ""),
                     display_name=slot.get("displayName", ""),

@@ -140,9 +140,10 @@ class PluginManager:
                     continue
                 await plugin.load(self._context)
                 # 配置注入：默认配置 + 持久化配置深合并 → apply_config
+                persisted_cfg = await asyncio.to_thread(_load_persisted_config, plugin.name)
                 merged = _deep_merge(
                     dict(getattr(plugin, "default_config", {}) or {}),
-                    _load_persisted_config(plugin.name) or {},
+                    persisted_cfg or {},
                 )
                 try:
                     plugin.apply_config(merged)
@@ -151,12 +152,16 @@ class PluginManager:
                 # 启用状态持久化：DB 中已禁用则保持禁用（重启不自动恢复启用）。
                 # 未持久化时用插件声明的 default_enabled（缺省 True，既有插件行为不变；
                 # 如 villager_trade 设 default_enabled=False → 首次加载默认全局关闭，部署安全）。
-                persisted_enabled = _load_persisted_enabled(plugin.name)
+                persisted_enabled = await asyncio.to_thread(
+                    _load_persisted_enabled, plugin.name,
+                )
                 if persisted_enabled is not None:
                     enabled = persisted_enabled
                 else:
                     enabled = getattr(plugin, "default_enabled", True)
-                _persist_plugin_state(plugin.name, plugin.version, enabled, merged)
+                await asyncio.to_thread(
+                    _persist_plugin_state, plugin.name, plugin.version, enabled, merged,
+                )
                 self._plugins[plugin.name] = plugin
                 self._enabled[plugin.name] = enabled
                 logger.info("Loaded builtin plugin: {} v{} (engine={}, enabled={})",
@@ -208,7 +213,9 @@ class PluginManager:
         self._enabled[name] = True
         try:
             await self._plugins[name].start()
-            _persist_plugin_state(name, self._plugins[name].version, True, None)
+            await asyncio.to_thread(
+                _persist_plugin_state, name, self._plugins[name].version, True, None,
+            )
             logger.info("Enabled plugin: {}", name)
             return True
         except Exception as e:
@@ -222,7 +229,9 @@ class PluginManager:
         self._enabled[name] = False
         try:
             await self._plugins[name].stop()
-            _persist_plugin_state(name, self._plugins[name].version, False, None)
+            await asyncio.to_thread(
+                _persist_plugin_state, name, self._plugins[name].version, False, None,
+            )
             logger.info("Disabled plugin: {}", name)
             return True
         except Exception as e:
@@ -283,16 +292,24 @@ class PluginManager:
             return False
         if not isinstance(config, dict):
             return False
-        merged = _deep_merge(
+        persisted = await asyncio.to_thread(_load_persisted_config, name)
+        base = _deep_merge(
             dict(getattr(plugin, "default_config", {}) or {}),
-            config,
+            persisted or {},
         )
+        # 映射型配置（如 chat_responder.commands）按整值替换，支持删除默认指令键
+        if "commands" in config and isinstance(config.get("commands"), dict):
+            base["commands"] = dict(config["commands"])
+        merged = _deep_merge(base, config)
         try:
             plugin.apply_config(merged)
         except Exception as e:
             logger.error("Plugin {} apply_config failed: {}", name, e)
             return False
-        _persist_plugin_state(name, plugin.version, self._enabled.get(name, True), merged)
+        await asyncio.to_thread(
+            _persist_plugin_state, name, plugin.version,
+            self._enabled.get(name, True), merged,
+        )
         logger.info("Plugin {} config updated: {}", name, merged)
         return True
 
@@ -317,7 +334,13 @@ class PluginManager:
             #   带 bot_id 的事件 → 按该 bot 实际启用状态（per-bot 记录优先，无记录跟全局）；
             #   不带 bot_id 的系统事件 → 仍按全局开关。
             if bot_id:
-                if not self.is_enabled_for_bot(name, bot_id):
+                if (name, bot_id) in self._bot_enabled_cache:
+                    enabled_for_bot = self.is_enabled_for_bot(name, bot_id)
+                else:
+                    enabled_for_bot = await asyncio.to_thread(
+                        self.is_enabled_for_bot, name, bot_id,
+                    )
+                if not enabled_for_bot:
                     continue
             elif not self._enabled.get(name, False):
                 continue
@@ -376,22 +399,7 @@ class PluginManager:
         if name not in self._plugins:
             return False
         try:
-            from vmtools_next.data.db import get_session_factory
-            from vmtools_next.data.models.plugin import PluginBotStateModel
-            db = get_session_factory()()
-            try:
-                row = db.query(PluginBotStateModel).filter(
-                    PluginBotStateModel.bot_id == bot_id,
-                    PluginBotStateModel.plugin_name == name,
-                ).first()
-                if row is None:
-                    row = PluginBotStateModel(bot_id=bot_id, plugin_name=name, enabled=enabled)
-                    db.add(row)
-                else:
-                    row.enabled = enabled
-                db.commit()
-            finally:
-                db.close()
+            await asyncio.to_thread(self._persist_bot_enabled, name, bot_id, enabled)
             # 同步进程内缓存，保证热路径读到最新值（避免缓存陈旧）
             self._bot_enabled_cache[(name, bot_id)] = bool(enabled)
             logger.info("Plugin {} set {} for bot {} (enabled={})", name, "enabled" if enabled else "disabled", bot_id, enabled)
@@ -408,6 +416,24 @@ class PluginManager:
         except Exception as e:
             logger.error("Failed to persist bot plugin state {}/{}: {}", bot_id, name, e)
             return False
+
+    def _persist_bot_enabled(self, name: str, bot_id: str, enabled: bool) -> None:
+        from vmtools_next.data.db import get_session_factory
+        from vmtools_next.data.models.plugin import PluginBotStateModel
+        db = get_session_factory()()
+        try:
+            row = db.query(PluginBotStateModel).filter(
+                PluginBotStateModel.bot_id == bot_id,
+                PluginBotStateModel.plugin_name == name,
+            ).first()
+            if row is None:
+                row = PluginBotStateModel(bot_id=bot_id, plugin_name=name, enabled=enabled)
+                db.add(row)
+            else:
+                row.enabled = enabled
+            db.commit()
+        finally:
+            db.close()
 
     def get_bot_status(self, bot_id: str) -> list[dict]:
         """Return every plugin's global + per-bot enabled state (for the UI)."""

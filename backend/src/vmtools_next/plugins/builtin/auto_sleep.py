@@ -116,9 +116,8 @@ class Plugin(IPlugin):
 
     async def stop(self) -> None:
         self._enabled = False
-        for task in self._tasks.values():
+        for task in list(self._tasks.values()):
             task.cancel()
-        self._tasks.clear()
         # 清理回程位置缓存，避免停止后残留状态
         self._origin.clear()
 
@@ -183,8 +182,10 @@ class Plugin(IPlugin):
         except asyncio.CancelledError:
             pass
         finally:
-            self._tasks.pop(bot_id, None)
-            self._origin.pop(bot_id, None)
+            # 身份校验：避免旧任务取消后的 finally 误删刚创建的新 loop 任务
+            if self._tasks.get(bot_id) is asyncio.current_task():
+                self._tasks.pop(bot_id, None)
+                self._origin.pop(bot_id, None)
 
     # ── 单轮决策 ──
 
@@ -255,7 +256,7 @@ class Plugin(IPlugin):
             return
 
         # 8. 睡觉点
-        sp = self._get_sleep_point(bot_id)
+        sp = await asyncio.to_thread(self._get_sleep_point, bot_id)
         if not sp:
             self._record(bot_id, False, "未配置睡觉点（功能 tab 中设置床的坐标）")
             return
@@ -297,6 +298,22 @@ class Plugin(IPlugin):
     # ── 空闲判定（手动工作 > 物流 > 地图画 > 扫描 + 战斗） ──
 
     async def _is_busy(self, bot_id: str, client) -> bool:
+        try:
+            if await asyncio.to_thread(self._is_busy_db, bot_id):
+                return True
+        except Exception as exc:
+            logger.warning("auto_sleep {} busy check error: {}", bot_id, exc)
+            return False  # 判定失败视为空闲，不阻塞睡觉（宁可睡也不卡死）
+        # 战斗模式开启（auto-attack / guard）
+        try:
+            combat = await client.get_combat_status()
+            if combat.get("success") and combat.get("active_mode"):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _is_busy_db(self, bot_id: str) -> bool:
         try:
             from vmtools_next.data.db import get_session_factory
             from vmtools_next.data.models.logistics import (
@@ -340,17 +357,8 @@ class Plugin(IPlugin):
                     return True
             finally:
                 db.close()
-        except Exception as exc:
-            logger.warning("auto_sleep {} busy check error: {}", bot_id, exc)
-            return False  # 判定失败视为空闲，不阻塞睡觉（宁可睡也不卡死）
-        # 战斗模式开启（auto-attack / guard）
-        try:
-            combat = await client.get_combat_status()
-            if combat.get("success") and combat.get("active_mode"):
-                return True
         except Exception:
-            pass
-        return False
+            raise
 
     # ── 睡觉点读取（mcc_bots.sleep_x/y/z，per-bot） ──
 

@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from vmtools_next.api.deps import get_db, get_current_user, require_admin
 from vmtools_next.data.models.build_map_art import (
     MapArtTask, MapArtMaterial, MapArtBotAssignment, MapArtBlockState, MapArtSupplyBox, MapArtSupplyTemplate,
-    MapArtSupplyWarehouse, MapArtFoodBox, MapArtGlobalConfig,
+    MapArtSupplyWarehouse, MapArtFoodBox, MapArtGlobalConfig, MapArtTaskProgress,
 )
 from vmtools_next.adapters.litematica.litematica_parser import LitematicaParser
 # 2026-10-28 架构重构：引擎唯一实现在 core.map_art（旧 map_art_coordinator /
@@ -105,7 +105,7 @@ def _coord_placed_coords(coord) -> Optional[set]:
 
 def _coord_total_blocks(coord) -> int:
     """协调器视角的任务总块数（新引擎 ``_total_blocks`` / 旧 ``total_blocks``）。"""
-    for attr in ("total_blocks", "_total_blocks"):
+    for attr in ("total_blocks", "_total_blocks", "_task_total"):
         val = getattr(coord, attr, None)
         if isinstance(val, int) and val > 0:
             return val
@@ -170,6 +170,8 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     task = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
     if not task:
         return False, "任务不存在"
+    if task.status != "running" and not _map_art_task_still_running(db, task_id):
+        return False, f"任务状态已变为 {task.status}，已取消启动"
 
     # 2026-08-19：按 build_mode 选择协调器（column=列式协作 / strip=旧分区独立）
     # ⚠️ 流式改造（2026-12-14）：原此处会 db.query(...).all() 一次性读全表约 47 万行重建 _layers，
@@ -184,7 +186,8 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     from vmtools_next.core.bot_engine import is_full_feature_engine, resolve_bot_engine
     bot_mcps = {}
     assignments = db.query(MapArtBotAssignment).filter(
-        MapArtBotAssignment.task_id == task_id
+        MapArtBotAssignment.task_id == task_id,
+        MapArtBotAssignment.state != "released",
     ).all()
     for ba in assignments:
         engine = resolve_bot_engine(ba.bot_id, db)
@@ -216,6 +219,14 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
         except Exception as e:  # noqa: BLE001
             logger.exception("[%s] printer 承接启动失败", task_id)
             return False, f"启动失败：{e}"
+        if ok and not _map_art_task_still_running(db, task_id):
+            coord = resolve_coordinator(task_id)
+            if coord is not None:
+                try:
+                    await coord.stop()
+                finally:
+                    unregister_coordinator(task_id)
+            return False, "任务在启动期间已暂停/停止/删除，已取消启动"
         return ok, msg
 
     # 非 printer 模式（column/strip）仍需全量 layers 重建供旧协调器使用；仅在此时才读全表。
@@ -234,6 +245,8 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     _layers = await asyncio.to_thread(_load_nonprinter_layers_sync)
     if not _layers:
         return False, "任务无方块数据（投影解析结果缺失），无法启动"
+    if not _map_art_task_still_running(db, task_id):
+        return False, "任务在准备期间已暂停/停止/删除，已取消启动"
 
     coord = await asyncio.to_thread(
         lambda: create_coordinator(
@@ -252,9 +265,17 @@ async def execute_map_art_start(task_id: str, db: Session) -> tuple[bool, str]:
     )
 
     try:
+        if not _map_art_task_still_running(db, task_id):
+            return False, "任务在启动前已暂停/停止/删除，已取消启动"
         await coord.start(bot_mcps)
         # 单注册表（column/strip 同一张，resolve_coordinator 不再需要 or 两次）
         register_coordinator(task_id, coord)
+        if not _map_art_task_still_running(db, task_id):
+            try:
+                await coord.stop()
+            finally:
+                unregister_coordinator(task_id)
+            return False, "任务在启动期间已暂停/停止/删除，已取消启动"
     except Exception as e:
         # 2026-08-14 审查修复：coord.start（连接 bot/初始化 loop）抛异常时
         # 会直接 500 且任务停留在 running（调用方已先置 running 落库）→
@@ -283,6 +304,20 @@ async def _broadcast_task_queue() -> None:
 _STARTING_TASKS: set[str] = set()
 # 持有后台 Task 的强引用，避免 asyncio 只弱引用导致任务中途被 GC（完成后回调移除）
 _BACKGROUND_START_TASKS: set[asyncio.Task] = set()
+
+def _map_art_task_still_running(db: Session, task_id: str) -> bool:
+    """后台启动期间重新读取任务状态：被暂停/停止/删除后必须中止启动。
+
+    control_task 是 async，execute_map_art_start 在后台可耗时数秒~数十秒；
+    期间用户 stop/pause/delete 时协调器尚未注册，只能靠状态复核发现取消意图。
+    """
+    try:
+        db.expire_all()
+        fresh = db.query(MapArtTask).filter(MapArtTask.task_id == task_id).first()
+        return fresh is not None and fresh.status == "running"
+    except Exception as exc:
+        logger.warning("[%s] 复核地图画任务状态失败: %s", task_id, exc)
+        return False
 
 
 async def _run_map_art_start_background(task_id: str) -> None:
@@ -318,6 +353,19 @@ async def _run_map_art_start_background(task_id: str) -> None:
                 except Exception:
                     logger.exception("[%s] 地图画任务后台启动失败后写 failed 状态异常", task_id)
                 await _broadcast_task_queue()
+            else:
+                # 启动成功不代表用户没有在准备期间暂停/停止/删除：再次复核状态并清理协调器
+                try:
+                    if not _map_art_task_still_running(db, task_id):
+                        coord = resolve_coordinator(task_id)
+                        if coord is not None:
+                            try:
+                                await coord.stop()
+                            finally:
+                                unregister_coordinator(task_id)
+                        logger.info("[%s] 地图画任务在后台启动期间已停止/删除，已撤销协调器", task_id)
+                except Exception:
+                    logger.exception("[%s] 地图画任务后台启动状态复核失败", task_id)
         finally:
             try:
                 db.close()
@@ -628,6 +676,10 @@ async def create_task(
     # 地图画建造仅支持 mineflayer 引擎（投影解析/建造执行均为 MF 专属）
     # 必须至少选 1 个 MF bot：空列表会创建 "unassigned" 分配 → 启动时被 MF-only
     # 校验拒绝 → 任务永远无法启动（P1 修复：创建时即强校验）。
+    if not data.bot_ids:
+        raise HTTPException(status_code=400, detail="请至少选择 1 个 Mineflayer Bot")
+    # 去重保持顺序：重复 bot_id 会生成重复分配并把区域拆成多份
+    data.bot_ids = list(dict.fromkeys(bid for bid in data.bot_ids if str(bid).strip()))
     if not data.bot_ids:
         raise HTTPException(status_code=400, detail="请至少选择 1 个 Mineflayer Bot")
     # M5（2026-12-10 QA）：printer 承接为单 Bot 全量，创建端强制只取第 1 个（避免多选白占/进度串行覆盖）。
@@ -1694,17 +1746,20 @@ def put_supply_boxes(task_id: str, data: SupplyBoxesRequest, db: Session = Depen
         raise HTTPException(status_code=404, detail="任务不存在")
     # 整体替换
     db.query(MapArtSupplyBox).filter(MapArtSupplyBox.task_id == task_id).delete()
+    saved = 0
     for item in data.items:
         clean_item = item.item_id.split("[")[0]
-        for i, box in enumerate(item.boxes):
+        kept = [b for b in item.boxes if not (b.x == 0 and b.y == 0 and b.z == 0)]
+        for i, box in enumerate(kept):
             db.add(MapArtSupplyBox(
                 task_id=task_id,
                 item_id=clean_item,
                 x=box.x, y=box.y, z=box.z,
                 sort_order=i,
             ))
+            saved += 1
     db.commit()
-    return {"status": "ok", "saved": sum(len(i.boxes) for i in data.items)}
+    return {"status": "ok", "saved": saved}
 
 
 @router.get("/supply-templates")
@@ -2560,6 +2615,9 @@ def delete_task(task_id: str, db: Session = Depends(get_db), user=Depends(requir
     # 2026-08-14 模块A：清理食物潜影盒配置（无级联，防孤儿数据）
     db.query(MapArtFoodBox).filter(
         MapArtFoodBox.task_id == task_id).delete(synchronize_session=False)
+    # 进度表同样无级联且 SQLite 未启用外键：手动清理防孤儿行（task_id 唯一，残留会冲突）
+    db.query(MapArtTaskProgress).filter(
+        MapArtTaskProgress.task_id == task_id).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
     return {"deleted": task_id}
@@ -2753,7 +2811,7 @@ async def upload_projection(
     """
     from pathlib import Path, PurePosixPath
 
-    if not file.filename or not file.filename.endswith(".litematic"):
+    if not file.filename or not file.filename.lower().endswith(".litematic"):
         raise HTTPException(400, "仅支持 .litematic 投影文件")
     content = await file.read()
     if len(content) > 50 * 1024 * 1024:

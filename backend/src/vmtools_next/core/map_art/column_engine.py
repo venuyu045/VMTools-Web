@@ -271,6 +271,11 @@ class ColumnBuildLoop(BotRuntime):
 
         await self.flush_db(self.column_x)
         await self.reconcile_unit_end()
+        # 透明格垫脚临时方块在列结束时拆除，避免永久残留在作品透明格中
+        try:
+            await self._dismantle_temp_blocks()
+        except Exception as _e:
+            logger.warning("[%s] dismantle temp blocks failed: %s", self.bot_id, _e)
         self._activity("info",
                        f"列 x={self.column_x} 完成：新放 {placed} / 已建 {skipped} / "
                        f"失败 {failed} / 缺口 {gap} / 跨越 {crossed}（排 {self.squad_index}）")

@@ -28,7 +28,6 @@ class MccPortAllocator:
         used_ports = {
             row[0]
             for row in db.query(MccInstanceModel.mcp_port)
-            .filter(MccInstanceModel.deleted_at.is_(None))
             .all()
         }
         for port in candidates:

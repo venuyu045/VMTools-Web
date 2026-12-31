@@ -480,8 +480,9 @@ private fun MapArtDetail(
     if (isTaskRunning) {
         ContentRevisionEffect(session, part = "map_art", onUnauthorized = onUnauthorized) { autoTick += 1 }
     }
-    LaunchedEffect(taskId, isTaskRunning) {
-        if (!isTaskRunning) return@LaunchedEffect
+    val appForeground = rememberAppForeground()
+    LaunchedEffect(taskId, isTaskRunning, appForeground) {
+        if (!isTaskRunning || !appForeground) return@LaunchedEffect
         while (true) {
             delay(30_000)
             autoTick += 1
@@ -574,7 +575,7 @@ private fun MapArtDetail(
             text = {
                 Text(
                     when {
-                        action == "stop" -> "停止后任务状态会变为「已停止」，之后可从当前进度继续。"
+                        action == "stop" -> "停止后任务将变为「已取消」，之后可从当前进度重新启动。"
                         isRestartClear -> "将保留已放置进度并重新启动建造校验与补建（不会清空已建方块）。"
                         else -> "将从当前进度继续建造并补建缺漏方块（断点续建）。"
                     },
@@ -751,13 +752,13 @@ private fun MapArtDetail(
                             onClick = { showHeaderMenu = false; onOpenSupply() },
                         )
                         val editBlocked = summaryData == null ||
-                            summaryData.status.lowercase() in setOf("running", "completed")
+                            summaryData.status.lowercase() in setOf("running", "paused", "completed")
                         DropdownMenuItem(
                             text = {
                                 Column {
                                     Text("编辑任务")
                                     if (editBlocked) {
-                                        Text("运行中 / 已完成不可编辑", fontSize = 10.sp, color = VmColors.Muted)
+                                        Text("运行中 / 已暂停 / 已完成不可编辑", fontSize = 10.sp, color = VmColors.Muted)
                                     }
                                 }
                             },
@@ -778,9 +779,14 @@ private fun MapArtDetail(
                             enabled = !deleteBlocked,
                             onClick = { showHeaderMenu = false; showDeleteTaskDialog = true },
                         )
-                        if (summaryData != null && !isTaskRunning) {
+                        val st = summaryData?.status?.lowercase().orEmpty()
+                        val canRestartTask = summaryData != null && (
+                            st in setOf("draft", "pending", "failed", "cancelled") ||
+                                (st == "completed" && summaryData.placed < summaryData.total)
+                            )
+                        if (canRestartTask) {
                             DropdownMenuItem(
-                                text = { Text("重新启动（断点续建）") },
+                                text = { Text(if (st == "draft" || st == "pending") "开始建造" else "重新启动（断点续建）") },
                                 enabled = !busy,
                                 onClick = { showHeaderMenu = false; confirmAction = "start_clear" },
                             )

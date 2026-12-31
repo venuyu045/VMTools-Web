@@ -348,6 +348,7 @@ import {
   type StockSummaryRow,
 } from '@/api/materialCenter'
 import { warehouseApi } from '@/api/warehouse'
+import { errMsg } from '@/utils/error'
 
 const activeTab = ref('overview')
 const loading = ref(false)
@@ -561,20 +562,48 @@ async function handleDeleteContainer(cid: string) {
 }
 
 async function handleCheckLamp(p: MaterialPoint) {
-  const res = await materialCenterApi.checkLamp(p.id)
-  ElMessage.success(res.data.message || `红石灯检测完成：${machineStatusLabel(res.data.machine_status)}`)
+  try {
+    const res = await materialCenterApi.checkLamp(p.id)
+    const d: any = res.data || {}
+    // lit=null 表示未接入 read_block 适配器/读取失败，不能按「检测成功」绿色提示
+    if (d.lit === null || d.lit === undefined) {
+      ElMessage.warning(d.message || '红石灯检测未接入真实读取器，无法判断亮灭')
+    } else {
+      ElMessage.success(d.message || `红石灯检测完成：${machineStatusLabel(d.machine_status)}`)
+    }
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '红石灯检测失败'))
+  }
   await refreshAll()
 }
 
 async function handleToggleMachine(p: MaterialPoint, action: 'on' | 'off' | 'toggle') {
-  await materialCenterApi.toggleMachine(p.id, action)
-  ElMessage.success('已发送开关控制指令')
+  try {
+    const res = await materialCenterApi.toggleMachine(p.id, action)
+    const d: any = res.data || {}
+    if (d.dry_run || !d.called_gateway) {
+      ElMessage.warning(d.message || '未接入 Bot 网关，本次仅生成计划（未实际拉杆）')
+    } else {
+      ElMessage.success('已发送开关控制指令')
+    }
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '开关控制失败'))
+  }
   await refreshAll()
 }
 
 async function handleToggleAfk(p: MaterialPoint) {
-  await materialCenterApi.setMachineAfk(p.id, !p.keep_loaded, p.afk_bot_id || undefined)
-  ElMessage.success(!p.keep_loaded ? '已启用空闲 Bot TPA 挂假人' : '已取消挂假人')
+  try {
+    const res = await materialCenterApi.setMachineAfk(p.id, !p.keep_loaded, p.afk_bot_id || undefined)
+    const d: any = res.data || {}
+    if (d.dry_run || !d.called_gateway) {
+      ElMessage.warning(d.message || '未接入 Bot 网关，本次仅生成计划（未实际挂假人/未写入状态）')
+    } else {
+      ElMessage.success(!p.keep_loaded ? '已启用空闲 Bot TPA 挂假人' : '已取消挂假人')
+    }
+  } catch (e: any) {
+    ElMessage.error(errMsg(e, '挂假人操作失败'))
+  }
   await refreshAll()
 }
 

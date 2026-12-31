@@ -138,31 +138,37 @@ function formatSize(size: number): string {
 }
 
 async function refreshFiles() {
+  const id = props.instanceId
+  if (!id) return
   try {
     permissionDenied.value = false
-    await loadFiles(currentPath.value)
-    await store.fetchFileTree(props.instanceId)
-    treeData.value = store.fileTrees[props.instanceId] || []
+    await loadFiles(currentPath.value, id)
+    if (props.instanceId !== id) return
+    await store.fetchFileTree(id)
+    if (props.instanceId === id) treeData.value = store.fileTrees[id] || []
   } catch (err: any) {
     if (err?.response?.status === 403) {
       permissionDenied.value = true
+    } else {
+      ElMessage.error(errMsg(err, '加载文件列表失败'))
     }
   }
 }
 
-async function loadFiles(path = '') {
+async function loadFiles(path = '', id = props.instanceId) {
+  if (!id) return
   permissionDenied.value = false
   currentPath.value = path
   navigatingPath.value = path
   try {
-    const resp = await store.fetchFiles(props.instanceId, path)
-    if (resp) {
-      store.fileBreadcrumbs[props.instanceId] = (resp as any).breadcrumbs || []
+    const resp = await store.fetchFiles(id, path)
+    // 响应回来时若已切换实例，丢弃旧实例结果，防止面包屑/树串到新实例
+    if (resp && props.instanceId === id) {
+      store.fileBreadcrumbs[id] = (resp as any).breadcrumbs || []
     }
   } catch (err: any) {
     if (err?.response?.status === 403) {
       permissionDenied.value = true
-      throw err
     }
     throw err
   }
@@ -189,18 +195,36 @@ async function handleFileClick(file: MccFileEntry) {
     }
     return
   }
+  const id = props.instanceId
   selectedFilePath.value = file.path
-  const data = await store.readFile(props.instanceId, file.path)
-  editingFile.value = data
-  editorContent.value = data.content
-  lastDiff.value = ''
+  try {
+    const data = await store.readFile(id, file.path)
+    if (props.instanceId !== id) return
+    editingFile.value = data
+    editorContent.value = data.content
+    lastDiff.value = ''
+  } catch (err: any) {
+    if (props.instanceId === id) ElMessage.error(errMsg(err, '读取文件失败'))
+  }
 }
 
+const savingFile = ref(false)
 async function saveCurrentFile() {
-  if (!editingFile.value) return
-  const result = await store.saveFile(props.instanceId, editingFile.value.path, editorContent.value, editingFile.value.encoding || 'utf-8')
-  lastDiff.value = result.diff || ''
-  ElMessage.success(result.masked_secrets_preserved ? '文件已保存，脱敏密钥已保留原值' : '文件已保存')
+  if (!editingFile.value || savingFile.value) return
+  const id = props.instanceId
+  const file = editingFile.value
+  const content = editorContent.value
+  savingFile.value = true
+  try {
+    const result = await store.saveFile(id, file.path, content, file.encoding || 'utf-8')
+    if (props.instanceId !== id) return
+    lastDiff.value = result.diff || ''
+    ElMessage.success(result.masked_secrets_preserved ? '文件已保存，脱敏密钥已保留原值' : '文件已保存')
+  } catch (err: any) {
+    ElMessage.error(errMsg(err, '保存文件失败'))
+  } finally {
+    savingFile.value = false
+  }
 }
 
 async function promptCreateFile() {
@@ -322,7 +346,21 @@ function onContextMenu(event: MouseEvent, file: MccFileEntry | null) {
   contextMenuVisible.value = true
 }
 
-watch(() => props.instanceId, () => { if (props.instanceId) refreshFiles() })
+watch(() => props.instanceId, (id, oldId) => {
+  if (!id || id === oldId) return
+  // 切换实例必须清空编辑态与路径：否则保存会用新实例 ID + 旧实例文件路径/内容覆盖新实例文件
+  editingFile.value = null
+  editorContent.value = ''
+  selectedFilePath.value = ''
+  lastDiff.value = ''
+  treeData.value = []
+  currentPath.value = ''
+  navigatingPath.value = ''
+  permissionDenied.value = false
+  contextMenuVisible.value = false
+  contextFile.value = null
+  void refreshFiles()
+})
 onMounted(() => refreshFiles())
 </script>
 

@@ -1170,6 +1170,11 @@ class PrinterEngine {
       if (this.opts.referenceAware && !this._placementReady(cand.target)) continue;
       chunk.push(cand);
     }
+    // 浮空相邻目标会互相依赖（六邻域全是 pending 目标）导致整批为空、最终停滞失败；
+    // 若所有候选都被 referenceAware 拦住，强制放行第一个候选打破依赖环（由 placeInAir/垫块兜底）。
+    if (chunk.length === 0 && ordered.length && this.state === 'running' && !this._stopRequested) {
+      chunk.push(ordered[0]);
+    }
     let placed = 0;
     const recs = [];
     // 高速档：本批先对区域中心 force look 一次（instant），使服务器收到合理朝向；随后本批非朝向类方块用

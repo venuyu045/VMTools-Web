@@ -204,7 +204,8 @@ class RustAfkProcessManager(MineflayerProcessManager):
                 cmd += ["--auth-server-url", auth_server_url]
 
             # 密码仅经环境变量 MC_PASSWORD 传入，绝不进入 argv
-            env = os.environ.copy()
+            from vmtools_next.core.mcc_security import sanitized_child_env
+            env = sanitized_child_env()
             env["VMT_INSTANCE_ID"] = instance.instance_id
             if plain_password:
                 env["MC_PASSWORD"] = plain_password

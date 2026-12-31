@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from fastapi import HTTPException
@@ -24,6 +25,8 @@ from sqlalchemy.orm import Session
 
 from vmtools_next.data.models.coop_room import CoopRoomMemberModel, CoopRoomModel
 from vmtools_next.data.models.fashion import FashionIdentityModel
+
+logger = logging.getLogger("vmtools.coop_room_access")
 
 ACCOUNT_NOT_LINKED_MESSAGE = "该 Minecraft 身份尚未绑定网站账号，请先在网站中完成绑定"
 NOT_ROOM_MEMBER_MESSAGE = "你不是该合作房间的成员，无法访问"
@@ -74,17 +77,29 @@ def ensure_coop_room_access(db: Optional[Session], room_id: str, mc_uuid: str) -
     """
     if db is None or not hasattr(db, "scalars"):
         return
+    # 与 ping_relay.normalize_room_id 对齐：房间落库为小写 hex；不归一化会让
+    # 大写/带空白的 room_id 查不到密码房记录而被当作“旧公开房”绕过成员校验。
+    room_id = str(room_id or "").strip().lower()
     try:
         room = db.scalars(
             select(CoopRoomModel.id).where(CoopRoomModel.id == room_id)
         ).first()
-    except Exception:
-        # 兼容旧库不存在 coop_rooms 表（测试 / 未初始化）的场景：按旧公开房处理
+    except Exception as exc:
+        # 仅兼容“旧库还没有 coop_rooms 表”的场景；其它数据库异常必须 fail-closed，
+        # 不能把 database is locked / 连接中断当作旧公开房放行。
         try:
             db.rollback()
         except Exception:
             pass
-        return
+        msg = str(exc).lower()
+        name = type(exc).__name__.lower()
+        logger.warning("coop room access db check failed: %s: %s", type(exc).__name__, exc)
+        if ("no such table" in msg or "undefinedtable" in name
+                or "42p01" in msg or ("coop_rooms" in msg and "exist" in msg)):
+            return
+        raise access_error(
+            "access_check_failed", "合作房间访问校验暂时不可用，请稍后重试", 503
+        ) from exc
     if room is None:
         return
     user_id = get_bound_user_id(db, mc_uuid)

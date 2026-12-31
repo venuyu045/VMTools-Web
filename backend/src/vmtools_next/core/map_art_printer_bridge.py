@@ -3019,6 +3019,14 @@ class MapArtSweeperCoordinator:
                 continue
             merged[k] = v
         self._supply_config = merged
+        # 任务级 place_in_air 热更新：同步到引擎配置，避免严格服务器持续拒绝放置
+        if "place_in_air" in self._supply_config:
+            try:
+                engine_cfg = getattr(self, "_strip_engine_config", None)
+                if isinstance(engine_cfg, dict):
+                    engine_cfg["placeInAir"] = bool(self._supply_config.get("place_in_air"))
+            except Exception:
+                pass
         if self._runtime is not None:
             try:
                 self._runtime._supply_cfg = dict(merged)

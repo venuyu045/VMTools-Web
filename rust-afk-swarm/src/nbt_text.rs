@@ -11,6 +11,7 @@ use crate::varint::decode_utf8_or_cesu8;
 
 const MAX_NBT_DEPTH: usize = 24;
 const MAX_NBT_LIST_KEEP: usize = 256;
+const MAX_NBT_COMPOUND_FIELDS: usize = 1024;
 
 #[derive(Debug, Clone)]
 enum NbtVal {
@@ -115,6 +116,7 @@ fn read_payload(tag: u8, buf: &[u8], cursor: &mut usize, depth: usize) -> io::Re
         }
         10 => { // Compound
             let mut fields = Vec::new();
+            let mut field_count: usize = 0;
             loop {
                 if *cursor >= buf.len() {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "NBT compound EOF"));
@@ -123,6 +125,10 @@ fn read_payload(tag: u8, buf: &[u8], cursor: &mut usize, depth: usize) -> io::Re
                 *cursor += 1;
                 if t == 0 {
                     break;
+                }
+                field_count += 1;
+                if field_count > MAX_NBT_COMPOUND_FIELDS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "NBT compound too many fields"));
                 }
                 let name = read_nbt_string(buf, cursor)?;
                 let val = read_payload(t, buf, cursor, depth + 1)?;
@@ -372,7 +378,7 @@ impl NbtTag {
             NbtTag::List(items) => Value::Array(items.iter().take(256).map(|x| x.to_json_depth(depth + 1)).collect()),
             NbtTag::Compound(fields) => {
                 let mut m = Map::new();
-                for (k, v) in fields {
+                for (k, v) in fields.iter().take(256) {
                     m.insert(k.clone(), v.to_json_depth(depth + 1));
                 }
                 Value::Object(m)
@@ -385,6 +391,7 @@ impl NbtTag {
 
 const MAX_FULL_NBT_DEPTH: usize = 32;
 const MAX_FULL_NBT_LIST: usize = 4096;
+const MAX_FULL_NBT_COMPOUND_FIELDS: usize = 1024;
 const MAX_FULL_NBT_ARRAY_BYTES: usize = 4 * 1024 * 1024;
 
 fn read_nbt_i64(buf: &[u8], cursor: &mut usize) -> io::Result<i64> {
@@ -484,6 +491,7 @@ fn read_full_tag_payload(tag: u8, buf: &[u8], cursor: &mut usize, depth: usize) 
         }
         10 => {
             let mut fields = Vec::new();
+            let mut field_count: usize = 0;
             loop {
                 if *cursor >= buf.len() {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "NBT compound EOF"));
@@ -492,6 +500,10 @@ fn read_full_tag_payload(tag: u8, buf: &[u8], cursor: &mut usize, depth: usize) 
                 *cursor += 1;
                 if t == 0 {
                     break;
+                }
+                field_count += 1;
+                if field_count > MAX_FULL_NBT_COMPOUND_FIELDS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "NBT compound too many fields"));
                 }
                 let name = read_nbt_string(buf, cursor)?;
                 let val = read_full_tag_payload(t, buf, cursor, depth + 1)?;

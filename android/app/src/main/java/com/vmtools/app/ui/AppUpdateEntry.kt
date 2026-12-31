@@ -126,7 +126,12 @@ fun AppUpdateEntry(
                         status = "正在下载安装包…"
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
-                                AppUpdater.downloadApk(context, current, session.token)
+                                AppUpdater.downloadApk(
+                                    context,
+                                    current,
+                                    session.token,
+                                    baseUrl = session.baseUrl,
+                                )
                             }
                             downloading = false
                             when (result) {

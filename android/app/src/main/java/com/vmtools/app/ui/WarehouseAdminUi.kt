@@ -295,7 +295,7 @@ private fun WarehouseGroupEditDialog(
                     modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(4.dp))
                 OutlinedTextField(sortOrder, { sortOrder = it }, label = { Text("排序（数字，越小越前）") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), colors = vmTextFieldColors(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text), colors = vmTextFieldColors(),
                     modifier = Modifier.fillMaxWidth())
                 if (!message.isNullOrBlank()) { Spacer(Modifier.height(4.dp)); VmNoticeBanner(message ?: "", NoticeTone.Danger) }
             }
@@ -305,7 +305,9 @@ private fun WarehouseGroupEditDialog(
                 if (busy) return@TextButton
                 val n = name.trim()
                 if (n.isEmpty()) { message = "请填写分组名称"; return@TextButton }
-                val so = sortOrder.toIntOrNull() ?: 0
+                val sortRaw = sortOrder.trim()
+                val so = if (sortRaw.isEmpty()) 0 else sortRaw.toIntOrNull()
+                if (so == null) { message = "排序必须是整数"; return@TextButton }
                 busy = true
                 scope.launch {
                     val r = withContext(Dispatchers.IO) {
@@ -492,10 +494,18 @@ private fun WarehouseZoneEditDialog(
 private fun IntField(value: String, onChange: (String) -> Unit, label: String, modifier: Modifier = Modifier) {
     OutlinedTextField(
         value = value,
-        onValueChange = { onChange(it) },
+        // 坐标大量为负数：使用文本键盘并允许首位负号，避免 Number 键盘缺少负号导致无法输入
+        onValueChange = { raw ->
+            val filtered = buildString {
+                raw.forEachIndexed { index, ch ->
+                    if (ch.isDigit() || (ch == '-' && index == 0)) append(ch)
+                }
+            }
+            onChange(filtered)
+        },
         label = { Text(label, fontSize = 10.sp) },
         singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
         colors = vmTextFieldColors(),
         modifier = modifier,
     )

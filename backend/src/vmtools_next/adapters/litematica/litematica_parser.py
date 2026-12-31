@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import io
 import logging
 import math
 import os
@@ -29,6 +30,14 @@ from vmtools_next.core.dataclasses import (
 )
 
 logger = logging.getLogger("vmtools.litematica")
+
+# 防止恶意/异常 .litematic 通过超大 Region 体积或 gzip 炸弹耗尽内存/CPU。
+# 默认值可按业务通过环境变量调整；上限只影响异常巨大的投影，常见建筑投影远小于此。
+MAX_REGION_VOLUME = int(os.getenv("VMT_LITEMATICA_MAX_REGION_VOLUME", str(8_000_000)))
+MAX_TOTAL_VOLUME = int(os.getenv("VMT_LITEMATICA_MAX_TOTAL_VOLUME", str(30_000_000)))
+MAX_DECOMPRESSED_BYTES = int(
+    os.getenv("VMT_LITEMATICA_MAX_DECOMPRESSED_BYTES", str(128 * 1024 * 1024))
+)
 
 # Block → Item mapping (common blocks, extensible)
 BLOCK_TO_ITEM = {
@@ -1755,6 +1764,10 @@ def _palette_names(palette) -> list[str]:
 def _decode_region_states(region_name: str, block_states_raw,
                            palette_names: list[str], expected_volume: int) -> list[int]:
     """解码单个 region 的位流（含 nbtlib Long → int 双保险 + 长度校验）。"""
+    if expected_volume <= 0 or expected_volume > MAX_REGION_VOLUME:
+        raise ValueError(
+            f"region {region_name} 体积非法或过大: {expected_volume}（上限 {MAX_REGION_VOLUME}）"
+        )
     palette_bits = max(2, math.ceil(math.log2(max(len(palette_names), 1))))
     # ⚠️ 2026-08-18 双保险：先显式转 int 再传解码器——实测 nbtlib LongArray
     # 在解码函数内部 `[int(x) for x in raw_data]` 转换后结果仍异常（全 0，
@@ -1795,8 +1808,20 @@ def _build_parsed_from_regions(regions, parsed: ParsedProjection) -> ParsedProje
     parsed.region_offsets = {}
 
     geoms: list[tuple[str, object, tuple[int, int, int], tuple[int, int, int]]] = []
+    total_volume = 0
     for region_name, region_data in (regions or {}).items():
         size, position = _region_geometry(region_data)
+        sx, sy, sz = (int(size[0]), int(size[1]), int(size[2]))
+        if sx <= 0 or sy <= 0 or sz <= 0:
+            raise ValueError(f"region {region_name} 尺寸非法: {(sx, sy, sz)}")
+        volume = sx * sy * sz
+        if volume > MAX_REGION_VOLUME:
+            raise ValueError(
+                f"region {region_name} 体积过大: {volume}（上限 {MAX_REGION_VOLUME}）"
+            )
+        total_volume += volume
+        if total_volume > MAX_TOTAL_VOLUME:
+            raise ValueError(f"投影总体积过大: 超过上限 {MAX_TOTAL_VOLUME}")
         geoms.append((str(region_name), region_data, size, position))
 
     if geoms:
@@ -1915,9 +1940,14 @@ class LitematicaParser:
         """Synchronous parse body (runs in worker thread via to_thread)."""
         parsed = ParsedProjection()
 
-        # Read NBT
+        # Read NBT（限制解压后字节数，防 gzip 炸弹；超出上限直接拒绝解析）
         with gzip.open(file_path, "rb") as f:
-            nbt_data = nbtlib.File.parse(f)
+            raw = f.read(MAX_DECOMPRESSED_BYTES + 1)
+        if len(raw) > MAX_DECOMPRESSED_BYTES:
+            raise ValueError(
+                f"投影解压后体积超过上限 {MAX_DECOMPRESSED_BYTES} 字节，已拒绝解析"
+            )
+        nbt_data = nbtlib.File.parse(io.BytesIO(raw))
 
         # Metadata
         metadata = nbt_data.get("Metadata", {})
@@ -2038,6 +2068,8 @@ def _decode_block_states(raw_data, bits_per_entry: int, expected_count: int) -> 
     结果异常（解码全 0 / 错乱，转 int 后正常：474538 块解出 47 万非 air）——
     入口统一转成 int 列表，确保位运算在原生 int 上进行。
     """
+    if expected_count < 0 or expected_count > MAX_REGION_VOLUME:
+        raise ValueError(f"方块数量过大: {expected_count}（上限 {MAX_REGION_VOLUME}）")
     if not raw_data:
         return [0] * expected_count
     if bits_per_entry <= 0:

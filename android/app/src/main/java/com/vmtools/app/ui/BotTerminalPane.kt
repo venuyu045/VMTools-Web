@@ -462,7 +462,14 @@ private fun BotTerminalPaneBody(
                     )
                     DropdownMenuItem(
                         text = { Text("重载历史日志") },
-                        onClick = { showMoreMenu = false; reloadKey += 1 },
+                        onClick = {
+                            showMoreMenu = false
+                            // 清空本地游标强制下一次 effect 走全量拉取（仅自增 reloadKey 会被 incremental 复用旧 lastSeq）
+                            lines = emptyList()
+                            localEchoes = emptyList()
+                            lastSeq = 0
+                            reloadKey += 1
+                        },
                     )
                     DropdownMenuItem(
                         text = { Text("导出终端日志") },
@@ -884,16 +891,25 @@ private fun consumeLocalEchoes(echoes: List<LocalEcho>, incoming: List<TerminalL
 
 private fun historyKey(instanceId: String): String = "h_$instanceId"
 
+/** 服务器登录/注册/改密类命令可能携带明文口令，禁止落盘到 SharedPreferences。 */
+private val SENSITIVE_COMMAND_RE = Regex(
+    "^/(?:login|l|register|reg|changepassword|changepass|password|email|setemail|2fa|auth|verify)(?:\\s|$)",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun isSensitiveCommand(cmd: String): Boolean = SENSITIVE_COMMAND_RE.containsMatchIn(cmd.trim())
+
 private fun loadCommandHistory(context: Context, instanceId: String): List<String> {
     val raw = context.getSharedPreferences(TERMINAL_HISTORY_PREFS, Context.MODE_PRIVATE)
         .getString(historyKey(instanceId), "") ?: ""
     if (raw.isBlank()) return emptyList()
-    return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.take(50)
+    return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() && !isSensitiveCommand(it) }.take(50)
 }
 
 private fun saveCommandHistory(context: Context, instanceId: String, commands: List<String>) {
+    val safe = commands.map { it.trim() }.filter { it.isNotEmpty() && !isSensitiveCommand(it) }.take(50)
     context.getSharedPreferences(TERMINAL_HISTORY_PREFS, Context.MODE_PRIVATE).edit()
-        .putString(historyKey(instanceId), commands.take(50).joinToString("\n"))
+        .putString(historyKey(instanceId), safe.joinToString("\n"))
         .apply()
 }
 

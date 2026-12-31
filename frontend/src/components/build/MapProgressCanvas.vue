@@ -1047,20 +1047,25 @@ async function pollProgress(force = false) {
   if (!force && (isTerminal() || (sockConnected() && liveBots.value.length > 0))) return
   try {
     const { data } = await mapArtApi.getProgress(props.taskId)
-    if (typeof data.version === 'number') version = Math.max(version, data.version)
+    // ⚠️ /progress 快照不含增量坐标：不得据此前移增量游标 version，
+    // 否则 REST 回退模式会把未消费的 delta 永久跳过（新放置方块不再显示）。
     if (typeof data.placed === 'number') placedCount.value = data.placed
     if (typeof data.total === 'number') totalCount.value = data.total
     // 扫描带 + 每 bot 的 band 兜底（去重，同一矩形只画一次）
-    liveBands.value = collectBandRects(data)
-    // Bot 标记
-    liveBots.value = (data.bots || [])
-      .filter((pb) => Number.isFinite(pb.x) && Number.isFinite(pb.z))
-      .map((pb) => ({
+    if (Array.isArray(data.bands) || (data.bots || []).some((pb: any) => Array.isArray(pb?.band))) {
+      liveBands.value = collectBandRects(data)
+    }
+    // Bot 标记（仅当快照确实带坐标时替换，防无坐标/空数组清空叠加层）
+    const withPos = (data.bots || [])
+      .filter((pb: any) => Number.isFinite(Number(pb.x)) && Number.isFinite(Number(pb.z)))
+    if (withPos.length) {
+      liveBots.value = withPos.map((pb: any) => ({
         x: Number(pb.x),
         z: Number(pb.z),
         color: stableColor(pb.bot_id),
         label: pb.bot_id,
       }))
+    }
     redraw()
   } catch {
     // B 未落地：用视图侧 bots（props）兜底叠加位置
@@ -1099,7 +1104,7 @@ function onDelta(data: any) {
 }
 function onProgress(data: any) {
   if (!data || (data.task_id && data.task_id !== props.taskId)) return
-  if (typeof data.version === 'number') version = Math.max(version, data.version)
+  // build_progress 只同步计数，不能当作增量已消费（version 由 delta/blocks/placed 推进）
   // 2026-12-20：socket 的 build_progress 用 placed_blocks/total_blocks 字段；
   // 之前 onProgress 完全没更新 placedCount → 进入 socket 通道后预览头一直停在首帧计数。
   if (typeof data.placed_blocks === 'number') placedCount.value = data.placed_blocks
@@ -1107,11 +1112,17 @@ function onProgress(data: any) {
   if (typeof data.total_blocks === 'number') totalCount.value = data.total_blocks
   else if (typeof data.total === 'number') totalCount.value = data.total
   if (Array.isArray(data.bots)) {
-    liveBots.value = data.bots
-      .filter((pb: any) => Number.isFinite(pb.x) && Number.isFinite(pb.z))
-      .map((pb: any) => ({ x: Number(pb.x), z: Number(pb.z), color: stableColor(pb.bot_id), label: pb.bot_id }))
+    const withPos = data.bots
+      .filter((pb: any) => Number.isFinite(Number(pb.x)) && Number.isFinite(Number(pb.z)))
+    // 仅当载荷带真实坐标时替换，否则保留 /progress 或 props 的标记，避免周期闪烁
+    if (withPos.length) {
+      liveBots.value = withPos
+        .map((pb: any) => ({ x: Number(pb.x), z: Number(pb.z), color: stableColor(pb.bot_id), label: pb.bot_id }))
+    }
   }
-  liveBands.value = collectBandRects(data)
+  if (Array.isArray(data.bands) || (data.bots || []).some((pb: any) => Array.isArray(pb?.band))) {
+    liveBands.value = collectBandRects(data)
+  }
   redraw()
 }
 

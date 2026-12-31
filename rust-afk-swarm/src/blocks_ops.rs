@@ -223,7 +223,8 @@ pub fn resolve_place_plan(
             cursor_x: 0.5 + fx as f32 * 0.5,
             cursor_y: 0.5 + fy as f32 * 0.5,
             cursor_z: 0.5 + fz as f32 * 0.5,
-            force_look_ignore: true,
+            // 有显式 look_yaw 时必须允许上层发送 PLAY_LOOK（否则楼梯/活板门朝向永远不转）
+            force_look_ignore: req.force_look_ignore || req.look_yaw.is_none(),
             look_yaw: req.look_yaw,
             look_pitch: req.look_pitch,
             place_in_air: true,
@@ -280,9 +281,9 @@ pub fn resolve_place_plan(
     let default_cz = 0.5 + fz as f32 * 0.5;
 
     let final_cx = v3_cx.unwrap_or(default_cx);
-    // 关键：启用 V3 或显式指定 look_yaw 时必须强制 force_look_ignore=true，
-    // 防止转头望向 28.5 格外的假坐标或覆盖预计算的 facing yaw。
-    let force_look_ignore = req.force_look_ignore || v3_cx.is_some() || req.look_yaw.is_some();
+    // force_look_ignore 语义 = 禁止自动 lookAt；显式 look_yaw 需要先转头，
+    // 因此仅在 V3 未指定 look_yaw 时由 V3 抑制自动转头（原实现把 look_yaw 自身也吞掉）。
+    let force_look_ignore = req.force_look_ignore || (v3_cx.is_some() && req.look_yaw.is_none());
 
     Ok(PlacePlan {
         ref_x,

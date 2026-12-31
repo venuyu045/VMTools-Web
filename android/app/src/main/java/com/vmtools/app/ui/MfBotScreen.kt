@@ -130,7 +130,7 @@ fun MfBotScreen(
     var createForm by remember(subTab) { mutableStateOf(BotCreateForm()) }
     var createErr by remember(subTab) { mutableStateOf<String?>(null) }
     var creating by remember(subTab) { mutableStateOf(false) }
-    var triedOtherEngine by remember(pendingBotLookup) { mutableStateOf(false) }
+    var lookupTabsTried by remember(pendingBotLookup) { mutableStateOf<Set<Int>>(emptySet()) }
     var profiles by remember { mutableStateOf<List<BotAccountProfile>>(emptyList()) }
     var profilesLoading by remember { mutableStateOf(false) }
     var profilesErr by remember { mutableStateOf<String?>(null) }
@@ -196,6 +196,11 @@ fun MfBotScreen(
     ) { reload += 1 }
 
     // 列表加载成功后自动匹配来自主页/地图画的 Bot 跳转请求；当前引擎未命中时自动切另一引擎再找一次
+    fun engineTabOf(engine: String): Int = when (engine.trim().lowercase()) {
+        "mineflayer", "mf" -> 0
+        "rust_afk", "rust" -> 2
+        else -> 1
+    }
     LaunchedEffect(state, pendingBotLookup, subTab) {
         val lookup = pendingBotLookup ?: return@LaunchedEffect
         val loaded = (state as? UiState.Success)?.data?.items ?: return@LaunchedEffect
@@ -208,15 +213,26 @@ fun MfBotScreen(
                 it.mcUsername.equals(key, true)
         }
         if (target != null) {
+            // 记下目标真实引擎页签，供运行中页签(subTab=3)进入详情时选择正确接口
+            detailEngineSubTab = engineTabOf(target.botEngine)
+            lookupTabsTried = emptySet()
             onConsumeBotLookup()
             onOpenDetail(target.instanceId, lookup.second)
-        } else if (!triedOtherEngine) {
-            triedOtherEngine = true
-            onSubTabChange(if (subTab == 0) 1 else 0)
         } else {
-            onConsumeBotLookup()
-            query = lookup.first
-            showToast("在 MF / MCC 中均未找到匹配实例「${lookup.first}」", NoticeTone.Warning)
+            val triedNow = if (subTab in 0..2) lookupTabsTried + subTab else lookupTabsTried
+            lookupTabsTried = triedNow
+            // 依次尝试 MF(0) / MCC(1) / Rust(2) 三个引擎页签，避免旧逻辑只轮询 MF/MCC 漏掉 Rust
+            val nextTab = listOf(0, 1, 2).firstOrNull { it !in triedNow && it != subTab }
+                ?: listOf(0, 1, 2).firstOrNull { it !in triedNow }
+            if (nextTab != null) {
+                lookupTabsTried = triedNow + nextTab
+                onSubTabChange(nextTab)
+            } else {
+                lookupTabsTried = emptySet()
+                onConsumeBotLookup()
+                query = lookup.first
+                showToast("在 MF / MCC / Rust 中均未找到匹配实例「${lookup.first}」", NoticeTone.Warning)
+            }
         }
     }
 
@@ -260,6 +276,8 @@ fun MfBotScreen(
                     }
                 }
             }
+        } else {
+            showToast("请等待当前操作完成", NoticeTone.Warning)
         }
     }
 
@@ -794,7 +812,7 @@ private fun MfBotSuccess(
                 onRequestRestart = { onRequestRestart(item) },
                 onToggleAuto = { v -> onToggleAuto(item, v) },
                 onRequestDelete = { onRequestDelete(item) },
-                busy = actionBusyId == item.instanceId,
+                busy = actionBusyId != null,
                 onOpenTask = onOpenTask,
             )
         }
@@ -834,10 +852,15 @@ private fun BotCard(
     var menuOpen by remember(item.instanceId) { mutableStateOf(false) }
 
     val isError = item.looksError()
-    val isRunning = item.status.equals("running", ignoreCase = true)
+    val statusLower = item.status.trim().lowercase()
+    val isStarting = statusLower == "starting"
+    val isStopping = statusLower == "stopping"
+    val isRunning = statusLower == "running" || isStarting
     val (statusText, statusFg, statusBg) = when {
         item.online -> Triple("在线", VmColors.Success, VmColors.SuccessBg)
         isError -> Triple("异常", VmColors.Danger, VmColors.DangerBg)
+        isStarting -> Triple("启动中", VmColors.Warning, VmColors.WarningBg)
+        isStopping -> Triple("停止中", VmColors.Muted, VmColors.Track)
         isRunning -> Triple("运行中", VmColors.Warning, VmColors.WarningBg)
         else -> Triple("离线", VmColors.Muted, VmColors.Track)
     }

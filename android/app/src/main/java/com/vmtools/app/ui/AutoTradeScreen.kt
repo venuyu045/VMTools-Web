@@ -200,7 +200,9 @@ fun AutoTradeScreen(
     }
 
     // v0.5.0：接 /api/app/revision 的 auto_trade part，版本变才 reload（退后台自动停）。
-    ContentRevisionEffect(session, part = "auto_trade", onUnauthorized = onUnauthorized) { if (!formDirty) reload += 1 }
+    // 表单保护已在 load 回填处（if (!formDirty) form = ...）；这里不能再用 formDirty 冻结整个页面，
+    // 否则未保存草稿期间运行状态/开关等只读数据全部停止刷新。
+    ContentRevisionEffect(session, part = "auto_trade", onUnauthorized = onUnauthorized) { reload += 1 }
 
     Box(Modifier.fillMaxSize().background(VmColors.Bg).navigationBarsPadding().imePadding()) {
         Column(
@@ -862,24 +864,24 @@ private fun validateAutoTradeForm(f: AutoTradeForm): String? {
         if (t.item.isBlank()) return "第 ${i + 1} 个购买目标的物品 id 不能为空"
         if (t.maxPrice.isNotBlank()) {
             val v = t.maxPrice.trim().toDoubleOrNull()
-            if (v == null || v < 0) return "第 ${i + 1} 个购买目标的 max_price 需为不小于 0 的数字，或留空"
+            if (v == null || !v.isFinite() || v < 0) return "第 ${i + 1} 个购买目标的 max_price 需为不小于 0 的有限数字，或留空"
         }
     }
     val scanRadius = f.scanRadius.trim().toDoubleOrNull()
-    if (scanRadius == null || scanRadius < 0.5 || scanRadius > 8.0) return "scan_radius 需为 0.5–8 之间的数字"
+    if (scanRadius == null || !scanRadius.isFinite() || scanRadius < 0.5 || scanRadius > 8.0) return "scan_radius 需为 0.5–8 之间的数字"
     val scanInterval = f.scanIntervalMs.trim().toIntOrNull()
     if (scanInterval == null || scanInterval < 10 || scanInterval > 5000) return "scan_interval_ms 需为 10–5000 之间的整数"
     val mountRadius = f.mountRadius.trim().toDoubleOrNull()
-    if (mountRadius == null || mountRadius < 0.5 || mountRadius > 8.0) return "mount_radius 需为 0.5–8 之间的数字"
+    if (mountRadius == null || !mountRadius.isFinite() || mountRadius < 0.5 || mountRadius > 8.0) return "mount_radius 需为 0.5–8 之间的数字"
     val cooldown = f.cooldownMs.trim().toIntOrNull()
     if (cooldown == null || cooldown < 0 || cooldown > 60000) return "cooldown_ms 需为 0–60000 之间的整数"
     if (f.countCap.isNotBlank()) {
         val n = f.countCap.trim().toIntOrNull()
-        if (n == null || n < 0) return "count_cap 需为不小于 0 的整数，或留空"
+        if (n == null || n < 1) return "count_cap 需为不小于 1 的整数，或留空"
     }
     if (f.maxPrice.isNotBlank()) {
         val n = f.maxPrice.trim().toDoubleOrNull()
-        if (n == null || n < 0) return "max_price 需为不小于 0 的数字，或留空"
+        if (n == null || !n.isFinite() || n < 0) return "max_price 需为不小于 0 的有限数字，或留空"
     }
     val openTimeout = f.openTimeoutMs.trim().toIntOrNull()
     if (openTimeout == null || openTimeout < 100 || openTimeout > 60000) return "open_timeout_ms 需为 100–60000 之间的整数"

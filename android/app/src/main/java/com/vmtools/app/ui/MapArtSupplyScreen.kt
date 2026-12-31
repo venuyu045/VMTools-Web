@@ -57,6 +57,8 @@ import com.vmtools.app.data.MapArtSupplyTemplate
 import com.vmtools.app.data.MapArtSummary
 import com.vmtools.app.data.Session
 import com.vmtools.app.ui.theme.VmColors
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -305,6 +307,11 @@ fun MapArtSupplyScreen(
     var botSleepRows by remember(taskId) { mutableStateOf<List<BotSleepRow>>(emptyList()) }
     var botSleepLoading by remember(taskId) { mutableStateOf(false) }
     var botSleepBusyId by remember(taskId) { mutableStateOf<String?>(null) }
+    // 记录正在编辑但尚未保存的 Bot 独立床，避免版本刷新覆盖用户输入
+    var botSleepDirtyIds by remember(taskId) { mutableStateOf<Set<String>>(emptySet()) }
+    // 自动刷新节流：map_art 分片含进度版本（任务运行时约 2 秒变化一次），
+    // 补货配置页无需跟随进度重拉，限制为最多每 10 秒一次，且草稿未保存时不刷新。
+    var lastAutoReloadAt by remember(taskId) { mutableStateOf(0L) }
 
     /* ───────────────────────── 数据加载（reload 变更即重拉） ───────────────────────── */
 
@@ -438,14 +445,19 @@ fun MapArtSupplyScreen(
                 val bots = r.data.bots
                 if (bots.isEmpty()) {
                     botSleepRows = emptyList()
+                    botSleepDirtyIds = emptySet()
                     botSleepLoading = false
                 } else {
                     botSleepLoading = true
-                    val rows = ArrayList<BotSleepRow>()
-                    for (b in bots) {
-                        val sr = withContext(Dispatchers.IO) {
-                            MapArtSupplyApi.getBotSleepStatus(session.baseUrl, session.token, b.botId)
+                    // 并行读取每个 Bot 的睡眠状态，避免 Bot 较多时串行 N+1 放大耗时
+                    val results = bots.map { b ->
+                        async(Dispatchers.IO) {
+                            b to MapArtSupplyApi.getBotSleepStatus(session.baseUrl, session.token, b.botId)
                         }
+                    }.awaitAll()
+                    val rows = ArrayList<BotSleepRow>()
+                    var unauthorizedMessage: String? = null
+                    for ((b, sr) in results) {
                         when (sr) {
                             is ApiResult.Ok -> rows.add(
                                 BotSleepRow(
@@ -460,9 +472,8 @@ fun MapArtSupplyScreen(
                             )
                             is ApiResult.Err -> {
                                 if (sr.code == 401) {
-                                    botSleepLoading = false
-                                    onUnauthorized("登录已过期，请重新登录")
-                                    return@LaunchedEffect
+                                    unauthorizedMessage = sr.message
+                                    break
                                 }
                                 rows.add(
                                     BotSleepRow(
@@ -475,7 +486,18 @@ fun MapArtSupplyScreen(
                             }
                         }
                     }
-                    botSleepRows = rows
+                    if (unauthorizedMessage != null) {
+                        botSleepLoading = false
+                        onUnauthorized(unauthorizedMessage)
+                        return@LaunchedEffect
+                    }
+                    // 有未保存编辑时保留当前行，仅追加新出现的 Bot 行
+                    if (botSleepDirtyIds.isEmpty()) {
+                        botSleepRows = rows
+                    } else {
+                        val known = botSleepRows.map { it.botId }.toSet()
+                        botSleepRows = botSleepRows + rows.filter { it.botId !in known }
+                    }
                     botSleepLoading = false
                 }
             }
@@ -487,7 +509,14 @@ fun MapArtSupplyScreen(
     }
 
     // 按 map_art 分片监听（避免无关模块变动触发补货页重拉）
-    ContentRevisionEffect(session, part = "map_art") { if (!cfgDirty) reload += 1 }
+    ContentRevisionEffect(session, part = "map_art") {
+        val anyDirty = cfgDirty || boxDirty || foodDirty || foodBoxDirty || sleepDirty || botSleepDirtyIds.isNotEmpty()
+        val now = System.currentTimeMillis()
+        if (!anyDirty && now - lastAutoReloadAt >= 10_000L) {
+            lastAutoReloadAt = now
+            reload += 1
+        }
+    }
 
     /* ───────────────────────── 保存动作 ───────────────────────── */
 
@@ -691,6 +720,7 @@ fun MapArtSupplyScreen(
             botSleepBusyId = null
             when (r) {
                 is ApiResult.Ok -> {
+                    botSleepDirtyIds = botSleepDirtyIds - row.botId
                     showToast("${row.botName.ifBlank { shortId(row.botId) }} 的独立床已保存（优先于默认床）")
                     reload += 1
                 }
@@ -712,6 +742,7 @@ fun MapArtSupplyScreen(
             botSleepBusyId = null
             when (r) {
                 is ApiResult.Ok -> {
+                    botSleepDirtyIds = botSleepDirtyIds - row.botId
                     showToast("${row.botName.ifBlank { shortId(row.botId) }} 的独立床已清除（回退默认床）")
                     botSleepRows = botSleepRows.map {
                         if (it.botId == row.botId) it.copy(sleepPoint = null, x = "0", y = "0", z = "0") else it
@@ -1090,6 +1121,7 @@ fun MapArtSupplyScreen(
                                         row = row,
                                         busy = botSleepBusyId == row.botId,
                                         onChange = { changed ->
+                                            botSleepDirtyIds = botSleepDirtyIds + row.botId
                                             botSleepRows = botSleepRows.map { if (it.botId == row.botId) changed else it }
                                         },
                                         onSave = { doSaveBotSleep(row) },

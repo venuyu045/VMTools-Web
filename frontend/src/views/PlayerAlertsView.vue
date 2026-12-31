@@ -6,10 +6,10 @@
     <!-- 追踪配置 -->
     <el-form inline class="settings-bar">
       <el-form-item label="启用通知">
-        <el-switch v-model="config.enabled" @change="save" />
+        <el-switch v-model="config.enabled" :disabled="!loaded" @change="save" />
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" @click="save">保存设置</el-button>
+        <el-button type="primary" :disabled="!loaded" @click="save">保存设置</el-button>
       </el-form-item>
     </el-form>
 
@@ -28,7 +28,7 @@
         >
           {{ pname }}
         </el-tag>
-        <el-button size="small" type="primary" plain @click="addPlayer(oi)">+ 添加</el-button>
+        <el-button size="small" type="primary" plain :disabled="!loaded" @click="addPlayer(oi)">+ 添加</el-button>
         <span v-if="!owner.track_players.length" class="na">暂未追踪任何玩家</span>
       </div>
     </div>
@@ -73,6 +73,7 @@ const config = reactive<TrackingConfig>({
 const showDialog = ref(false)
 const editingOwnerIndex = ref(0)
 const form = reactive({ name: '' })
+const loaded = ref(false)
 
 onMounted(async () => {
   try {
@@ -80,12 +81,18 @@ onMounted(async () => {
     config.enabled = data.enabled
     config.sentinel_instance = data.sentinel_instance
     config.owners = data.owners || []
+    loaded.value = true
   } catch (e) {
-    ElMessage.error('加载配置失败')
+    loaded.value = false
+    ElMessage.error('加载配置失败，请刷新后重试')
   }
 })
 
 async function save() {
+  if (!loaded.value) {
+    ElMessage.warning('配置尚未加载完成，请稍后重试')
+    return
+  }
   try {
     await client.put('/player-tracking', {
       enabled: config.enabled,

@@ -22,8 +22,10 @@ from vmtools_next.api.schemas.mcc import (
 from vmtools_next.data.models.logistics import MccBotModel
 from vmtools_next.adapters.mcc.mcc_mcp_client import MccMcpClient, MccMcpError
 from vmtools_next.adapters.mineflayer.mineflayer_client import MineflayerError
+from vmtools_next.infra.logging import get_logger
 
 router = APIRouter(prefix="/api/mcc-bots", tags=["mcc-bots"])
+logger = get_logger("mcc.bot")
 
 
 def _pick_connect_port(inst, engine: str, fallback_port):
@@ -63,19 +65,24 @@ def _get_scoped_bot(db: Session, user: UserModel, bot_id: str) -> MccBotModel:
 
 @router.get("", response_model=list[MccBotResponse])
 def list_bots(db: Session = Depends(get_db), user=Depends(get_optional_user)):
-    """List MCC bots visible to the user (same org, site_admin sees all)."""
+    """List MCC bots：登录用户获取完整字段；未登录访客仅返回展示所需字段。
+
+    访客只读总览依赖「在线数量」等基础信息，但 mc_server_host、组织 ID、当前任务 ID、
+    血量/饱食度属于内部数据，未登录时不下发。
+    """
     bots = _scoped_bot_query(db, user).all()
+    authed = user is not None
     return [MccBotResponse(
         bot_id=b.bot_id,
         name=b.name,
         status=b.status,
         mc_username=b.mc_username,
-        mc_server_host=b.mc_server_host,
-        current_task_run_id=b.current_task_run_id,
-        current_build_task_id=b.current_build_task_id,
-        current_health=b.current_health,
-        current_food=b.current_food,
-        organization_id=b.organization_id,
+        mc_server_host=b.mc_server_host if authed else "",
+        current_task_run_id=b.current_task_run_id if authed else None,
+        current_build_task_id=b.current_build_task_id if authed else None,
+        current_health=b.current_health if authed else None,
+        current_food=b.current_food if authed else None,
+        organization_id=b.organization_id if authed else None,
     ) for b in bots]
 
 
@@ -583,18 +590,28 @@ async def _get_mcp_client(bot_id: str, mcp_port: int = 0):
 
     # 2. Try cache（key 带 engine）
     key = (engine, bot_id)
+    now = _time.time()
+    # 顺手清理其它已过期缓存，避免历史 Bot 的连接永久滞留
+    for other_key, (other_ts, other_client) in list(_mcp_conn_cache.items()):
+        if other_key != key and now - other_ts >= _MCP_CACHE_TTL:
+            _mcp_conn_cache.pop(other_key, None)
+            try:
+                await other_client.disconnect()
+            except Exception:
+                pass
     cached = _mcp_conn_cache.get(key)
     if cached:
         ts, client = cached
         if _time.time() - ts < _MCP_CACHE_TTL:
             _mcp_conn_cache[key] = (_time.time(), client)
-            return client, True
+            # 缓存客户端为共享连接：返回 owned=False，路由 finally 不得断开它
+            return client, False
         # Expired — clean up
+        _mcp_conn_cache.pop(key, None)
         try:
             await client.disconnect()
         except Exception:
             pass
-        del _mcp_conn_cache[key]
 
     # 3. Create new connection —— 仅 MCC 支持；MF 必须通过会话池连接
     if engine != "mcc":
@@ -620,9 +637,18 @@ async def _get_mcp_client(bot_id: str, mcp_port: int = 0):
             _Inst.bot_id == bot_id,
             _Inst.deleted_at.is_(None),
         ).first()
-    if inst is not None and inst.mcp_port:
-        port = inst.mcp_port
-    else:
+    token = None
+    host = "127.0.0.1"
+    if inst is not None:
+        if inst.mcp_port:
+            port = inst.mcp_port
+        host = getattr(inst, "mcp_host", None) or "127.0.0.1"
+        try:
+            from vmtools_next.core.mcc_security import reveal_secret
+            token = reveal_secret(getattr(inst, "mcp_auth_token_secret", None))
+        except Exception:
+            token = None
+    if inst is None or not inst.mcp_port:
         cfg = _get_cfg().mcc
         lo, hi = int(cfg.instance_start_port), int(cfg.instance_end_port)
         if not port:
@@ -634,12 +660,13 @@ async def _get_mcp_client(bot_id: str, mcp_port: int = 0):
             )
 
     from vmtools_next.adapters.mcc.mcc_mcp_client import MccMcpClient
-    client = MccMcpClient(host="127.0.0.1", port=port, timeout_read=10)
+    client = MccMcpClient(host=host, port=port, auth_token=token, timeout_read=10)
     ok = await client.connect()
     if not ok:
-        raise HTTPException(503, f"无法连接 MCC MCP port={port}")
+        raise HTTPException(503, f"无法连接 MCC MCP {host}:{port}")
     _mcp_conn_cache[key] = (_time.time(), client)
-    return client, True
+    # 新客户端进入共享缓存：owned=False，避免路由 finally 关闭缓存连接
+    return client, False
 
 
 # ── 玩家窗口槽位 / 物品ID 归一化（MCC 与 mineflayer 共用同一套窗口槽位） ──
@@ -1286,7 +1313,10 @@ async def combat_status(bot_id: str, db: Session = Depends(get_db),
         if isinstance(data, dict) and not data.get("config"):
             saved = _load_combat_config(db, bot_id)
             if saved:
-                data["config"] = saved
+                # 仅恢复参数，不自动启用：enabled=false 让前端开关与“未运行”状态一致
+                restored = dict(saved)
+                restored["enabled"] = False
+                data["config"] = restored
                 data.setdefault("active_mode", None)
         # 主手武器名汉化（durability.name 为 item_id，如 cooked_porkchop）
         try:

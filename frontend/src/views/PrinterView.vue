@@ -109,12 +109,14 @@ const form = reactive({
 
 const status = ref<PrinterStatus | null>(null)
 const starting = ref(false)
+const startedBotIds = ref<string[]>([])
 let timer: number | null = null
 
-const primaryBotId = computed(() => {
+const formBotIds = computed(() => {
   const ids = form.botIds.split(',').map((s) => s.trim()).filter(Boolean)
-  return ids[0] || ''
+  return ids
 })
+const primaryBotId = computed(() => startedBotIds.value[0] || formBotIds.value[0] || '')
 
 const percent = computed(() => {
   const s = status.value
@@ -159,7 +161,10 @@ async function onStart() {
     if (ids.length === 1) payload.bot_id = ids[0]
     else payload.bot_ids = ids
     const { data } = await printerApi.start(payload)
-    if (data?.success) ElMessage.success('已启动打印')
+    if (data?.success) {
+      startedBotIds.value = [...ids]
+      ElMessage.success('已启动打印')
+    }
     else ElMessage.error('启动失败：' + (data?.error || JSON.stringify(data)))
     await refresh()
   } catch (e: any) {
@@ -170,13 +175,31 @@ async function onStart() {
 }
 
 async function onStop() {
-  try { await printerApi.stop(primaryBotId.value || undefined); ElMessage.success('已停止'); await refresh() } catch (e: any) { ElMessage.error('停止失败：' + (e?.message || e)) }
+  const targets = startedBotIds.value.length ? startedBotIds.value : formBotIds.value
+  if (!targets.length) return ElMessage.warning('请填写 Bot 实例 ID')
+  const results = await Promise.allSettled(targets.map((id) => printerApi.stop(id)))
+  const fails = results.filter((r) => r.status === 'rejected').length
+  if (fails) ElMessage.warning(`${fails} 台 bot 停止失败，请检查终端`)
+  else { ElMessage.success('已停止'); startedBotIds.value = [] }
+  await refresh()
 }
 async function onPause() {
-  try { await printerApi.pause(primaryBotId.value || undefined); ElMessage.success('已暂停'); await refresh() } catch (e: any) { ElMessage.error('暂停失败：' + (e?.message || e)) }
+  const targets = startedBotIds.value.length ? startedBotIds.value : formBotIds.value
+  if (!targets.length) return ElMessage.warning('请填写 Bot 实例 ID')
+  const results = await Promise.allSettled(targets.map((id) => printerApi.pause(id)))
+  const fails = results.filter((r) => r.status === 'rejected').length
+  if (fails) ElMessage.warning(`${fails} 台 bot 暂停失败，请检查终端`)
+  else ElMessage.success('已暂停')
+  await refresh()
 }
 async function onResume() {
-  try { await printerApi.resume(primaryBotId.value || undefined); ElMessage.success('已继续'); await refresh() } catch (e: any) { ElMessage.error('继续失败：' + (e?.message || e)) }
+  const targets = startedBotIds.value.length ? startedBotIds.value : formBotIds.value
+  if (!targets.length) return ElMessage.warning('请填写 Bot 实例 ID')
+  const results = await Promise.allSettled(targets.map((id) => printerApi.resume(id)))
+  const fails = results.filter((r) => r.status === 'rejected').length
+  if (fails) ElMessage.warning(`${fails} 台 bot 继续失败，请检查终端`)
+  else ElMessage.success('已继续')
+  await refresh()
 }
 
 // ── Socket.IO 实时进度（优先），轮询仅作兜底 ──

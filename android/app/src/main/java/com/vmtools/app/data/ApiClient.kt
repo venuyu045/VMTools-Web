@@ -120,6 +120,7 @@ object ApiClient {
         path: String,
         body: JSONObject? = null,
         token: String? = null,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): ApiResult<String> {
         var conn: HttpURLConnection? = null
         try {
@@ -127,7 +128,7 @@ object ApiClient {
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMs
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
                 if (token != null) setRequestProperty("Authorization", "Bearer $token")
@@ -177,7 +178,8 @@ object ApiClient {
         path: String,
         body: JSONObject? = null,
         token: String? = null,
-    ): ApiResult<org.json.JSONArray> = when (val r = requestRaw(method, baseUrl, path, body, token)) {
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): ApiResult<org.json.JSONArray> = when (val r = requestRaw(method, baseUrl, path, body, token, readTimeoutMs)) {
         is ApiResult.Err -> r
         is ApiResult.Ok -> try {
             val txt = r.data.trim()
@@ -194,7 +196,8 @@ object ApiClient {
         path: String,
         body: JSONObject? = null,
         token: String? = null,
-    ): ApiResult<JSONObject> = when (val r = requestRaw(method, baseUrl, path, body, token)) {
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): ApiResult<JSONObject> = when (val r = requestRaw(method, baseUrl, path, body, token, readTimeoutMs)) {
         is ApiResult.Err -> r
         is ApiResult.Ok -> try {
             val txt = r.data

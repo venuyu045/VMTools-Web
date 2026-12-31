@@ -34,7 +34,7 @@ pub const TYPE_S2C_ENTITY_NBT_RESPONSE_SIMPLE: i32 = 6;
 pub const TYPE_C2S_UNREGISTER_REPLY: i32 = 7;
 
 /// Gzip 解压上限（8MB），防止异常压缩包撑爆挂机进程内存。
-const MAX_SERVUX_NBT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SERVUX_NBT_BYTES: u64 = 2 * 1024 * 1024;
 /// 潜影盒最大递归展开深度（对齐 config.shulker_recursion_depth = 3）。
 const MAX_SHULKER_DEPTH: usize = 3;
 /// 方块实体结果缓存上限（防长期扫描内存无限增长）。
@@ -327,6 +327,7 @@ impl ServuxState {
 
     pub fn clear_entity_result(&mut self, entity_id: i32) {
         self.entity_results.remove(&entity_id);
+        self.entity_order.retain(|id| *id != entity_id);
     }
 
     pub fn has_entity_result(&self, entity_id: i32) -> bool {
@@ -334,7 +335,11 @@ impl ServuxState {
     }
 
     pub fn take_entity_result(&mut self, entity_id: i32) -> Option<Result<Value, String>> {
-        self.entity_results.remove(&entity_id)
+        let res = self.entity_results.remove(&entity_id);
+        if res.is_some() {
+            self.entity_order.retain(|id| *id != entity_id);
+        }
+        res
     }
 
     fn record_entity_result(&mut self, entity_id: i32, res: Result<Value, String>) {
@@ -353,6 +358,7 @@ impl ServuxState {
 
     pub fn clear_block_result(&mut self, pos: (i32, i32, i32)) {
         self.block_results.remove(&pos);
+        self.block_order.retain(|p| *p != pos);
     }
 
     pub fn has_block_result(&self, pos: (i32, i32, i32)) -> bool {
@@ -360,7 +366,11 @@ impl ServuxState {
     }
 
     pub fn take_block_result(&mut self, pos: (i32, i32, i32)) -> Option<Result<Vec<Value>, String>> {
-        self.block_results.remove(&pos)
+        let res = self.block_results.remove(&pos);
+        if res.is_some() {
+            self.block_order.retain(|p| *p != pos);
+        }
+        res
     }
 
     fn record_block_result(&mut self, pos: (i32, i32, i32), res: Result<Vec<Value>, String>) {
@@ -620,14 +630,14 @@ fn read_varlong(buf: &[u8], cursor: &mut usize) -> Result<i64, &'static str> {
         if *cursor >= buf.len() {
             return Err("unexpected EOF in varlong");
         }
+        if num_read >= 10 {
+            return Err("varlong too long");
+        }
         let byte = buf[*cursor];
         *cursor += 1;
         let val = (byte & 0x7f) as u64;
         result |= val << (7 * num_read);
         num_read += 1;
-        if num_read > 10 {
-            return Err("varlong too long");
-        }
         if (byte & 0x80) == 0 {
             return Ok(result as i64);
         }
@@ -703,7 +713,9 @@ impl EssShim {
         if !self.enabled {
             return None;
         }
-        let body = raw.trim().strip_prefix('/').unwrap_or(raw.trim());
+        let Some(body) = raw.trim().strip_prefix('/') else {
+            return None;
+        };
         if body.is_empty() {
             return None;
         }

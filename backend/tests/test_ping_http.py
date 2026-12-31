@@ -130,6 +130,11 @@ class TestPingHttp(unittest.TestCase):
         self.addCleanup(get_config.cache_clear)
         api.reset_state()
         self.addCleanup(api.reset_state)
+        # 该文件只验证 ping 中继 HTTP 协议；离线测试环境没有 coop_rooms 表，
+        # 合作房成员守卫由 tests/test_coop_rooms.py 单独覆盖 → 此处显式按旧公开房放行。
+        self._legacy_room_patch = mock.patch.object(api, "ensure_coop_room_access", lambda *a, **k: None)
+        self._legacy_room_patch.start()
+        self.addCleanup(self._legacy_room_patch.stop)
 
         self.app = FastAPI()
         self.app.include_router(api.router)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import deque
 from typing import Optional
 
 import httpx
@@ -46,6 +47,9 @@ class QqBotClient:
         self._token_expires_at: float = 0
         self._client: Optional[httpx.AsyncClient] = None
         self._rate_sem = asyncio.Semaphore(50)  # safe margin under 60 QPM
+        # 真实滑动窗口限流（官方限制：全局 60 条/分钟、单群 20 条/分钟；留安全余量）
+        self._send_times: deque[float] = deque()
+        self._group_send_times: dict[str, deque[float]] = {}
         self._ws_task: Optional[asyncio.Task] = None
         self._ws_running = False
         # /mspt 单群冷却时间戳（见 _MSPT_COOLDOWN）
@@ -793,6 +797,23 @@ class QqBotClient:
 
     # ── 发送消息 ────────────────────────────────────────
 
+    def _allow_send(self, group_openid: Optional[str] = None) -> bool:
+        """滑动窗口限流检查：全局 55/60s，单群 18/60s；超限时丢弃并打印告警。"""
+        now = time.monotonic()
+        while self._send_times and now - self._send_times[0] > 60.0:
+            self._send_times.popleft()
+        if len(self._send_times) >= 55:
+            return False
+        if group_openid:
+            q = self._group_send_times.setdefault(group_openid, deque())
+            while q and now - q[0] > 60.0:
+                q.popleft()
+            if len(q) >= 18:
+                return False
+            q.append(now)
+        self._send_times.append(now)
+        return True
+
     async def send_group_message(
         self,
         group_openid: str,
@@ -810,6 +831,9 @@ class QqBotClient:
             markdown: msg_type 为 2 时的 markdown 内容
             mention_openids: 有值时改用 markdown 包一层 <@!openid>，触发真正的 @提醒
         """
+        if not self._allow_send(group_openid):
+            logger.warning("QQ group send rate limit reached, drop message group={}", group_openid)
+            return {}
         await self._ensure_token()
         async with self._rate_sem:
             if mention_openids:
@@ -880,6 +904,9 @@ class QqBotClient:
         msg_type: int = 0,
     ) -> dict:
         """向 QQ 用户发送私聊消息。"""
+        if not self._allow_send(None):
+            logger.warning("QQ private send rate limit reached, drop message user={}", openid)
+            return {}
         await self._ensure_token()
         async with self._rate_sem:
             resp = await self._client.post(

@@ -1,3 +1,4 @@
+# DEPRECATED: 旧部署入口（路径/前端目录已过时）；请使用仓库根 Dockerfile 与 docker-compose.yml。
 # VMTools Next — Dockerfile
 # Multi-stage build: Frontend (Node) → Python app + Nginx
 
@@ -24,7 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy project files
 COPY pyproject.toml README.md ./
 COPY src/ src/
-COPY config/ config/
+# ⚠️ 禁止 COPY 整个 config/（会带入真实 config.yaml 与 .site_admin_password）；
+# 旧 deploy 目录已废弃，生产请使用仓库根 Dockerfile / docker-compose.yml。
+COPY config/config.yaml.example config/
+COPY config/logging.yaml config/
 COPY alembic.ini ./
 COPY alembic/ alembic/
 

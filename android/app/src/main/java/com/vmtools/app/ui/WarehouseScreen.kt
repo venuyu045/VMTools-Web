@@ -258,10 +258,14 @@ private fun WarehouseListPage(
         searching = true
         searchError = null
         searchResult = null
-        val r = withContext(Dispatchers.IO) { WarehouseApi.searchItems(session.baseUrl, session.token, keyword, 50) }
+        val r = try {
+            withContext(Dispatchers.IO) { WarehouseApi.searchItems(session.baseUrl, session.token, keyword, 50) }
+        } finally {
+            // 必须无条件复位，否则关键词在请求期间被修改/清空时提前 return 会让 searching 永久为 true
+            searching = false
+        }
         // 若搜索期间用户已清空关键词或发起了新搜索，丢弃过期响应
         if (query.trim() != keyword || keyword.isBlank()) return@LaunchedEffect
-        searching = false
         when (r) {
             is ApiResult.Ok -> {
                 searchResult = r.data
@@ -299,6 +303,7 @@ private fun WarehouseListPage(
     }
 
     val clearSearch: () -> Unit = {
+        searching = false
         query = ""
         searchResult = null
         searchError = null

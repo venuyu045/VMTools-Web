@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import os
 import pathlib
+import threading
+import types
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, Union, get_args, get_origin
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# 串行化 config.yaml 读写（save_mcc_config 原子替换 + ConfigWatcher 读）
+_CONFIG_SAVE_LOCK = threading.Lock()
 
 
 # ── Section models ──────────────────────────────────────────────────────
@@ -167,6 +172,14 @@ class MineflayerConfig(BaseModel):
     #   False（默认，2026-12-11 契约五.9）= 不自动补猪排、不自动进食（其它材料补货不受影响）。
     # 任务级 food_config 可用同名字段覆盖（前端 SupplyConfigPanel 绑定 foodCfg.auto_food_enabled）。
     map_art_auto_food_enabled: bool = False
+    # 2026-12-31 审查修复：settings.py 读取但 MineflayerConfig 缺失的 7 个键（否则配置被静默忽略）
+    map_art_auto_eat_enabled: bool = False
+    map_art_auto_food_restock_enabled: bool = False
+    map_art_food_restock_cooldown_s: float = 120.0
+    map_art_move_timeout_ms: int = 20000
+    map_art_strip_band_width: int = 8
+    map_art_strip_segment_length: int = 64
+    map_art_whitelist_dimensions: str = "world_the_end"
     # 进食阈值：饱食度/血量低于该值（满 20）时吃副手食物
     map_art_eat_threshold_food: int = 15
     map_art_eat_threshold_health: int = 15
@@ -678,6 +691,37 @@ def _parse_env_value(value: str) -> Any:
         return value
 
 
+def _unwrap_annotation(ann: Any) -> Any:
+    """去掉 Annotated / Optional 包装，返回真实字段类型，用于判断 env 值是否应保留原始字符串。"""
+    if get_origin(ann) is Annotated:
+        args = get_args(ann)
+        if args:
+            ann = args[0]
+    origin = get_origin(ann)
+    if origin is Union or origin is types.UnionType:
+        args = [a for a in get_args(ann) if a is not type(None)]
+        if len(args) == 1:
+            ann = args[0]
+    return ann
+
+
+def _expected_env_field_type(path: list[str]) -> Any:
+    """按嵌套路径解析 AppConfig 字段类型；找不到（未知配置键）返回 None。"""
+    node: Any = AppConfig
+    for part in path:
+        if not (isinstance(node, type) and issubclass(node, BaseModel)):
+            return None
+        field = node.model_fields.get(part)
+        if field is None:
+            return None
+        ann = _unwrap_annotation(field.annotation)
+        if isinstance(ann, type) and issubclass(ann, BaseModel):
+            node = ann
+            continue
+        return ann
+    return None
+
+
 def _apply_env_overrides(config: dict) -> dict:
     """Apply VMT_* env vars after YAML merge so env wins over files."""
     result = dict(config)
@@ -695,7 +739,13 @@ def _apply_env_overrides(config: dict) -> dict:
                 node = {}
                 cursor[part] = node
             cursor = node
-        cursor[path[-1]] = _parse_env_value(raw_value)
+        # 字段本身是字符串时保留原始值：YAML 会把纯数字 secret/app_id 解析成 int、
+        # 把含 " #" 的口令截断为注释，导致 Pydantic v2 字段校验失败或密钥被静默改写。
+        expected = _expected_env_field_type(path)
+        if expected is str:
+            cursor[path[-1]] = raw_value
+        else:
+            cursor[path[-1]] = _parse_env_value(raw_value)
     return result
 
 
@@ -804,7 +854,15 @@ def save_mcc_config(instance_root: str | None = None, binary_path: str | None = 
     new_block = yaml.safe_dump(
         {"mcc": mcc}, allow_unicode=True, default_flow_style=False, sort_keys=False,
     )
-    config_path.write_text(_replace_toplevel_section(text, "mcc", new_block), encoding="utf-8")
+    # 原子写入：避免 ConfigWatcher 在截断瞬间读到半截 YAML 或高并发保存互相覆盖
+    global _CONFIG_SAVE_LOCK
+    with _CONFIG_SAVE_LOCK:
+        tmp_path = config_path.with_name(config_path.name + ".tmp")
+        tmp_path.write_text(
+            _replace_toplevel_section(text, "mcc", new_block),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, config_path)
 
     get_config.cache_clear()
     return get_config()

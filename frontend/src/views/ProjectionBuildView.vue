@@ -74,8 +74,8 @@
             <el-input-number v-model="form.origin_z" :controls="false" placeholder="Z" />
           </div>
         </el-form-item>
-        <el-form-item label="bot_id">
-          <el-input v-model="form.bot_id" placeholder="Mineflayer Bot 实例 ID（可留空）" />
+        <el-form-item label="bot_id" required>
+          <el-input v-model="form.bot_id" placeholder="Mineflayer Bot 实例 ID（必填，启动需要）" />
         </el-form-item>
         <el-form-item label="range">
           <el-input-number v-model="form.range" :min="1" :max="6" />
@@ -188,7 +188,7 @@ function progressStatus(row: ProjectionBuildTask): '' | 'success' | 'warning' | 
 }
 
 function canStart(row: ProjectionBuildTask): boolean {
-  return row.status !== 'running' && row.status !== 'paused'
+  return !!row.bot_id && row.status !== 'running' && row.status !== 'paused'
 }
 
 function canStop(row: ProjectionBuildTask): boolean {
@@ -284,6 +284,10 @@ async function createTask() {
     ElMessage.warning('请填写 .litematic 路径')
     return
   }
+  if (!form.bot_id.trim()) {
+    ElMessage.warning('请填写 bot_id（启动任务需要）')
+    return
+  }
   creating.value = true
   try {
     const payload: ProjectionBuildCreatePayload = {
@@ -298,7 +302,7 @@ async function createTask() {
         verify: true,
       },
     }
-    if (form.bot_id.trim()) payload.bot_id = form.bot_id.trim()
+    payload.bot_id = form.bot_id.trim()
     await projectionBuildApi.createProjectionBuildTask(payload)
     ElMessage.success('任务创建成功')
     showCreate.value = false

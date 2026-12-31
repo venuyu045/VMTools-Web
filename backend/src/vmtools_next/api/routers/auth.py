@@ -115,6 +115,29 @@ def _make_token(user: UserModel) -> str:
     )
 
 
+def _password_bytes_too_long(password: str) -> bool:
+    """bcrypt 5.x 对超过 72 字节口令抛 ValueError（4.x 静默截断），统一提前拦截。"""
+    return len(str(password or "").encode("utf-8")) > 72
+
+
+def _bcrypt_verify(password: str, password_hash: str) -> bool:
+    if _password_bytes_too_long(password):
+        return False
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+def _bcrypt_hash(password: str) -> str:
+    if _password_bytes_too_long(password):
+        raise HTTPException(400, "密码 UTF-8 字节长度不能超过 72")
+    try:
+        return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, "密码格式不合法") from exc
+
+
 @router.get("/viewer-token")
 def get_viewer_token(user=Depends(get_current_user)):
     """签发 viewer 专用短时效 JWT（aud=viewer，10 分钟）。
@@ -125,13 +148,15 @@ def get_viewer_token(user=Depends(get_current_user)):
     socket.io 连接自动携带 cookie，未登录用户无法打开预览/连接世界数据流。
     """
     config = get_config()
+    from vmtools_next.core.mcc_security import derive_viewer_secret
+    # viewer 专用派生密钥：与主登录 JWT 密钥隔离，bot 子进程无法据此伪造管理员 Token
     token = jwt.encode(
         {
             "sub": user.id,
             "aud": "viewer",
             "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
         },
-        config.server.secret_key,
+        derive_viewer_secret(),
         algorithm=config.server.jwt_algorithm,
     )
     return {"token": token, "expires_in": 600}
@@ -148,7 +173,7 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
     if not user:
         raise HTTPException(401, "Invalid credentials")
 
-    if not bcrypt.checkpw(data.password.encode("utf-8"), user.password_hash.encode("utf-8")):
+    if not _bcrypt_verify(data.password, user.password_hash):
         raise HTTPException(401, "Invalid credentials")
 
     if user.status != "approved":
@@ -199,7 +224,7 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
             raise HTTPException(400, "所选组织不存在")
 
     # 3) 创建账号：approved + user（game_id 存 strip 后的规范值）
-    password_hash = bcrypt.hashpw(data.password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    password_hash = _bcrypt_hash(data.password)
     user = UserModel(
         id=str(uuid.uuid4()),
         game_id=gid,
@@ -315,7 +340,7 @@ def qq_bind(data: QqBindRequest, request: Request, db: Session = Depends(get_db)
     openid = qq_info["openid"]
 
     user = db.query(UserModel).filter(UserModel.game_id == data.game_id).first()
-    if not user or not bcrypt.checkpw(data.password.encode("utf-8"), user.password_hash.encode("utf-8")):
+    if not user or not _bcrypt_verify(data.password, user.password_hash):
         raise HTTPException(401, "Invalid credentials")
     if user.status != "approved":
         raise HTTPException(403, "User not approved")
@@ -362,14 +387,12 @@ def change_password(
     if not data.old_password or not data.new_password:
         raise HTTPException(400, "旧密码与新密码不能为空")
 
-    if not bcrypt.checkpw(data.old_password.encode("utf-8"), user.password_hash.encode("utf-8")):
+    if not _bcrypt_verify(data.old_password, user.password_hash):
         raise HTTPException(401, "旧密码不正确")
 
     if len(data.new_password) < 6:
         raise HTTPException(400, "新密码长度不能少于 6 位")
 
-    user.password_hash = bcrypt.hashpw(
-        data.new_password.encode("utf-8"), bcrypt.gensalt()
-    ).decode("utf-8")
+    user.password_hash = _bcrypt_hash(data.new_password)
     db.commit()
     return {"status": "ok", "message": "密码修改成功"}

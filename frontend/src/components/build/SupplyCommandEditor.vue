@@ -12,7 +12,7 @@
       <el-button size="small" @click="addRow">+ 添加颜色</el-button>
       <el-button size="small" :loading="syncing" :disabled="!rows.length" @click="syncFromWarehouse">从全局仓库同步</el-button>
       <el-button size="small" :loading="validating" :disabled="!rows.length" @click="doValidate">一键校验</el-button>
-      <el-button size="small" type="primary" :loading="saving" @click="doSave">保存映射</el-button>
+      <el-button size="small" type="primary" :loading="saving" :disabled="!loaded || loading" @click="doSave">保存映射</el-button>
     </div>
 
     <div v-if="loading" class="sce-empty">加载中…</div>
@@ -102,6 +102,7 @@ interface Row {
 }
 
 const loading = ref(false)
+const loaded = ref(false)
 const saving = ref(false)
 const validating = ref(false)
 const syncing = ref(false)
@@ -176,6 +177,7 @@ function buildRows(colors: SupplyColorMapping[], itemCommands: Record<string, st
 
 async function load() {
   loading.value = true
+  loaded.value = false
   try {
     const { data } = await mapArtApi.getSupplyConfig(props.taskId)
     const itemCommands = data.item_commands || {}
@@ -188,9 +190,11 @@ async function load() {
       return_fixed: data.return_fixed || '',
     }
     rows.value = buildRows(data.colors || [], itemCommands, legacyHomes)
+    loaded.value = true
   } catch (e) {
-    // 端点未就绪 / 任务无配置：留空，允许手动添加（不打断页面）
-    rows.value = []
+    // 加载失败时禁止保存，避免把空映射覆盖到任务配置；仍允许手动添加行
+    loaded.value = false
+    ElMessage.error(errMsg(e, '加载任务补货指令失败'))
   } finally {
     loading.value = false
   }

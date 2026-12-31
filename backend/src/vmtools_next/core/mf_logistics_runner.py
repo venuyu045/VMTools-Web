@@ -150,7 +150,11 @@ class MfLogisticsRunner:
     async def _complete(self, status: str, message: str = "") -> None:
         """任务结束（completed/failed/cancelled）：落库终态 + socket 广播。"""
         self._running = False
-        self._current_state = "COMPLETED" if status == "completed" else self._current_state
+        self._current_state = {
+            "completed": "COMPLETED",
+            "failed": "FAILED",
+            "cancelled": "CANCELLED",
+        }.get(status, self._current_state)
         try:
             from vmtools_next.data.db import get_session_factory, sio
             Session = get_session_factory()
@@ -188,14 +192,20 @@ class MfLogisticsRunner:
 
                 ok = await self._run_single_trip()
                 if not ok:
-                    break  # 失败已在内部标记
+                    # 失败路径已在 _run_single_trip 内调用 _complete("failed")；
+                    # 因停止标志提前返回则补记 cancelled；无论如何不再进入 completed 收尾。
+                    if self._stopped:
+                        await self._complete("cancelled", "已停止")
+                    elif self._current_state not in ("FAILED", "CANCELLED"):
+                        await self._complete("failed", self._error_message or "执行失败")
+                    return
                 self._loop_count += 1
                 if self._loop_mode == "loop" and self._running and not self._stopped:
                     logger.info("[{}] loop {} complete, continuing...", self.run_id[:8], self._loop_count)
                     continue
                 break
 
-            if not self._stopped and self._current_state not in ("FAILED",):
+            if not self._stopped and self._current_state not in ("FAILED", "CANCELLED"):
                 await self._complete("completed", f"完成 {self._loop_count} 趟")
         except asyncio.CancelledError:
             await self._complete("cancelled", "已停止")

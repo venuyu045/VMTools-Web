@@ -19,7 +19,7 @@
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" size="small" :loading="savingCfg" @click="saveCfg">保存推进模式</el-button>
+          <el-button type="primary" size="small" :loading="savingCfg" :disabled="!loaded || loading" @click="saveCfg">保存推进模式</el-button>
           <span class="cfg-hint">
             推荐 strip_band（单 Bot 沿打印机带宽中线 S 型直走，少转圈/少复位）；多 Bot 并行请选 strip_sweep。
           </span>
@@ -44,7 +44,7 @@
           <span class="cfg-hint">死亡/意外导致临时点（dth）不在地图画区域时，用此固定方式传回地图画（如 /ehomes mapart 或 /tp x y z）</span>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" size="small" :loading="savingCfg" @click="saveCfg">保存指令</el-button>
+          <el-button type="primary" size="small" :loading="savingCfg" :disabled="!loaded || loading" @click="saveCfg">保存指令</el-button>
           <span class="cfg-hint">bot 物品用完补货时：先执行「暂存当前位置」→「前往补给点」取货 →「返回工作位置」；回建造点失败自动用「固定返回」兜底</span>
         </el-form-item>
       </el-form>
@@ -94,7 +94,7 @@
           </div>
         </div>
         <div class="save-bar">
-          <el-button type="primary" :loading="savingBoxes" :disabled="!items.length" @click="saveBoxes">
+          <el-button type="primary" :loading="savingBoxes" :disabled="!loaded || loading || !items.length" @click="saveBoxes">
             保存潜影盒配置
           </el-button>
         </div>
@@ -136,7 +136,7 @@
           </span>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" size="small" :loading="savingFoodCfg" @click="saveFoodCfg">保存食物配置</el-button>
+          <el-button type="primary" size="small" :loading="savingFoodCfg" :disabled="!loaded || loading" @click="saveFoodCfg">保存食物配置</el-button>
         </el-form-item>
       </el-form>
 
@@ -156,7 +156,7 @@
       </div>
       <div class="save-bar">
         <el-button size="small" @click="foodBoxes.push({ x: 0, y: 0, z: 0 })">+ 添加潜影盒</el-button>
-        <el-button type="primary" :loading="savingFoodBoxes" @click="saveFoodBoxes">保存潜影盒坐标</el-button>
+        <el-button type="primary" :loading="savingFoodBoxes" :disabled="!loaded || loading" @click="saveFoodBoxes">保存潜影盒坐标</el-button>
       </div>
     </el-card>
 
@@ -169,7 +169,7 @@
           <el-input-number v-model="sleepPoint.z" :controls="false" size="small" class="box-input" placeholder="Z" />
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" size="small" :loading="savingSleepPoint" @click="saveSleepPointCfg">保存默认床</el-button>
+          <el-button type="primary" size="small" :loading="savingSleepPoint" :disabled="!loaded || loading" @click="saveSleepPointCfg">保存默认床</el-button>
           <span class="cfg-hint">填床的方块坐标（世界坐标）；bot 夜晚暂停建造 → 寻路到床睡觉 → 天亮传回建造点。全 0 = 清空。下方可给每个 bot 绑定独立床（多 bot 协作）</span>
         </el-form-item>
       </el-form>
@@ -183,7 +183,7 @@
           <el-input-number v-model="bs.x" :controls="false" size="small" class="box-input" placeholder="X" />
           <el-input-number v-model="bs.y" :controls="false" size="small" class="box-input" placeholder="Y" />
           <el-input-number v-model="bs.z" :controls="false" size="small" class="box-input" placeholder="Z" />
-          <el-button size="small" type="primary" :loading="bs.saving" @click="saveBotSleep(bs)">保存</el-button>
+          <el-button size="small" type="primary" :loading="bs.saving" :disabled="!loaded || loading" @click="saveBotSleep(bs)">保存</el-button>
           <el-button v-if="bs.has_point" size="small" text type="danger" @click="clearBotSleep(bs)">清除</el-button>
         </div>
       </div>
@@ -229,6 +229,7 @@ interface Box { x: number; y: number; z: number }
 interface SupplyItem { item_id: string; display_name: string; boxes: Box[] }
 
 const loading = ref(false)
+const loaded = ref(false)
 const savingCfg = ref(false)
 const savingBoxes = ref(false)
 const items = ref<SupplyItem[]>([])
@@ -390,6 +391,7 @@ async function doImportTpl() {
 
 async function load() {
   loading.value = true
+  loaded.value = false
   try {
     const [cfgResp, boxResp, foodCfgResp, foodBoxResp, sleepResp] = await Promise.all([
       mapArtApi.getSupplyConfig(props.taskId),
@@ -430,7 +432,9 @@ async function load() {
     sleepPoint.z = sp.z ?? 0
     // 2026-08-18：per-bot 床绑定列表
     await loadBotSleepList()
+    loaded.value = true
   } catch (e) {
+    loaded.value = false
     ElMessage.error(errMsg(e, '加载补货配置失败'))
   } finally {
     loading.value = false

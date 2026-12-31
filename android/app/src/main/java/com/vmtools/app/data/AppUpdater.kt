@@ -61,6 +61,56 @@ object AppUpdater {
 
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
+    /** 安装包体积上限：256MB，防止恶意/异常响应写满缓存目录或耗尽存储。 */
+    private const val MAX_APK_BYTES = 256L * 1024L * 1024L
+    /** 下载重定向最大跳数（与常见浏览器/HTTP 客户端一致）。 */
+    private const val MAX_REDIRECTS = 5
+
+    /**
+     * 计算 URL 的 origin（scheme://host:port）；非 http/https、缺少 host 或带 userinfo 时返回 null。
+     * 用途：只有与服务器同源的下载地址才允许携带 Bearer token，避免把登录凭据发给第三方域名。
+     */
+    private fun originOf(raw: String): String? {
+        return try {
+            val uri = java.net.URI(raw.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            if (uri.userInfo != null) return null
+            val host = uri.host?.lowercase() ?: return null
+            if (host.isBlank()) return null
+            val port = when {
+                uri.port > 0 -> uri.port
+                scheme == "https" -> 443
+                else -> 80
+            }
+            "$scheme://$host:$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 解析下载地址；拒绝非 http(s)、带 userinfo、Host 为空，以及从 https 服务器降级到 http 的地址。 */
+    private fun parseDownloadUrl(raw: String, baseUrl: String): URL? {
+        val uri = try {
+            java.net.URI(raw.trim())
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.userInfo != null || uri.host.isNullOrBlank()) return null
+        val baseScheme = try {
+            java.net.URI(baseUrl.trim()).scheme?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        if (baseScheme == "https" && scheme != "https") return null
+        return try {
+            URL(uri.toString())
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /** 检查更新：GET /api/app/update/check?current_version=...&current_version_code=...。 */
     fun checkUpdate(baseUrl: String, token: String): ApiResult<AppUpdateInfo> {
@@ -112,53 +162,105 @@ object AppUpdater {
     /**
      * 下载 APK 到 cacheDir/updates/ 并做 SHA-256 校验（阻塞调用，请放在 Dispatchers.IO）。
      *
-     * @param expectedSha256 为空则跳过校验（接口没带回 sha256 的旧后端）
+     * @param expectedSha256 接口返回的 SHA-256；HTTPS 下为空时仅依赖 TLS 完整性，HTTP 下为空直接拒绝
+     * @param baseUrl 当前登录的服务器地址，用于判断同源（仅同源下载才附带 Bearer token）
      */
     fun downloadApk(
         context: Context,
         info: AppUpdateInfo,
         token: String? = null,
         expectedSha256: String = info.sha256,
+        baseUrl: String = "",
     ): AppUpdateDownloadResult {
         val url = info.downloadUrl.trim()
         if (url.isBlank()) return AppUpdateDownloadResult.Err("服务器没有返回下载地址")
+        val parsedUrl = parseDownloadUrl(url, baseUrl)
+            ?: return AppUpdateDownloadResult.Err("下载地址不安全（仅支持 HTTPS，或与服务器同源的 HTTP）")
         val dir = updatesDir(context)
         val safeVersion = (info.latestVersion.ifBlank { "update" }).replace(Regex("[^0-9A-Za-z._-]"), "_")
         val target = File(dir, "vmtools-$safeVersion.apk")
         val temp = File(dir, "vmtools-$safeVersion.apk.part")
         val expected = expectedSha256.trim().lowercase()
+        // 明文 HTTP 下载必须提供 SHA-256：TLS 缺失时只能依赖哈希保证完整性。
+        if (parsedUrl.protocol.equals("http", ignoreCase = true) && expected.isBlank()) {
+            return AppUpdateDownloadResult.Err("HTTP 下载地址缺少 SHA-256 校验值，已拒绝下载")
+        }
 
         try {
-            if (target.exists() && (expected.isBlank() || sha256(target).equals(expected, true))) {
+            if (target.exists() && expected.isNotBlank() && sha256(target).equals(expected, true)) {
                 return AppUpdateDownloadResult.Ok(target)
             }
             temp.delete()
             var conn: HttpURLConnection? = null
+            var currentUrl = parsedUrl
+            val authOrigin = if (baseUrl.isBlank()) null else originOf(baseUrl)
+            var redirects = 0
+            var total = 0L
+            var downloadCompleted = false
             try {
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    instanceFollowRedirects = true
-                    useCaches = false
-                    if (!token.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $token")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    return AppUpdateDownloadResult.Err("下载失败（HTTP $code）")
-                }
-                conn.inputStream.use { input ->
-                    temp.outputStream().use { output ->
-                        val buf = ByteArray(8192)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
+                while (true) {
+                    conn?.disconnect()
+                    val http = (currentUrl.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = CONNECT_TIMEOUT_MS
+                        readTimeout = READ_TIMEOUT_MS
+                        // 关闭自动跟随重定向：逐跳校验协议/域名，避免把 Authorization 头带给第三方主机。
+                        instanceFollowRedirects = false
+                        useCaches = false
+                        // 仅同源下载才附带登录 token，跨源下载（如对象存储/CDN）不泄露凭据。
+                        if (!token.isNullOrBlank() && authOrigin != null &&
+                            originOf(currentUrl.toString()) == authOrigin
+                        ) {
+                            setRequestProperty("Authorization", "Bearer $token")
                         }
                     }
+                    conn = http
+                    val code = http.responseCode
+                    if (code in 300..399) {
+                        val location = http.getHeaderField("Location")
+                        if (location.isNullOrBlank() || redirects >= MAX_REDIRECTS) {
+                            return AppUpdateDownloadResult.Err("下载重定向次数过多或缺少目标地址")
+                        }
+                        val next = try {
+                            URL(currentUrl, location)
+                        } catch (_: Exception) {
+                            return AppUpdateDownloadResult.Err("下载重定向地址无效")
+                        }
+                        currentUrl = parseDownloadUrl(next.toString(), baseUrl)
+                            ?: return AppUpdateDownloadResult.Err("下载重定向到了不安全的地址")
+                        redirects += 1
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        return AppUpdateDownloadResult.Err("下载失败（HTTP $code）")
+                    }
+                    val declaredLength = http.contentLengthLong
+                    if (declaredLength > MAX_APK_BYTES) {
+                        return AppUpdateDownloadResult.Err("安装包超过 256MB 上限，已取消下载")
+                    }
+                    http.inputStream.use { input ->
+                        temp.outputStream().use { output ->
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > MAX_APK_BYTES) {
+                                    return AppUpdateDownloadResult.Err("安装包超过 256MB 上限，已取消下载")
+                                }
+                                output.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    break
                 }
+                downloadCompleted = true
             } finally {
                 conn?.disconnect()
+                // 提前返回（超限/重定向错误等）时清理半截临时文件；正常下载完成则保留给后续校验与改名。
+                if (!downloadCompleted && temp.exists()) {
+                    temp.delete()
+                }
             }
 
             if (expected.isNotBlank()) {
@@ -172,6 +274,13 @@ object AppUpdater {
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
                 temp.delete()
+            }
+            // 安装包就绪后清理旧版本缓存，避免更新包长期累积占用存储（保留本次 target）
+            try {
+                updatesDir(context).listFiles()?.forEach { f ->
+                    if (f.name != target.name) f.delete()
+                }
+            } catch (_: Exception) {
             }
             return AppUpdateDownloadResult.Ok(target)
         } catch (e: Exception) {
@@ -188,6 +297,18 @@ object AppUpdater {
      */
     fun installApk(context: Context, apkFile: File): AppUpdateInstallResult {
         if (!apkFile.exists()) return AppUpdateInstallResult.Err("安装包不存在，请重新下载")
+        // 仅允许安装本应用更新缓存目录内的 .apk，防止调用方传入任意路径安装。
+        try {
+            val canonical = apkFile.canonicalFile
+            val updatesDir = updatesDir(context).canonicalFile
+            if (!canonical.name.endsWith(".apk", ignoreCase = true) ||
+                canonical.parentFile != updatesDir
+            ) {
+                return AppUpdateInstallResult.Err("安装包路径不合法")
+            }
+        } catch (_: Exception) {
+            return AppUpdateInstallResult.Err("安装包路径校验失败")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {

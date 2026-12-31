@@ -68,6 +68,10 @@ fun MapArtPreviewCanvas(
     var zoom by remember(preview.taskId) { mutableStateOf(1f) }
     var pan by remember(preview.taskId) { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+    // 调色板只解析一次，避免每帧对每条 run 重复做正则与十六进制解析
+    val paletteColors = remember(preview.palette) {
+        preview.palette.map { parseHexColor(it) ?: Color.DarkGray }
+    }
 
     fun clampPan(candidate: Offset, z: Float): Offset {
         val w = viewport.width.toFloat()
@@ -132,7 +136,7 @@ fun MapArtPreviewCanvas(
                 val x1 = r[2]
                 val idx = r[3]
                 if (z < 0 || z >= gridH || x0 < 0 || x0 >= gridW || idx !in preview.palette.indices) continue
-                val color = parseHexColor(preview.palette[idx]) ?: Color.DarkGray
+                val color = paletteColors.getOrElse(idx) { Color.DarkGray }
                 val xe = x1.coerceAtMost(gridW - 1).coerceAtLeast(x0)
                 val wPx = (xe - x0 + 1).toFloat() * unit
                 drawRect(
@@ -202,6 +206,10 @@ fun MapArtFullscreenPreviewDialog(
 ) {
     var zoom by remember(preview.taskId) { mutableStateOf(1f) }
     var pan by remember(preview.taskId) { mutableStateOf(Offset.Zero) }
+    // 全屏缩放/拖动会持续重绘，调色板预解析一次避免每帧重复解析
+    val paletteColors = remember(preview.palette) {
+        preview.palette.map { parseHexColor(it) ?: Color.DarkGray }
+    }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     var showBands by remember { mutableStateOf(true) }
     var showBots by remember { mutableStateOf(true) }
@@ -328,7 +336,7 @@ fun MapArtFullscreenPreviewDialog(
                         val x1 = r[2]
                         val idx = r[3]
                         if (z < 0 || z >= gridH || x0 < 0 || x0 >= gridW || idx !in preview.palette.indices) continue
-                        val color = parseHexColor(preview.palette[idx]) ?: Color.DarkGray
+                        val color = paletteColors.getOrElse(idx) { Color.DarkGray }
                         val xe = x1.coerceAtMost(gridW - 1).coerceAtLeast(x0)
                         val wPx = (xe - x0 + 1).toFloat() * unit
                         drawRect(

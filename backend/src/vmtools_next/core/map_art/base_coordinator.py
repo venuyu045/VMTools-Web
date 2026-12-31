@@ -113,10 +113,14 @@ class BaseCoordinator:
     def _on_loop_done(self, bot_id: str) -> None:
         """单个 bot 收工回调（子类可扩展）。"""
         loop = self._loops.get(bot_id)
+        # 已被协调器 remove_bot 移除的 loop 不应再计入完成/失败集合，
+        # 否则会提前触发 finish_task 中止仍在建造的其它 bot。
+        if loop is None:
+            return
         self._done_loops.add(bot_id)
         # ⚠️ offline 也必须计入失败：bot 崩溃/被踢/卡死时 loop 状态是 offline，
         #   若只判 "failed" 会让「全员离线」被任务级判定成 completed。
-        if loop is not None and loop.progress.state in ("failed", "offline"):
+        if loop.progress.state in ("failed", "offline"):
             self._failed_loops.add(bot_id)
 
     def _compute_status(self) -> str:

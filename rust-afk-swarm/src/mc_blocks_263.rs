@@ -1365,7 +1365,11 @@ pub fn is_interactive_block_name(name: &str) -> bool {
 /// 判断方块是否为受重力影响的下落方块（沙子 / 砾石 / 混凝土粉末 / 龙蛋等）。
 pub fn is_falling_block_name(name: &str) -> bool {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
-    n.contains("sand") || n == "gravel" || n.contains("concrete_powder") || n == "dragon_egg"
+    matches!(
+        n,
+        "sand" | "red_sand" | "suspicious_sand" | "suspicious_gravel" | "gravel"
+            | "dragon_egg" | "anvil" | "chipped_anvil" | "damaged_anvil"
+    ) || n.ends_with("_concrete_powder")
 }
 
 /// 获取当前方块最大的全局 stateId（用于判断 direct palette bits）。

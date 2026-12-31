@@ -44,11 +44,14 @@ services:
   vmtools:
     build: .
     ports:
-      - "8080:8080"
-      - "33333-33352:33333-33352"  # MCC MCP 端口范围
+      # 生产建议仅监听本机，由 Nginx 反代提供 HTTPS
+      - "127.0.0.1:8080:8080"
+      # MCC MCP 控制端口不需要公网暴露（仅后端本机连接）
+      - "127.0.0.1:33333-33352:33333-33352"
     environment:
       - VMT_SERVER__DATABASE_URL=sqlite:///data/vmtools.db
-      - VMT_SERVER__SECRET_KEY=change-me-to-random-64-chars
+      # 启动校验会拒绝占位/弱密钥，必须显式提供至少 32 位随机值
+      - VMT_SERVER__SECRET_KEY=${VMT_SECRET_KEY:?请设置 VMT_SECRET_KEY}
       - VMT_SERVER__JWT_ALGORITHM=HS256
       - VMT_MCC__INSTANCE_ROOT=/opt/vmtools/mcc-instances
       - VMT_MCC__BINARY_PATH=/opt/vmtools/mcc-runtime/MinecraftClient.dll
@@ -195,4 +198,4 @@ A: 调整 `VMT_MCC__LOG_RETENTION_DAYS`（默认 14 天），或定期清理 `mc
 A: 修改 `VMT_SERVER__DATABASE_URL` 为 PostgreSQL 连接串，使用 Alembic 生成迁移脚本后部署。
 
 **Q: 忘记管理员密码？**
-A: 首次启动自动创建 `admin` 用户（密码从 `VMT_ADMIN_PASSWORD` 环境变量读取）。后续可通过 API 或直接修改 `users` 表重置。
+A: 首次启动会自动创建站管账号：用户名取 `SITE_ADMIN_GAME_ID`（默认 `VenusYu`），口令取 `SITE_ADMIN_PASSWORD`；未设置时生成随机口令并写入 `backend/config/.site_admin_password`（0600）。可在部署时显式设置这两个环境变量，或按运维流程重置数据库中的账号口令。

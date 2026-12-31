@@ -102,10 +102,11 @@ object BotManageApi {
 
     fun saveFile(
         baseUrl: String, token: String, instanceId: String, path: String, content: String,
+        encoding: String = "utf-8",
     ): ApiResult<BotFileSaveResult> = map(
         ApiClient.request(
             "PUT", baseUrl, "/api/mcc/instances/${enc(instanceId)}/files/content",
-            JSONObject().put("path", path).put("content", content).put("encoding", "utf-8"), token,
+            JSONObject().put("path", path).put("content", content).put("encoding", encoding.ifBlank { "utf-8" }), token,
         ),
         ::parseBotFileSaveResult,
     )
@@ -215,11 +216,15 @@ object BotManageApi {
 
     fun inventoryClick(
         baseUrl: String, token: String, botId: String, target: String, slot: Int,
-        mouseButton: Int = 0, containerId: String? = null,
-    ): ApiResult<Unit> {
-        val body = JSONObject().put("target", target).put("slot", slot).put("mouse_button", mouseButton)
+        mouseButton: Int = 0, containerId: String? = null, mode: Int = 0,
+    ): ApiResult<JSONObject> {
+        val body = JSONObject()
+            .put("target", target)
+            .put("slot", slot)
+            .put("mouse_button", mouseButton)
+            .put("mode", mode)
         if (!containerId.isNullOrBlank()) body.put("container_id", containerId)
-        return okUnit(ApiClient.request("POST", baseUrl, "/api/mcc-bots/${enc(botId)}/inventory/click", body, token))
+        return ApiClient.request("POST", baseUrl, "/api/mcc-bots/${enc(botId)}/inventory/click", body, token)
     }
 
     fun inventoryActivateItem(baseUrl: String, token: String, botId: String): ApiResult<Unit> =

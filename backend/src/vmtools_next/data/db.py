@@ -162,7 +162,18 @@ def init_db() -> None:
     _ensure_site_admin(Session)
     _sync_player_tracking(Session)
     _seed_lixiangxiang(Session)
-    logger.info("Database initialized: {}", _DATABASE_URL)
+    # 安全：DATABASE_URL 可能包含数据库账号口令（如 postgresql://user:pass@host/db），
+    # 日志保留期较长，绝不能把完整 URL 写入日志。
+    try:
+        from urllib.parse import urlsplit
+        _u = urlsplit(_DATABASE_URL or "")
+        if _u.scheme and _u.hostname:
+            _safe_db = f"{_u.scheme}://{_u.hostname}{(':' + str(_u.port)) if _u.port else ''}{_u.path}"
+        else:
+            _safe_db = _u.path if _u.path else "unknown"
+    except Exception:
+        _safe_db = "unknown"
+    logger.info("Database initialized: {}", _safe_db)
 
 
 def _seed_lixiangxiang(Session) -> None:
@@ -450,90 +461,90 @@ def _run_lightweight_migrations(engine) -> None:
                 except Exception as _e:
                     logger.warning("warehouse_groups nullable migration check: {}", _e)
 
-            # 定时任务：自动上线/下线开关（2026-08-13）
-            try:
-                s_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(scheduled_tasks)")).fetchall()}
-                if "auto_manage" not in s_columns:
-                    conn.execute(text("ALTER TABLE scheduled_tasks ADD COLUMN auto_manage BOOLEAN DEFAULT 1"))
-            except Exception as _e:
-                logger.warning("scheduled_tasks auto_manage migration check: {}", _e)
-            # 地图画任务：补货传送指令配置（supply_config JSON，2026-08-14）
-            # 形如 {"go":"/ehomes mdssj","save":"/esethomes dth","return":"/ehomes dth"}
-            try:
-                mt_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_tasks)")).fetchall()}
-                if "supply_config" not in mt_columns:
-                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN supply_config TEXT DEFAULT ''"))
-                # 暂停原因（2026-12-11 契约二.1）：PAUSED_BY_USER / PAUSED_BY_MAINTENANCE /
-                # PAUSED_BY_DEATH_LOOP。维护自动暂停写 PAUSED_BY_MAINTENANCE，恢复时据此过滤。
-                if "pause_reason" not in mt_columns:
-                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN pause_reason TEXT"))
-                # 地图画任务：投影朝向（rotation，2026-08-14）——0/1/2/3 = 0°/90°/180°/270°
-                if "rotation" not in mt_columns:
-                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN rotation INTEGER DEFAULT 0"))
-                # 地图画任务：食物配置（food_config JSON，2026-08-14 模块A）
-                if "food_config" not in mt_columns:
-                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN food_config TEXT DEFAULT ''"))
-                # 2026-08-19 列式协作模式：建造模式
-                # ⚠️ 2026-10-28 决策（B12）：这里的 DEFAULT 'strip' **故意保持 strip，勿"统一"成 column**。
-                #   本迁移只影响「旧库首次加 build_mode 列」的那批**历史行**，而历史任务确实是
-                #   strip 时代建的（进度、map_art_bot_assignments.region_*、column_index 全是
-                #   strip 语义）；标成 column 会让续建时按列池重排、把已建区域当未建 → 数据破坏。
-                #   B12 要统一的是「**新建**任务的默认值」，那条链已统一：create_task 显式写
-                #   column + resolve_build_mode() 兜底 column + 模型列默认 column。
-                #   即：本行是「历史数据语义」，不是「默认值」。
-                # 历史行语义保持 strip（strip 时代的进度/分区数据），新建任务默认值由 create_task + resolve_build_mode 统一为 column
-                if "build_mode" not in mt_columns:
-                    conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN build_mode VARCHAR DEFAULT 'strip'"))
-            except Exception as _e:
-                logger.warning("map_art_tasks supply_config migration check: {}", _e)
-            # 2026-08-19 列式协作模式：bot分配扩展
-            try:
-                ba_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_bot_assignments)")).fetchall()}
-                if "column_index" not in ba_columns:
-                    conn.execute(text("ALTER TABLE map_art_bot_assignments ADD COLUMN column_index INTEGER"))
-                if "row_direction" not in ba_columns:
-                    conn.execute(text("ALTER TABLE map_art_bot_assignments ADD COLUMN row_direction INTEGER DEFAULT 1"))
-            except Exception as _e:
-                logger.warning("map_art_bot_assignments column migration check: {}", _e)
-            # 地图画方块坐标语义统一（2026-08-16 P0-5/B4）：
-            # map_art_block_states 历史混存两套坐标（create 时投影相对坐标 0..size-1 /
-            # 运行 flush 时世界坐标 origin+相对）。统一为世界坐标。
-            # 幂等保护：用 SQLite PRAGMA user_version（0→1 只执行一次），
-            # 且按「相对坐标特征行」过滤（x/z ∈ [0,size) 且 placed=False，绝大多数
-            # 非零 origin 地图画 origin 远离 0，区间不重叠可安全区分）。
-            try:
-                cur_v = conn.execute(text("PRAGMA user_version")).fetchone()
-                cur_ver = int(cur_v[0]) if cur_v and cur_v[0] is not None else 0
-                if cur_ver < 1:
+                # 定时任务：自动上线/下线开关（2026-08-13）
+                try:
+                    s_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(scheduled_tasks)")).fetchall()}
+                    if "auto_manage" not in s_columns:
+                        conn.execute(text("ALTER TABLE scheduled_tasks ADD COLUMN auto_manage BOOLEAN DEFAULT 1"))
+                except Exception as _e:
+                    logger.warning("scheduled_tasks auto_manage migration check: {}", _e)
+                # 地图画任务：补货传送指令配置（supply_config JSON，2026-08-14）
+                # 形如 {"go":"/ehomes mdssj","save":"/esethomes dth","return":"/ehomes dth"}
+                try:
                     mt_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_tasks)")).fetchall()}
-                    bs_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_block_states)")).fetchall()}
-                    if ("origin_x" in mt_columns and "origin_z" in mt_columns
-                            and "task_id" in bs_columns and "placed" in bs_columns):
-                        rows = conn.execute(text(
-                            "SELECT task_id, origin_x, origin_y, origin_z, "
-                            "projection_size_x, projection_size_z FROM map_art_tasks"
-                        )).fetchall()
-                        migrated = 0
-                        for task_id, ox, oy, oz, sx, sz in rows:
-                            if not ox and not oy and not oz:
-                                continue  # origin 全 0：相对=世界，无需转换
-                            sx = sx or 0
-                            sz = sz or 0
-                            if sx <= 0 or sz <= 0:
-                                continue  # 尺寸未知无法判定相对特征，跳过（对账兜底）
-                            n = conn.execute(text(
-                                "UPDATE map_art_block_states "
-                                "SET x = x + :ox, y = y + :oy, z = z + :oz "
-                                "WHERE task_id = :tid AND placed = 0 "
-                                "AND x >= 0 AND x < :sx AND z >= 0 AND z < :sz"
-                            ), {"ox": ox or 0, "oy": oy or 0, "oz": oz or 0,
-                                "sx": sx, "sz": sz, "tid": task_id}).rowcount
-                            migrated += n
-                        if migrated:
-                            logger.info("MapArt block coords migrated to world coords: {} rows", migrated)
-                    conn.execute(text("PRAGMA user_version = 1"))
-            except Exception as _e:
-                logger.warning("map_art_block_states coord migration check: {}", _e)
+                    if "supply_config" not in mt_columns:
+                        conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN supply_config TEXT DEFAULT ''"))
+                    # 暂停原因（2026-12-11 契约二.1）：PAUSED_BY_USER / PAUSED_BY_MAINTENANCE /
+                    # PAUSED_BY_DEATH_LOOP。维护自动暂停写 PAUSED_BY_MAINTENANCE，恢复时据此过滤。
+                    if "pause_reason" not in mt_columns:
+                        conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN pause_reason TEXT"))
+                    # 地图画任务：投影朝向（rotation，2026-08-14）——0/1/2/3 = 0°/90°/180°/270°
+                    if "rotation" not in mt_columns:
+                        conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN rotation INTEGER DEFAULT 0"))
+                    # 地图画任务：食物配置（food_config JSON，2026-08-14 模块A）
+                    if "food_config" not in mt_columns:
+                        conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN food_config TEXT DEFAULT ''"))
+                    # 2026-08-19 列式协作模式：建造模式
+                    # ⚠️ 2026-10-28 决策（B12）：这里的 DEFAULT 'strip' **故意保持 strip，勿"统一"成 column**。
+                    #   本迁移只影响「旧库首次加 build_mode 列」的那批**历史行**，而历史任务确实是
+                    #   strip 时代建的（进度、map_art_bot_assignments.region_*、column_index 全是
+                    #   strip 语义）；标成 column 会让续建时按列池重排、把已建区域当未建 → 数据破坏。
+                    #   B12 要统一的是「**新建**任务的默认值」，那条链已统一：create_task 显式写
+                    #   column + resolve_build_mode() 兜底 column + 模型列默认 column。
+                    #   即：本行是「历史数据语义」，不是「默认值」。
+                    # 历史行语义保持 strip（strip 时代的进度/分区数据），新建任务默认值由 create_task + resolve_build_mode 统一为 column
+                    if "build_mode" not in mt_columns:
+                        conn.execute(text("ALTER TABLE map_art_tasks ADD COLUMN build_mode VARCHAR DEFAULT 'strip'"))
+                except Exception as _e:
+                    logger.warning("map_art_tasks supply_config migration check: {}", _e)
+                # 2026-08-19 列式协作模式：bot分配扩展
+                try:
+                    ba_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_bot_assignments)")).fetchall()}
+                    if "column_index" not in ba_columns:
+                        conn.execute(text("ALTER TABLE map_art_bot_assignments ADD COLUMN column_index INTEGER"))
+                    if "row_direction" not in ba_columns:
+                        conn.execute(text("ALTER TABLE map_art_bot_assignments ADD COLUMN row_direction INTEGER DEFAULT 1"))
+                except Exception as _e:
+                    logger.warning("map_art_bot_assignments column migration check: {}", _e)
+                # 地图画方块坐标语义统一（2026-08-16 P0-5/B4）：
+                # map_art_block_states 历史混存两套坐标（create 时投影相对坐标 0..size-1 /
+                # 运行 flush 时世界坐标 origin+相对）。统一为世界坐标。
+                # 幂等保护：用 SQLite PRAGMA user_version（0→1 只执行一次），
+                # 且按「相对坐标特征行」过滤（x/z ∈ [0,size) 且 placed=False，绝大多数
+                # 非零 origin 地图画 origin 远离 0，区间不重叠可安全区分）。
+                try:
+                    cur_v = conn.execute(text("PRAGMA user_version")).fetchone()
+                    cur_ver = int(cur_v[0]) if cur_v and cur_v[0] is not None else 0
+                    if cur_ver < 1:
+                        mt_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_tasks)")).fetchall()}
+                        bs_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(map_art_block_states)")).fetchall()}
+                        if ("origin_x" in mt_columns and "origin_z" in mt_columns
+                                and "task_id" in bs_columns and "placed" in bs_columns):
+                            rows = conn.execute(text(
+                                "SELECT task_id, origin_x, origin_y, origin_z, "
+                                "projection_size_x, projection_size_z FROM map_art_tasks"
+                            )).fetchall()
+                            migrated = 0
+                            for task_id, ox, oy, oz, sx, sz in rows:
+                                if not ox and not oy and not oz:
+                                    continue  # origin 全 0：相对=世界，无需转换
+                                sx = sx or 0
+                                sz = sz or 0
+                                if sx <= 0 or sz <= 0:
+                                    continue  # 尺寸未知无法判定相对特征，跳过（对账兜底）
+                                n = conn.execute(text(
+                                    "UPDATE map_art_block_states "
+                                    "SET x = x + :ox, y = y + :oy, z = z + :oz "
+                                    "WHERE task_id = :tid AND placed = 0 "
+                                    "AND x >= 0 AND x < :sx AND z >= 0 AND z < :sz"
+                                ), {"ox": ox or 0, "oy": oy or 0, "oz": oz or 0,
+                                    "sx": sx, "sz": sz, "tid": task_id}).rowcount
+                                migrated += n
+                            if migrated:
+                                logger.info("MapArt block coords migrated to world coords: {} rows", migrated)
+                        conn.execute(text("PRAGMA user_version = 1"))
+                except Exception as _e:
+                    logger.warning("map_art_block_states coord migration check: {}", _e)
             conn.commit()
     except Exception as e:
         logger.warning("Lightweight migration check: {}", e)

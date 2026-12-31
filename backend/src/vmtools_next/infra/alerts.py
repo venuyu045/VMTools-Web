@@ -207,7 +207,7 @@ class AlertEngine:
         """最近触发的告警事件历史（新→旧）。"""
         events = list(self._events)
         events.reverse()
-        return events[-count:]
+        return events[:count]
 
     async def start(self) -> None:
         if self._running:
@@ -279,6 +279,9 @@ class AlertEngine:
             # ③ 未命中阈值但仍在滞回带内（越限已解除、尚未回到 clear_threshold）：
             #    保留本轮状态不归零，避免指标在阈值附近抖动时反复重新计时。
             if not hit:
+                # 滞回带内不计入累计越限时长：清空上次命中时间，避免下次命中时
+                # 把整段滞回带空档加到 breach_accum。
+                rule.last_hit_ts = None
                 continue
 
             # ④ 命中阈值：按轮次间隔累加**实际**越限时长。

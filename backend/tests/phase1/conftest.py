@@ -42,12 +42,16 @@ def pytest_collection_modifyitems(config, items):
     必然 Connection refused → 全量 pytest 3 个固定红。原来只定义了 --run-integration
     选项却没有任何跳过钩子 = 空转。现在按选项自动 skip，`--run-integration` 时照常跑。
     """
-    if config.getoption("--run-integration"):
-        return
-    skip = pytest.mark.skip(reason="需要 --run-integration（已部署服务），默认跳过")
-    for item in items:
-        if "integration" in item.keywords:
-            item.add_marker(skip)
+    if not config.getoption("--run-integration"):
+        skip_int = pytest.mark.skip(reason="需要 --run-integration（已部署服务），默认跳过")
+        for item in items:
+            if "integration" in item.keywords:
+                item.add_marker(skip_int)
+    if not config.getoption("--run-live-mcp"):
+        skip_live = pytest.mark.skip(reason="需要 --run-live-mcp 才执行 live MCC 用例")
+        for item in items:
+            if "live_mcp" in item.keywords:
+                item.add_marker(skip_live)
 
 
 # ---- Wool colors for map art simulation ----

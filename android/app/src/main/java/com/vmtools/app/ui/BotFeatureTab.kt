@@ -122,6 +122,30 @@ fun BotFeatureTab(
         loading = false
     }
 
+    // 永昼状态（服务器时间/昼夜/是否在睡觉/忙碌）需实时刷新：
+    // 前台每 5 秒静默拉取，只更新状态卡，不回填坐标输入框，避免覆盖用户正在编辑的床坐标。
+    val foreground = rememberAppForeground()
+    LaunchedEffect(botId, foreground) {
+        if (!foreground) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(5_000)
+            when (val r = withContext(Dispatchers.IO) {
+                BotManageApi.sleepStatus(session.baseUrl, session.token, botId)
+            }) {
+                is ApiResult.Ok -> {
+                    status = r.data
+                    if (loadErr != null) loadErr = null
+                }
+                is ApiResult.Err -> {
+                    if (r.code == 401) {
+                        onUnauthorized("登录已过期，请重新登录")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     fun toggleEnabled(next: Boolean) {
         if (busy) return
         busy = true

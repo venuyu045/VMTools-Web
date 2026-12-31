@@ -61,7 +61,7 @@ pub struct TradeOffer {
 
 impl TradeOffer {
     pub fn remaining_uses(&self) -> i32 {
-        if self.disabled { 0 } else { (self.max_uses - self.uses).max(0) }
+        if self.disabled { 0 } else { self.max_uses.saturating_sub(self.uses).max(0) }
     }
 }
 
@@ -127,22 +127,6 @@ pub fn parse_trade_list(payload: &[u8]) -> Result<TradeWindowState, String> {
             break;
         };
         if out_comp {
-            offers.push(TradeOffer {
-                index: idx,
-                input1_item: in1_name,
-                input1_count: in1_cnt,
-                input2_item: None,
-                input2_count: 0,
-                output_item: out_name,
-                output_count: out_cnt,
-                disabled: false,
-                uses: 0,
-                max_uses: 12,
-                xp: 0,
-                special_price: 0,
-                price_multiplier: 0.0,
-                demand: 0,
-            });
             partial = true;
             break;
         }
@@ -347,13 +331,14 @@ impl VillagerTradeStateMachine {
 
     /// 按多目标 `targets` 列表与 `max_price` 选择单价最优且未售罄的报价。
     ///
-    /// 返回 `Ok((offer_index, effective_price, output_item, output_count, input1_item, remaining))`
+    /// 返回 `Ok((offer_index, effective_price, output_item, output_count, input1_item, remaining,
+    /// input2_item, input2_count))`
     /// 或 `Err(reason)`（`NO_LAPIS_TRADE` / `SOLD_OUT` / `PRICE_TOO_HIGH`）。
     pub fn pick_best_offer(
         &self,
         targets: &[Value],
         global_max_price: Option<f64>,
-    ) -> Result<(usize, i32, String, i32, String, i32), &'static str> {
+    ) -> Result<(usize, i32, String, i32, String, i32, Option<String>, i32), &'static str> {
         let Some(win) = self.window.as_ref() else {
             return Err("NO_TRADE_WINDOW");
         };
@@ -388,7 +373,7 @@ impl VillagerTradeStateMachine {
 
         let mut matched_any = false;
         let mut avail_any = false;
-        let mut best: Option<(f64, usize, i32, String, i32, String, i32)> = None;
+        let mut best: Option<(f64, usize, i32, String, i32, String, i32, Option<String>, i32)> = None;
 
         for offer in &win.offers {
             let out_norm = offer.output_item.strip_prefix("minecraft:").unwrap_or(&offer.output_item);
@@ -404,10 +389,18 @@ impl VillagerTradeStateMachine {
                 continue;
             }
             avail_any = true;
-            let price = (offer.input1_count + offer.special_price).max(1);
+            let price = {
+                let base = offer.input1_count.saturating_add(offer.special_price) as f64;
+                let demand_diff = (offer.input1_count as f64
+                    * offer.demand as f64
+                    * offer.price_multiplier as f64)
+                    .floor()
+                    .max(0.0);
+                ((base + demand_diff).max(1.0)).min(64.0) as i32
+            };
             let unit_price = price as f64 / offer.output_count.max(1) as f64;
             if let Some(mp) = mp_opt {
-                if price as f64 > *mp && unit_price > *mp {
+                if price as f64 > *mp {
                     continue;
                 }
             }
@@ -424,12 +417,14 @@ impl VillagerTradeStateMachine {
                     offer.output_count,
                     offer.input1_item.clone(),
                     rem,
+                    offer.input2_item.clone(),
+                    offer.input2_count,
                 ));
             }
         }
 
-        if let Some((_, idx, price, out_item, out_cnt, in1_item, rem)) = best {
-            Ok((idx, price, out_item, out_cnt, in1_item, rem))
+        if let Some((_, idx, price, out_item, out_cnt, in1_item, rem, in2_item, in2_cnt)) = best {
+            Ok((idx, price, out_item, out_cnt, in1_item, rem, in2_item, in2_cnt))
         } else if !matched_any {
             Err("NO_LAPIS_TRADE")
         } else if !avail_any {

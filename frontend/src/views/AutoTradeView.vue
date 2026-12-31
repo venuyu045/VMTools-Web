@@ -125,8 +125,8 @@
           <div class="panel-desc">保存后立即生效。</div>
         </div>
         <div class="panel-actions">
-          <el-button :disabled="saving || configLoading" @click="resetConfig">恢复默认</el-button>
-          <el-button type="primary" :loading="saving" :disabled="configLoading" @click="saveConfig">保存配置</el-button>
+          <el-button :disabled="saving || configLoading || !configLoaded" @click="resetConfig">恢复默认</el-button>
+          <el-button type="primary" :loading="saving" :disabled="configLoading || !configLoaded" @click="saveConfig">保存配置</el-button>
         </div>
       </div>
 
@@ -303,6 +303,7 @@ const globalToggling = ref(false)
 
 const configLoading = ref(false)
 const configError = ref('')
+const configLoaded = ref(false)
 const saving = ref(false)
 const form = reactive<Record<string, any>>(cloneConfig(DEFAULT_CONFIG))
 const defaultConfig = ref<Record<string, any>>(cloneConfig(DEFAULT_CONFIG))
@@ -443,7 +444,9 @@ async function loadConfig() {
     const { data } = await pluginApi.getPluginConfig(PLUGIN_NAME)
     defaultConfig.value = cloneConfig({ ...DEFAULT_CONFIG, ...(data.default_config || {}) })
     applyConfigToForm({ ...defaultConfig.value, ...(data.config || {}) })
+    configLoaded.value = true
   } catch (e) {
+    configLoaded.value = false
     configError.value = `加载配置失败：${errMsg(e, '未知错误')}`
   } finally {
     configLoading.value = false
@@ -587,6 +590,10 @@ function buildPayload(): Record<string, any> {
 
 /** 保存配置（PUT /api/plugins/villager_trade/config），保存后立即生效 */
 async function saveConfig() {
+  if (!configLoaded.value || configError.value) {
+    ElMessage.warning('配置尚未成功加载，禁止保存以免覆盖')
+    return
+  }
   const invalid = validateForm()
   if (invalid) {
     ElMessage.warning(invalid)

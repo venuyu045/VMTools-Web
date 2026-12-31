@@ -62,7 +62,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 
 private fun dispatchServerLabel(state: String?): String = when (state?.uppercase()) {
     "RUNNING" -> "运行中"
@@ -124,6 +126,11 @@ private fun formatProbeCountdown(nextProbeAt: String?, nowMs: Long): Pair<String
     if (nextProbeAt.isNullOrBlank()) return "未安排" to false
     val targetMs = runCatching { OffsetDateTime.parse(nextProbeAt).toInstant().toEpochMilli() }.getOrNull()
         ?: runCatching { Instant.parse(nextProbeAt).toEpochMilli() }.getOrNull()
+        ?: runCatching {
+            // SQLite 常见无偏移的 naive UTC 字符串（如 2026-12-31T12:34:56）
+            LocalDateTime.parse(nextProbeAt.trim().replace(' ', 'T'))
+                .toInstant(ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull()
         ?: return "—" to false
     val diffSec = ((targetMs - nowMs) / 1000L).toInt()
     if (diffSec <= 0) return "已到期" to true
@@ -324,6 +331,11 @@ fun DispatchCenterPane(
                     when (r) {
                         is ApiResult.Ok -> {
                             serverState = r.data
+                            // PUT/POST 返回不含 history，补拉完整状态避免探活历史被清空
+                            val full = withContext(Dispatchers.IO) {
+                                TasksDispatchApi.getServer(session.baseUrl, session.token)
+                            }
+                            if (full is ApiResult.Ok) serverState = full.data
                             onToast("已完成一次探活", NoticeTone.Success)
                         }
                         is ApiResult.Err -> {
@@ -344,6 +356,10 @@ fun DispatchCenterPane(
                     when (r) {
                         is ApiResult.Ok -> {
                             serverState = r.data
+                            val full = withContext(Dispatchers.IO) {
+                                TasksDispatchApi.getServer(session.baseUrl, session.token)
+                            }
+                            if (full is ApiResult.Ok) serverState = full.data
                             serverConfigExpanded = false
                             onToast("探活配置已保存", NoticeTone.Success)
                         }
