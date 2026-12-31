@@ -402,7 +402,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import api from '@/api/client'
-import { communityApi, type MangoLink, type ModAnnouncement, type ModItem } from '@/api/community'
+import { communityApi, type MangoLinkItem, type ModAnnouncementItem, type ModItem } from '@/api/community'
 import { useAuthStore } from '@/stores/auth'
 import { useBotStore } from '@/stores/bot'
 import { useWarehouseStore } from '@/stores/warehouse'
@@ -438,8 +438,8 @@ const activeBotTab = ref<'all' | 'mcc' | 'mineflayer'>('all')
 const eventFilter = ref<'all' | 'join' | 'leave'>('all')
 
 const mods = ref<ModItem[]>([])
-const announcements = ref<ModAnnouncement[]>([])
-const mangoLinks = ref<MangoLink[]>([])
+const announcements = ref<ModAnnouncementItem[]>([])
+const mangoLinks = ref<MangoLinkItem[]>([])
 
 const quickEntries = computed(() => {
   const base = [
