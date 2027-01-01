@@ -58,6 +58,30 @@ data class RustVillagerItem(
     val z: Double? = null,
 )
 
+/** 附近船只/竹筏扫描项（`scan_nearby_boats`）。 */
+data class RustBoatItem(
+    val entityId: Int,
+    val name: String,
+    val isChestBoat: Boolean = false,
+    val distance: Double? = null,
+    val x: Double? = null,
+    val y: Double? = null,
+    val z: Double? = null,
+    val passengerCount: Int = 0,
+    val maxSeats: Int = 2,
+    val isFull: Boolean = false,
+    val selfRiding: Boolean = false,
+)
+
+/** 附近船只扫描与当前骑乘状态结果（`scan_nearby_boats`）。 */
+data class RustBoatScanResult(
+    val inVehicle: Boolean = false,
+    val vehicleId: Int? = null,
+    val currentVehicleName: String = "",
+    val inBoat: Boolean = false,
+    val boats: List<RustBoatItem> = emptyList(),
+)
+
 /** 村民自动交易状态（`villager_trade_state`）。 */
 data class RustVillagerTradeState(
     val active: Boolean = false,
@@ -92,11 +116,21 @@ data class RustFollowStatus(
     val ridingTarget: Boolean = false,
     val ridingVehicleId: Int? = null,
     val targetSource: String = "",
+    val targetEntityVisible: Boolean = false,
     val distance: Double? = null,
     val stopDistance: Double = 2.0,
     val useTpask: Boolean = true,
+    val useExternalPos: Boolean = false,
+    val formation: String = "stack",
+    val formationIndex: Int = 0,
+    val formationTotal: Int = 1,
+    val formationSpacing: Double = 1.8,
+    val trailPoints: Int = 0,
     val tpaskIntervalMs: Int = 6000,
     val tpaskAttempts: Int = 0,
+    val sneakingToUnmount: Boolean = false,
+    val unmountSneakCount: Int = 0,
+    val lastUnmountReason: String = "",
     val targetX: Double? = null,
     val targetY: Double? = null,
     val targetZ: Double? = null,
@@ -108,6 +142,98 @@ data class RustFollowStatus(
     val lastError: String = "",
     val onlinePlayers: List<String> = emptyList(),
     val nearbyPlayers: List<String> = emptyList(),
+)
+
+/** 自动追随总览摘要（`GET /api/app/follow/overview`）。 */
+data class FollowOverviewSummary(
+    val totalBots: Int = 0,
+    val connectedBots: Int = 0,
+    val followingBots: Int = 0,
+    val ridingBots: Int = 0,
+    val sneakingBots: Int = 0,
+    val targetCount: Int = 0,
+)
+
+/** 单个 Rust Bot 在追随管理页中的快照。 */
+data class FollowBotEntry(
+    val instanceId: String = "",
+    val botId: String = "",
+    val slug: String = "",
+    val displayName: String = "",
+    val mcUsername: String = "",
+    val status: String = "",
+    val wsConnected: Boolean = false,
+    val follow: RustFollowStatus? = null,
+    val error: String = "",
+)
+
+/** 追随历史记录条目（用于保存上一个追随过的玩家及参数）。 */
+data class FollowHistoryItem(
+    val player: String = "",
+    val lastFollowedAt: String = "",
+    val followCount: Int = 1,
+    val formation: String = "stack",
+    val formationSpacing: Double = 1.8,
+    val distance: Double = 2.0,
+    val useTpask: Boolean = true,
+    val useExternalPos: Boolean = false,
+    val botIds: List<String> = emptyList(),
+)
+
+/** 被追随者分组中单个 Bot 的摘要。 */
+data class FollowTargetBotRef(
+    val instanceId: String = "",
+    val botId: String = "",
+    val displayName: String = "",
+    val state: String = "",
+    val ridingTarget: Boolean = false,
+    val sneakingToUnmount: Boolean = false,
+    val sprinting: Boolean = false,
+    val formation: String = "stack",
+    val formationIndex: Int = 0,
+    val formationTotal: Int = 1,
+    val formationSpacing: Double = 1.8,
+    val trailPoints: Int = 0,
+    val targetSource: String = "",
+    val targetEntityVisible: Boolean = false,
+    val distance: Double? = null,
+    val mountCount: Int = 0,
+    val dismountCount: Int = 0,
+    val unmountSneakCount: Int = 0,
+    val tpaskAttempts: Int = 0,
+    val lastError: String = "",
+)
+
+/** 按被追随玩家聚合的分组。 */
+data class FollowTargetGroup(
+    val player: String = "",
+    val online: Boolean = false,
+    val botCount: Int = 0,
+    val ridingCount: Int = 0,
+    val pathingCount: Int = 0,
+    val sneakingCount: Int = 0,
+    val tpaskCount: Int = 0,
+    val formation: String = "stack",
+    val formationSpacing: Double = 1.8,
+    val bots: List<FollowTargetBotRef> = emptyList(),
+)
+
+/** 自动追随管理页完整总览。 */
+data class FollowOverview(
+    val summary: FollowOverviewSummary = FollowOverviewSummary(),
+    val bots: List<FollowBotEntry> = emptyList(),
+    val targets: List<FollowTargetGroup> = emptyList(),
+    val onlinePlayers: List<String> = emptyList(),
+    val snapshotAgeMs: Int = 0,
+    val lastFollowed: FollowHistoryItem? = null,
+    val history: List<FollowHistoryItem> = emptyList(),
+)
+
+/** 批量启停结果。 */
+data class FollowBatchResult(
+    val okCount: Int = 0,
+    val failCount: Int = 0,
+    val firstError: String = "",
 )
 
 object RustBotApi {
@@ -504,11 +630,21 @@ object RustBotApi {
             ridingTarget = o.bool("riding_target", false),
             ridingVehicleId = o.optInt("riding_vehicle_id").takeIf { o.has("riding_vehicle_id") && !o.isNull("riding_vehicle_id") },
             targetSource = o.str("target_source"),
+            targetEntityVisible = o.bool("target_entity_visible", false),
             distance = o.numOrNull("distance"),
             stopDistance = o.numOrNull("stop_distance") ?: 2.0,
             useTpask = o.bool("use_tpask", true),
+            useExternalPos = o.bool("use_external_pos", false),
+            formation = o.str("formation").ifBlank { "stack" },
+            formationIndex = o.int("formation_index", 0),
+            formationTotal = o.int("formation_total", 1),
+            formationSpacing = o.numOrNull("formation_spacing") ?: 1.8,
+            trailPoints = o.int("trail_points", 0),
             tpaskIntervalMs = o.int("tpask_interval_ms", 6000),
             tpaskAttempts = o.int("tpask_attempts", 0),
+            sneakingToUnmount = o.bool("sneaking_to_unmount", false),
+            unmountSneakCount = o.int("unmount_sneak_count", 0),
+            lastUnmountReason = o.str("last_unmount_reason"),
             targetX = pos?.numOrNull("x"),
             targetY = pos?.numOrNull("y"),
             targetZ = pos?.numOrNull("z"),
@@ -523,7 +659,7 @@ object RustBotApi {
         )
     }
 
-    /** 开启追随：`follow_player_start`（可带 distance / interact_interval_ms / replan_interval_ms）。 */
+    /** 开启追随：`follow_player_start`（默认只用游戏内实时实体坐标 + /tpask，可选开启地图网站远距引导与队形）。 */
     fun followPlayerStart(
         baseUrl: String,
         token: String,
@@ -531,17 +667,345 @@ object RustBotApi {
         player: String,
         distance: Double = 2.0,
         useTpask: Boolean = true,
+        useExternalPos: Boolean = false,
+        formation: String = "stack",
+        formationSpacing: Double = 1.8,
     ): ApiResult<RustFollowStatus> = when (
         val r = callRpc(
             baseUrl, token, instanceId, "follow_player_start",
             JSONObject()
                 .put("player", player)
                 .put("distance", distance.coerceIn(1.0, 6.0))
-                .put("tpask", useTpask),
+                .put("tpask", useTpask)
+                .put("use_external_pos", useExternalPos)
+                .put("formation", formation)
+                .put("formation_spacing", formationSpacing.coerceIn(0.8, 6.0)),
         )
     ) {
         is ApiResult.Err -> r
         is ApiResult.Ok -> ApiResult.Ok(parseFollowStatus(r.data))
+    }
+
+    /** 实时热更新单 Bot 追随配置/队形：`follow_player_config`。 */
+    fun followPlayerConfig(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        formation: String? = null,
+        formationSpacing: Double? = null,
+    ): ApiResult<RustFollowStatus> {
+        val params = JSONObject()
+        if (!formation.isNullOrBlank()) params.put("formation", formation)
+        if (formationSpacing != null) params.put("formation_spacing", formationSpacing.coerceIn(0.8, 6.0))
+        return when (val r = callRpc(baseUrl, token, instanceId, "follow_player_config", params)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> ApiResult.Ok(parseFollowStatus(r.data))
+        }
+    }
+
+    private fun parseHistoryItem(o: JSONObject): FollowHistoryItem {
+        val botIds = ArrayList<String>()
+        o.optJSONArray("bot_ids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i, "")
+                if (id.isNotBlank()) botIds.add(id)
+            }
+        }
+        return FollowHistoryItem(
+            player = o.str("player"),
+            lastFollowedAt = o.str("last_followed_at"),
+            followCount = o.int("follow_count", 1),
+            formation = o.str("formation").ifBlank { "stack" },
+            formationSpacing = o.numOrNull("formation_spacing") ?: 1.8,
+            distance = o.numOrNull("distance") ?: 2.0,
+            useTpask = o.bool("use_tpask", true),
+            useExternalPos = o.bool("use_external_pos", false),
+            botIds = botIds,
+        )
+    }
+
+    /** 追随统一管理总览：`GET /api/app/follow/overview`（后端走内存实时快照，支持高频轮询）。 */
+    fun followOverview(baseUrl: String, token: String, force: Boolean = false): ApiResult<FollowOverview> {
+        val path = if (force) "/api/app/follow/overview?force=true" else "/api/app/follow/overview"
+        return when (val r = ApiClient.request("GET", baseUrl, path, null, token)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> runCatching {
+                val root = r.data
+                val sumObj = root.optJSONObject("summary") ?: JSONObject()
+                val summary = FollowOverviewSummary(
+                    totalBots = sumObj.int("total_bots", 0),
+                    connectedBots = sumObj.int("connected_bots", 0),
+                    followingBots = sumObj.int("following_bots", 0),
+                    ridingBots = sumObj.int("riding_bots", 0),
+                    sneakingBots = sumObj.int("sneaking_bots", 0),
+                    targetCount = sumObj.int("target_count", 0),
+                )
+                val bots = ArrayList<FollowBotEntry>()
+                root.optJSONArray("bots")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val followObj = o.optJSONObject("follow")
+                        bots.add(
+                            FollowBotEntry(
+                                instanceId = o.str("instance_id"),
+                                botId = o.str("bot_id"),
+                                slug = o.str("slug"),
+                                displayName = o.str("display_name"),
+                                mcUsername = o.str("mc_username"),
+                                status = o.str("status"),
+                                wsConnected = o.bool("ws_connected", false),
+                                follow = followObj?.let(::parseFollowStatus),
+                                error = o.str("error"),
+                            )
+                        )
+                    }
+                }
+                val targets = ArrayList<FollowTargetGroup>()
+                root.optJSONArray("targets")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val refs = ArrayList<FollowTargetBotRef>()
+                        o.optJSONArray("bots")?.let { barr ->
+                            for (j in 0 until barr.length()) {
+                                val b = barr.optJSONObject(j) ?: continue
+                                refs.add(
+                                    FollowTargetBotRef(
+                                        instanceId = b.str("instance_id"),
+                                        botId = b.str("bot_id"),
+                                        displayName = b.str("display_name"),
+                                        state = b.str("state"),
+                                        ridingTarget = b.bool("riding_target", false),
+                                        sneakingToUnmount = b.bool("sneaking_to_unmount", false),
+                                        sprinting = b.bool("sprinting", false),
+                                        formation = b.str("formation").ifBlank { "stack" },
+                                        formationIndex = b.int("formation_index", 0),
+                                        formationTotal = b.int("formation_total", 1),
+                                        formationSpacing = b.numOrNull("formation_spacing") ?: 1.8,
+                                        trailPoints = b.int("trail_points", 0),
+                                        targetSource = b.str("target_source"),
+                                        targetEntityVisible = b.bool("target_entity_visible", false),
+                                        distance = b.numOrNull("distance"),
+                                        mountCount = b.int("mount_count", 0),
+                                        dismountCount = b.int("dismount_count", 0),
+                                        unmountSneakCount = b.int("unmount_sneak_count", 0),
+                                        tpaskAttempts = b.int("tpask_attempts", 0),
+                                        lastError = b.str("last_error"),
+                                    )
+                                )
+                            }
+                        }
+                        targets.add(
+                            FollowTargetGroup(
+                                player = o.str("player"),
+                                online = o.bool("online", false),
+                                botCount = o.int("bot_count", refs.size),
+                                ridingCount = o.int("riding_count", 0),
+                                pathingCount = o.int("pathing_count", 0),
+                                sneakingCount = o.int("sneaking_count", 0),
+                                tpaskCount = o.int("tpask_count", 0),
+                                formation = o.str("formation").ifBlank { "stack" },
+                                formationSpacing = o.numOrNull("formation_spacing") ?: 1.8,
+                                bots = refs,
+                            )
+                        )
+                    }
+                }
+                val online = ArrayList<String>()
+                root.optJSONArray("online_players")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val name = arr.optString(i, "")
+                        if (name.isNotBlank()) online.add(name)
+                    }
+                }
+                val history = ArrayList<FollowHistoryItem>()
+                root.optJSONArray("history")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val h = arr.optJSONObject(i) ?: continue
+                        val parsed = parseHistoryItem(h)
+                        if (parsed.player.isNotBlank()) history.add(parsed)
+                    }
+                }
+                val lastFollowed = root.optJSONObject("last_followed")?.let(::parseHistoryItem)
+                    ?: history.firstOrNull()
+                FollowOverview(
+                    summary = summary,
+                    bots = bots,
+                    targets = targets,
+                    onlinePlayers = online,
+                    snapshotAgeMs = root.int("snapshot_age_ms", 0),
+                    lastFollowed = lastFollowed,
+                    history = history,
+                )
+            }.fold(
+                onSuccess = { ApiResult.Ok(it) },
+                onFailure = { ApiResult.Err("解析追随总览失败：${it.message ?: "格式错误"}") },
+            )
+        }
+    }
+
+    /** 一键恢复追随上一个追随过的玩家：`POST /api/app/follow/resume-last`。 */
+    fun followResumeLast(baseUrl: String, token: String): ApiResult<FollowBatchResult> =
+        when (val r = ApiClient.request("POST", baseUrl, "/api/app/follow/resume-last", JSONObject(), token)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> {
+                val o = r.data
+                var firstErr = o.str("error")
+                if (firstErr.isBlank()) {
+                    o.optJSONArray("results")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            if (!item.optBoolean("ok", false)) {
+                                firstErr = item.str("error")
+                                if (firstErr.isNotBlank()) break
+                            }
+                        }
+                    }
+                }
+                ApiResult.Ok(
+                    FollowBatchResult(
+                        okCount = o.int("started", 0),
+                        failCount = o.int("failed", 0),
+                        firstError = firstErr,
+                    )
+                )
+            }
+        }
+
+    /** 删除单条或清空追随历史：`DELETE /api/app/follow/history`。 */
+    fun followDeleteHistory(baseUrl: String, token: String, player: String? = null): ApiResult<JSONObject> {
+        val path = if (!player.isNullOrBlank()) {
+            "/api/app/follow/history?player=${ApiClient.encPath(player.trim())}"
+        } else {
+            "/api/app/follow/history"
+        }
+        return ApiClient.request("DELETE", baseUrl, path, null, token)
+    }
+
+    /** 批量开始追随：`POST /api/app/follow/batch-start`。 */
+    fun followBatchStart(
+        baseUrl: String,
+        token: String,
+        player: String,
+        instanceIds: List<String>,
+        distance: Double = 2.0,
+        useTpask: Boolean = true,
+        useExternalPos: Boolean = false,
+        formation: String = "stack",
+        formationSpacing: Double = 1.8,
+    ): ApiResult<FollowBatchResult> {
+        val ids = org.json.JSONArray()
+        instanceIds.forEach { if (it.isNotBlank()) ids.put(it) }
+        val body = JSONObject()
+            .put("player", player.trim())
+            .put("instance_ids", ids)
+            .put("distance", distance.coerceIn(1.0, 6.0))
+            .put("use_tpask", useTpask)
+            .put("use_external_pos", useExternalPos)
+            .put("formation", formation)
+            .put("formation_spacing", formationSpacing.coerceIn(0.8, 6.0))
+        return when (val r = ApiClient.request("POST", baseUrl, "/api/app/follow/batch-start", body, token)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> {
+                val o = r.data
+                var firstErr = ""
+                o.optJSONArray("results")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (!item.optBoolean("ok", false)) {
+                            firstErr = item.str("error")
+                            if (firstErr.isNotBlank()) break
+                        }
+                    }
+                }
+                ApiResult.Ok(
+                    FollowBatchResult(
+                        okCount = o.int("started", 0),
+                        failCount = o.int("failed", 0),
+                        firstError = firstErr,
+                    )
+                )
+            }
+        }
+    }
+
+    /** 实时切换队形与间距：`POST /api/app/follow/formation`。 */
+    fun followSetFormation(
+        baseUrl: String,
+        token: String,
+        formation: String,
+        player: String? = null,
+        instanceIds: List<String> = emptyList(),
+        formationSpacing: Double? = null,
+    ): ApiResult<FollowBatchResult> {
+        val body = JSONObject().put("formation", formation)
+        if (!player.isNullOrBlank()) body.put("player", player.trim())
+        if (instanceIds.isNotEmpty()) {
+            val ids = org.json.JSONArray()
+            instanceIds.forEach { if (it.isNotBlank()) ids.put(it) }
+            body.put("instance_ids", ids)
+        }
+        if (formationSpacing != null) {
+            body.put("formation_spacing", formationSpacing.coerceIn(0.8, 6.0))
+        }
+        return when (val r = ApiClient.request("POST", baseUrl, "/api/app/follow/formation", body, token)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> {
+                val o = r.data
+                var firstErr = ""
+                o.optJSONArray("results")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (!item.optBoolean("ok", false)) {
+                            firstErr = item.str("error")
+                            if (firstErr.isNotBlank()) break
+                        }
+                    }
+                }
+                ApiResult.Ok(
+                    FollowBatchResult(
+                        okCount = o.int("updated", 0),
+                        failCount = o.int("failed", 0),
+                        firstError = firstErr.ifBlank { o.str("error") },
+                    )
+                )
+            }
+        }
+    }
+
+    /** 批量停止追随：`POST /api/app/follow/batch-stop`。 */
+    fun followBatchStop(
+        baseUrl: String,
+        token: String,
+        instanceIds: List<String> = emptyList(),
+        player: String? = null,
+    ): ApiResult<FollowBatchResult> {
+        val ids = org.json.JSONArray()
+        instanceIds.forEach { if (it.isNotBlank()) ids.put(it) }
+        val body = JSONObject().put("instance_ids", ids)
+        if (!player.isNullOrBlank()) body.put("player", player.trim())
+        return when (val r = ApiClient.request("POST", baseUrl, "/api/app/follow/batch-stop", body, token)) {
+            is ApiResult.Err -> r
+            is ApiResult.Ok -> {
+                val o = r.data
+                var firstErr = ""
+                o.optJSONArray("results")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (!item.optBoolean("ok", false)) {
+                            firstErr = item.str("error")
+                            if (firstErr.isNotBlank()) break
+                        }
+                    }
+                }
+                ApiResult.Ok(
+                    FollowBatchResult(
+                        okCount = o.int("stopped", 0),
+                        failCount = o.int("failed", 0),
+                        firstError = firstErr,
+                    )
+                )
+            }
+        }
     }
 
     fun followPlayerStop(baseUrl: String, token: String, instanceId: String): ApiResult<RustFollowStatus> =
@@ -574,5 +1038,95 @@ object RustBotApi {
             .put("z", z)
         if (world.isNotBlank()) params.put("world", world)
         return callRpc(baseUrl, token, instanceId, "follow_player_update", params)
+    }
+
+    /* ───────────────────────── 附近船只识别与上下船 ───────────────────────── */
+
+    /** 扫描附近船/竹筏及当前乘坐状态：`scan_nearby_boats`。 */
+    fun scanNearbyBoats(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        radius: Double = 8.0,
+    ): ApiResult<RustBoatScanResult> = when (
+        val r = callRpc(
+            baseUrl,
+            token,
+            instanceId,
+            "scan_nearby_boats",
+            JSONObject().put("radius", radius.coerceIn(1.0, 32.0)),
+        )
+    ) {
+        is ApiResult.Err -> r
+        is ApiResult.Ok -> {
+            val o = r.data
+            val arr = o.optJSONArray("boats") ?: JSONArray()
+            val out = ArrayList<RustBoatItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val b = arr.optJSONObject(i) ?: continue
+                out.add(
+                    RustBoatItem(
+                        entityId = b.int("id", b.int("entity_id", 0)),
+                        name = b.str("name"),
+                        isChestBoat = b.bool("is_chest_boat", false),
+                        distance = b.numOrNull("distance"),
+                        x = b.numOrNull("x"),
+                        y = b.numOrNull("y"),
+                        z = b.numOrNull("z"),
+                        passengerCount = b.int("passenger_count", 0),
+                        maxSeats = b.int("max_seats", 2),
+                        isFull = b.bool("is_full", false),
+                        selfRiding = b.bool("self_riding", false),
+                    )
+                )
+            }
+            val vid = if (o.has("vehicle_id") && !o.isNull("vehicle_id")) o.optInt("vehicle_id") else null
+            ApiResult.Ok(
+                RustBoatScanResult(
+                    inVehicle = o.bool("in_vehicle", false),
+                    vehicleId = vid,
+                    currentVehicleName = o.str("current_vehicle_name"),
+                    inBoat = o.bool("in_boat", false),
+                    boats = out,
+                )
+            )
+        }
+    }
+
+    /** 坐上指定 ID 或 radius 内最近的有空位船只：`mount_boat`。 */
+    fun mountBoat(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+        entityId: Int? = null,
+        radius: Double = 6.0,
+    ): ApiResult<JSONObject> {
+        val params = JSONObject().put("radius", radius.coerceIn(1.0, 32.0))
+        if (entityId != null && entityId > 0) params.put("entity_id", entityId)
+        return when (val r = callRpc(baseUrl, token, instanceId, "mount_boat", params)) {
+            is ApiResult.Err -> ApiResult.Err(boatReasonZh(r.message), r.code)
+            is ApiResult.Ok -> r
+        }
+    }
+
+    /** 下船 / 离开当前载具：`dismount_boat`。 */
+    fun dismountBoat(
+        baseUrl: String,
+        token: String,
+        instanceId: String,
+    ): ApiResult<JSONObject> = when (val r = callRpc(baseUrl, token, instanceId, "dismount_boat")) {
+        is ApiResult.Err -> ApiResult.Err(boatReasonZh(r.message), r.code)
+        is ApiResult.Ok -> r
+    }
+
+    private fun boatReasonZh(raw: String): String = when (raw.trim().uppercase()) {
+        "NO_BOAT" -> "附近没有检测到船或竹筏"
+        "BOAT_FULL" -> "目标船只已坐满，没有空位"
+        "BOAT_NOT_FOUND" -> "目标船只已离开或被销毁"
+        "NOT_BOAT" -> "目标实体不是船或竹筏"
+        "ALREADY_IN_VEHICLE" -> "Bot 当前已在其他载具中，请先下船"
+        "MOUNT_TIMEOUT" -> "上船超时（可能距离过远、被阻挡或船已满）"
+        "DISMOUNT_TIMEOUT" -> "下船超时，请重试"
+        else -> raw
     }
 }

@@ -186,6 +186,7 @@ fun MainScreen(
                         onBack = { closeOverlay() },
                         onOpenProjection = { openOverlay("projection", true, null) },
                         onOpenAutoTrade = { openOverlay("auto_trade", true, null) },
+                        onOpenFollowPlayer = { openOverlay("follow_player", true, null) },
                         onOpenWarehouse = { openOverlay("warehouse", true, null) },
                         onOpenMapArt = { openMapArt("") },
                         onOpenTaskManage = {
@@ -215,6 +216,12 @@ fun MainScreen(
                         onBack = { closeOverlay() },
                         onUnauthorized = onUnauthorized,
                     )
+                    "follow_player" -> FollowPlayerScreen(
+                        session = session,
+                        onBack = { closeOverlay() },
+                        onOpenBot = { botKey, initialTab -> openBotById(botKey, initialTab) },
+                        onUnauthorized = onUnauthorized,
+                    )
                     "warehouse" -> WarehouseScreen(
                         session = session,
                         initialWarehouseId = overlayWarehouseId,
@@ -239,6 +246,7 @@ fun MainScreen(
                     onOpenProjection = { openOverlay("projection", false, null) },
                     onOpenWarehouse = { whId -> openOverlay("warehouse", false, whId) },
                     onOpenAutoTrade = { openOverlay("auto_trade", false, null) },
+                    onOpenFollowPlayer = { openOverlay("follow_player", false, null) },
                     onOpenMf = {
                         botDetailId = null
                         statusEngine = null

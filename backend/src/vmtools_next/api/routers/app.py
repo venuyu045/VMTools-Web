@@ -3692,6 +3692,8 @@ _APP_BOT_RPC_ALLOWLIST: set[str] = {
     "send_chat", "run_command", "send_command_checked",
     # 插件与挂机热控
     "plugin_status", "plugin_configure",
+    # 自动进食（副手 / 快捷栏 / 主背包）
+    "auto_eat_status", "auto_eat_configure", "auto_eat_start", "auto_eat_stop", "eat_now",
     # 战斗 / 实体
     "get_nearby_entities", "attack", "attack_entity",
     "set_auto_attack", "combat_start", "set_combat_mode",
@@ -3702,6 +3704,7 @@ _APP_BOT_RPC_ALLOWLIST: set[str] = {
     "follow_player_stop", "follow_stop",
     "follow_player_status", "follow_status",
     "follow_player_update", "follow_update",
+    "follow_player_config", "follow_config",
     # 背包 / 容器 / 窗口
     "get_inventory", "get_inventory_snapshot", "select_hotbar_slot",
     "select_hotbar_item", "set_quick_bar_slot", "drop_held_item",
@@ -3728,6 +3731,8 @@ _APP_BOT_RPC_ALLOWLIST: set[str] = {
     "villager_trade_scan", "villager_mount_nearest_minecart",
     "villager_trade_burst", "villager_trade_state",
     "villager_trade_cleanup",
+    # 船只识别与上下船
+    "scan_nearby_boats", "mount_boat", "dismount_vehicle", "dismount_boat",
     # Servux / 睡眠 / 时间
     "servux_handshake", "preview_container_at",
     "servux_entity_request", "preview_entity_at",
@@ -3735,6 +3740,8 @@ _APP_BOT_RPC_ALLOWLIST: set[str] = {
     # 冰船竞速（兼容扩展）
     "iceboat_load_plan", "iceboat_start", "iceboat_stop",
     "iceboat_status", "iceboat_unload",
+    # 挂机内置插件开关（auto_afk / auto_afkfarm / auto_afk_super / auto_respawn，默认关闭）
+    "plugin_status", "plugin_configure",
 }
 
 
@@ -3751,8 +3758,9 @@ _FOLLOW_METHODS = (
     _FOLLOW_START_METHODS
     | _FOLLOW_STOP_METHODS
     | _FOLLOW_STATUS_METHODS
-    | {"follow_player_update", "follow_update"}
+    | {"follow_player_update", "follow_update", "follow_player_config", "follow_config"}
 )
+_BOAT_METHODS = {"scan_nearby_boats", "mount_boat", "dismount_vehicle", "dismount_boat"}
 
 
 def _lookup_online_player_position(player: str) -> Optional[dict]:
@@ -3791,6 +3799,16 @@ def _update_follow_feeder(
         if not (is_start or is_status):
             return
         if not isinstance(resp, dict) or resp.get("success") is False or not resp.get("enabled"):
+            if feeder.is_running(instance_id):
+                feeder.stop(instance_id)
+            return
+        # 仅在显式开启外部 BlueMap 坐标引导时才喂送地图网站坐标，避免延迟导致在旧位置打转
+        use_external = bool(
+            resp.get("use_external_pos")
+            if "use_external_pos" in resp
+            else params.get("use_external_pos", False)
+        )
+        if not use_external:
             if feeder.is_running(instance_id):
                 feeder.stop(instance_id)
             return
@@ -3862,11 +3880,18 @@ async def app_bot_rpc(
         params = dict(body.params or {})
         if method in _FOLLOW_METHODS and bot_id:
             params.setdefault("bot_id", bot_id)
+        if method in _BOAT_METHODS and bot_id:
+            params.setdefault("bot_id", bot_id)
         if method in _FOLLOW_START_METHODS:
+            want_external = bool(
+                params.get("use_external_pos")
+                if "use_external_pos" in params
+                else params.get("external_pos", False)
+            )
             player_name = str(
                 params.get("player") or params.get("name") or params.get("target") or ""
             ).strip()
-            if player_name and not all(k in params for k in ("x", "y", "z")):
+            if want_external and player_name and not all(k in params for k in ("x", "y", "z")):
                 pos = _lookup_online_player_position(player_name)
                 if pos:
                     params["x"] = pos["x"]
@@ -3876,6 +3901,42 @@ async def app_bot_rpc(
         resp = await client._send_request(method, params, timeout=float(body.timeout))
         if method in _FOLLOW_METHODS:
             _update_follow_feeder(instance_id, bot_id, pool, method, params, resp)
+            try:
+                from vmtools_next.core.follow_coordinator import get_follow_coordinator
+
+                coord = get_follow_coordinator()
+                ok_resp = isinstance(resp, dict) and resp.get("success", True) is not False
+                if ok_resp and method in _FOLLOW_START_METHODS:
+                    target_p = str(resp.get("player") or params.get("player") or params.get("name") or params.get("target") or "").strip()
+                    if target_p:
+                        coord.history.record_follow(
+                            target_p,
+                            formation=str(resp.get("formation") or params.get("formation") or "stack"),
+                            formation_spacing=resp.get("formation_spacing") or params.get("formation_spacing"),
+                            distance=resp.get("stop_distance") or params.get("distance"),
+                            use_tpask=bool(resp.get("use_tpask", params.get("tpask", True))),
+                            use_external_pos=bool(resp.get("use_external_pos", params.get("use_external_pos", False))),
+                            bot_ids=[instance_id],
+                            merge_bots=True,
+                        )
+                    await coord.sync_now()
+                elif ok_resp and method in _FOLLOW_STOP_METHODS:
+                    await coord.sync_now()
+                elif ok_resp and method in ("follow_player_config", "follow_config"):
+                    target_p = str(resp.get("player") or "").strip()
+                    if target_p and params.get("formation"):
+                        coord.set_target_config(
+                            target_p,
+                            formation=str(params.get("formation")),
+                            formation_spacing=params.get("formation_spacing"),
+                        )
+                        coord.history.update_formation(
+                            target_p,
+                            str(params.get("formation")),
+                            params.get("formation_spacing"),
+                        )
+            except Exception as coord_exc:
+                logger.debug("follow coordinator rpc hook failed: %s", coord_exc)
         return {
             "ok": True,
             "success": True,
@@ -3895,3 +3956,566 @@ async def app_bot_rpc(
             "method": method,
             "error": str(exc),
         }
+
+
+# ─────────────────────── 自动追随玩家统一管理 ───────────────────────
+
+_VALID_FOLLOW_FORMATIONS = {"stack", "trail", "crowd", "line", "v_shape"}
+
+
+class AppFollowBatchStartRequest(BaseModel):
+    player: str = Field(..., min_length=1, max_length=32)
+    instance_ids: list[str] = Field(..., min_length=1, max_length=32)
+    distance: float = Field(default=2.0, ge=1.0, le=6.0)
+    use_tpask: bool = True
+    use_external_pos: bool = False
+    formation: str = Field(default="stack", max_length=24)
+    formation_spacing: float = Field(default=1.8, ge=0.8, le=6.0)
+
+
+class AppFollowFormationRequest(BaseModel):
+    formation: str = Field(..., min_length=1, max_length=24)
+    player: Optional[str] = Field(default=None, max_length=32)
+    instance_ids: list[str] = Field(default_factory=list, max_length=64)
+    formation_spacing: Optional[float] = Field(default=None, ge=0.8, le=6.0)
+
+
+class AppFollowBatchStopRequest(BaseModel):
+    instance_ids: list[str] = Field(default_factory=list, max_length=64)
+    player: Optional[str] = Field(default=None, max_length=32)
+
+
+def _lookup_bluemap_online_names() -> list[str]:
+    """读取 BlueMap 监控缓存的在线玩家名（不可用时返回空列表）。"""
+    try:
+        from vmtools_next.main import get_bluemap_monitor
+
+        monitor = get_bluemap_monitor()
+        if monitor is not None and isinstance(getattr(monitor, "_previous_players", None), dict):
+            return [
+                str(p.get("name") or k).strip()
+                for k, p in monitor._previous_players.items()
+                if isinstance(p, dict) and str(p.get("name") or k).strip()
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def _summarize_follow_overview(
+    bots: list[dict],
+    extra_online_players: Optional[list[str]] = None,
+) -> dict:
+    """将多个 Rust Bot 的追随状态聚合成被追随者分组、在线玩家与统计摘要。"""
+    online_by_lower: dict[str, str] = {}
+    for name in (extra_online_players or []):
+        clean = str(name or "").strip()
+        if clean:
+            online_by_lower.setdefault(clean.lower(), clean)
+
+    target_buckets: dict[str, dict] = {}
+    connected_bots = 0
+    following_bots = 0
+    riding_bots = 0
+    sneaking_bots = 0
+
+    for item in bots:
+        if item.get("ws_connected"):
+            connected_bots += 1
+        st = item.get("follow") or {}
+        if not isinstance(st, dict):
+            st = {}
+        for name in (st.get("online_players") or []):
+            clean = str(name or "").strip()
+            if clean:
+                online_by_lower.setdefault(clean.lower(), clean)
+        if not st.get("enabled"):
+            continue
+        following_bots += 1
+        state = str(st.get("state") or "").strip().lower()
+        is_riding = bool(st.get("riding_target"))
+        is_sneaking = bool(st.get("sneaking_to_unmount")) or state in ("unmounting_sneak", "unmounting_stand")
+        if is_riding:
+            riding_bots += 1
+        if is_sneaking:
+            sneaking_bots += 1
+        target_name = str(st.get("player") or "").strip()
+        if not target_name:
+            continue
+        key = target_name.lower()
+        bucket = target_buckets.get(key)
+        if bucket is None:
+            bucket = {
+                "player": target_name,
+                "online": key in online_by_lower,
+                "bot_count": 0,
+                "riding_count": 0,
+                "pathing_count": 0,
+                "sneaking_count": 0,
+                "tpask_count": 0,
+                "formation": str(st.get("formation") or "stack"),
+                "formation_spacing": float(st.get("formation_spacing") or 1.8),
+                "bots": [],
+            }
+            target_buckets[key] = bucket
+        bucket["bot_count"] += 1
+        if is_riding:
+            bucket["riding_count"] += 1
+        elif is_sneaking:
+            bucket["sneaking_count"] += 1
+        elif state in ("pathing", "pathing_partial", "path_waiting", "in_range_waiting", "in_formation", "interacting", "switching_hand", "clearing_hand"):
+            bucket["pathing_count"] += 1
+        elif state == "tpask_requested":
+            bucket["tpask_count"] += 1
+        bucket["bots"].append({
+            "instance_id": item.get("instance_id"),
+            "bot_id": item.get("bot_id"),
+            "display_name": item.get("display_name") or item.get("slug") or item.get("bot_id"),
+            "state": state,
+            "riding_target": is_riding,
+            "sneaking_to_unmount": is_sneaking,
+            "sprinting": bool(st.get("sprinting")),
+            "formation": str(st.get("formation") or "stack"),
+            "formation_index": int(st.get("formation_index") or 0),
+            "formation_total": int(st.get("formation_total") or 1),
+            "formation_spacing": float(st.get("formation_spacing") or 1.8),
+            "trail_points": int(st.get("trail_points") or 0),
+            "target_source": str(st.get("target_source") or "none"),
+            "target_entity_visible": bool(st.get("target_entity_visible")),
+            "distance": st.get("distance"),
+            "mount_count": int(st.get("mount_count") or 0),
+            "dismount_count": int(st.get("dismount_count") or 0),
+            "unmount_sneak_count": int(st.get("unmount_sneak_count") or 0),
+            "tpask_attempts": int(st.get("tpask_attempts") or 0),
+            "last_error": str(st.get("last_error") or ""),
+        })
+
+    for key, bucket in target_buckets.items():
+        bucket["online"] = key in online_by_lower
+        bucket["bots"].sort(key=lambda b: (int(b.get("formation_index") or 0), str(b.get("display_name") or "").lower()))
+
+    targets = sorted(
+        target_buckets.values(),
+        key=lambda t: (-int(t["bot_count"]), str(t["player"]).lower()),
+    )
+    online_players = sorted(online_by_lower.values(), key=lambda s: s.lower())
+    return {
+        "summary": {
+            "total_bots": len(bots),
+            "connected_bots": connected_bots,
+            "following_bots": following_bots,
+            "riding_bots": riding_bots,
+            "sneaking_bots": sneaking_bots,
+            "target_count": len(targets),
+        },
+        "bots": bots,
+        "targets": targets,
+        "online_players": online_players,
+    }
+
+
+def _load_rust_instances(db: Session) -> list[MccInstanceModel]:
+    rows = (
+        db.query(MccInstanceModel)
+        .filter(
+            MccInstanceModel.deleted_at.is_(None),
+            MccInstanceModel.bot_engine == "rust_afk",
+        )
+        .all()
+    )
+    return sorted(
+        rows,
+        key=lambda i: (str(i.display_name or i.slug or i.bot_id or "").lower(), str(i.instance_id)),
+    )
+
+
+@router.get("/follow/overview")
+async def app_follow_overview(
+    force: bool = False,
+    _user=Depends(require_admin),
+):
+    """聚合全部 Rust Bot 的自动追随状态、被追随玩家分组、追随历史与在线玩家列表（优先秒回协调器实时快照）。"""
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+
+    coord = get_follow_coordinator()
+    bots, snapshot_age_ms = await coord.get_snapshot(max_age_s=0.0 if force else 1.2)
+    data = _summarize_follow_overview(bots, extra_online_players=_lookup_bluemap_online_names())
+    history = coord.history.list_history()
+    last_followed = history[0] if history else None
+    return {
+        "ok": True,
+        "success": True,
+        "snapshot_age_ms": snapshot_age_ms,
+        "last_followed": last_followed,
+        "history": history,
+        **data,
+    }
+
+
+@router.get("/follow/history")
+async def app_follow_history(_user=Depends(require_admin)):
+    """查询追随历史（按最近时间倒序，第 1 条即上一个追随过的玩家）。"""
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+
+    history = get_follow_coordinator().history.list_history()
+    return {
+        "ok": True,
+        "success": True,
+        "last_followed": history[0] if history else None,
+        "history": history,
+    }
+
+
+@router.delete("/follow/history")
+async def app_follow_history_delete(
+    player: Optional[str] = None,
+    _user=Depends(require_admin),
+):
+    """删除单条追随历史（指定 player）或清空全部历史。"""
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+
+    store = get_follow_coordinator().history
+    if player and str(player).strip():
+        removed = store.remove(str(player).strip())
+        return {"ok": True, "success": True, "removed": 1 if removed else 0, "history": store.list_history()}
+    removed = store.clear()
+    return {"ok": True, "success": True, "removed": removed, "history": store.list_history()}
+
+
+@router.post("/follow/resume-last")
+async def app_follow_resume_last(
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """一键恢复追随上一个追随过的玩家（自动沿用上次队形、间距、距离与仍在线的 Bot）。"""
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+    from vmtools_next.main import get_pool_for_engine
+
+    coord = get_follow_coordinator()
+    last = coord.history.get_last()
+    if not last:
+        return {"ok": False, "success": False, "error": "暂无追随历史记录", "started": 0, "failed": 0, "results": []}
+
+    pool = get_pool_for_engine("rust_afk")
+    instances = _load_rust_instances(db)
+    online_ids: list[str] = []
+    for inst in instances:
+        bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+        client = pool.get_client(bot_id) if pool is not None else None
+        if client is not None and getattr(client, "is_connected", False):
+            online_ids.append(inst.instance_id)
+
+    prev_ids = [iid for iid in (last.get("bot_ids") or []) if iid in online_ids]
+    target_ids = prev_ids if prev_ids else online_ids[:1]
+    if not target_ids:
+        return {"ok": False, "success": False, "error": "当前没有在线的 Rust Bot", "started": 0, "failed": 0, "results": []}
+
+    req = AppFollowBatchStartRequest(
+        player=str(last["player"]),
+        instance_ids=target_ids,
+        distance=float(last.get("distance") or 2.0),
+        use_tpask=bool(last.get("use_tpask", True)),
+        use_external_pos=bool(last.get("use_external_pos", False)),
+        formation=str(last.get("formation") or "stack"),
+        formation_spacing=float(last.get("formation_spacing") or 1.8),
+    )
+    return await app_follow_batch_start(req, db=db, _user=_user)
+
+
+@router.post("/follow/batch-start")
+async def app_follow_batch_start(
+    body: AppFollowBatchStartRequest,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """批量指派/增派多个 Rust Bot 追随同一位玩家，完成后立即经协调器统一重排全组槽位。"""
+    import asyncio
+
+    player = str(body.player or "").strip()
+    if not player or any(ch.isspace() or ord(ch) < 32 for ch in player):
+        raise HTTPException(status_code=400, detail="目标玩家名非法")
+
+    want_ids = list(dict.fromkeys(str(i).strip() for i in body.instance_ids if str(i).strip()))
+    if not want_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个 Bot")
+    formation = str(body.formation or "stack").strip().lower()
+    if formation not in _VALID_FOLLOW_FORMATIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的队形: {formation}")
+    spacing = max(0.8, min(6.0, float(body.formation_spacing)))
+
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+    from vmtools_next.main import get_pool_for_engine
+
+    coord = get_follow_coordinator()
+    coord.set_target_config(player, formation=formation, formation_spacing=spacing)
+
+    pool = get_pool_for_engine("rust_afk")
+    inst_map = {i.instance_id: i for i in _load_rust_instances(db)}
+
+    # 合并组内已在追随同一玩家的 Bot，避免增派时新 Bot 抢占 0 号位
+    snap_bots, _ = await coord.get_snapshot(max_age_s=2.0)
+    existing_ids = [
+        str(b.get("instance_id") or "")
+        for b in snap_bots
+        if b.get("ws_connected")
+        and isinstance(b.get("follow"), dict)
+        and b["follow"].get("enabled")
+        and str(b["follow"].get("player") or "").strip().lower() == player.lower()
+    ]
+    merged_ids = list(dict.fromkeys(existing_ids + want_ids))
+    merged_ids.sort(
+        key=lambda iid: (
+            str(inst_map[iid].display_name or inst_map[iid].slug or iid).lower()
+            if iid in inst_map
+            else iid.lower(),
+            iid,
+        )
+    )
+    slot_map = {iid: idx for idx, iid in enumerate(merged_ids)}
+    total_count = len(merged_ids)
+
+    async def _start_one(iid: str) -> dict:
+        inst = inst_map.get(iid)
+        if inst is None:
+            return {"instance_id": iid, "ok": False, "error": "实例不存在或不是 Rust Bot"}
+        bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+        client = pool.get_client(bot_id) if pool is not None else None
+        if client is None or not getattr(client, "is_connected", False):
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": "Bot 当前未连接 WS"}
+        params: dict[str, Any] = {
+            "bot_id": bot_id,
+            "player": player,
+            "distance": max(1.0, min(6.0, float(body.distance))),
+            "tpask": bool(body.use_tpask),
+            "use_external_pos": bool(body.use_external_pos),
+            "formation": formation,
+            "formation_index": slot_map.get(iid, 0),
+            "formation_total": total_count,
+            "formation_spacing": spacing,
+        }
+        if body.use_external_pos:
+            pos = _lookup_online_player_position(player)
+            if pos:
+                params["x"] = pos["x"]
+                params["y"] = pos["y"]
+                params["z"] = pos["z"]
+                params["world"] = pos.get("world") or ""
+        try:
+            resp = await client._send_request("follow_player_start", params, timeout=8.0)
+            ok = isinstance(resp, dict) and resp.get("success", True) is not False
+            if ok:
+                _update_follow_feeder(iid, bot_id, pool, "follow_player_start", params, resp)
+            err = "" if ok else str((resp or {}).get("error") or (resp or {}).get("reason") or "开启失败")
+            return {"instance_id": iid, "bot_id": bot_id, "ok": ok, "error": err, "follow": resp if ok else None}
+        except Exception as exc:
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": str(exc)}
+
+    results = list(await asyncio.gather(*(_start_one(iid) for iid in want_ids)))
+    started_ids = [r["instance_id"] for r in results if r["ok"]]
+    started = len(started_ids)
+    failed = len(results) - started
+    if started > 0:
+        coord.history.record_follow(
+            player,
+            formation=formation,
+            formation_spacing=spacing,
+            distance=float(body.distance),
+            use_tpask=bool(body.use_tpask),
+            use_external_pos=bool(body.use_external_pos),
+            bot_ids=list(dict.fromkeys(existing_ids + started_ids)),
+            merge_bots=False,
+        )
+        await coord.sync_now()
+    return {
+        "ok": started > 0 or failed == 0,
+        "success": started > 0 or failed == 0,
+        "player": player,
+        "formation": formation,
+        "formation_spacing": spacing,
+        "started": started,
+        "failed": failed,
+        "results": results,
+    }
+
+
+@router.post("/follow/formation")
+async def app_follow_set_formation(
+    body: AppFollowFormationRequest,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """实时切换多 Bot 追随队形与间距（无需停止/重启追随），自动按顺序分配槽位并同步历史默认队形。"""
+    import asyncio
+
+    formation = str(body.formation or "").strip().lower()
+    if formation not in _VALID_FOLLOW_FORMATIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的队形: {formation}（可选 stack / trail / crowd / line / v_shape）",
+        )
+
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+    from vmtools_next.main import get_pool_for_engine
+
+    coord = get_follow_coordinator()
+    if body.player and str(body.player).strip():
+        coord.set_target_config(
+            str(body.player).strip(),
+            formation=formation,
+            formation_spacing=body.formation_spacing,
+        )
+        coord.history.update_formation(
+            str(body.player).strip(),
+            formation,
+            body.formation_spacing,
+        )
+
+    pool = get_pool_for_engine("rust_afk")
+    instances = _load_rust_instances(db)
+    inst_map = {i.instance_id: i for i in instances}
+
+    want_ids = list(dict.fromkeys(str(i).strip() for i in (body.instance_ids or []) if str(i).strip()))
+    filter_player = str(body.player or "").strip().lower()
+
+    if want_ids:
+        target_ids = [iid for iid in want_ids if iid in inst_map]
+    else:
+        async def _match_one(inst: MccInstanceModel) -> Optional[str]:
+            bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+            client = pool.get_client(bot_id) if pool is not None else None
+            if client is None or not getattr(client, "is_connected", False):
+                return None
+            try:
+                resp = await client._send_request("follow_player_status", {"bot_id": bot_id}, timeout=2.0)
+                if not isinstance(resp, dict) or not resp.get("enabled"):
+                    return None
+                if filter_player and str(resp.get("player") or "").strip().lower() != filter_player:
+                    return None
+                return inst.instance_id
+            except Exception:
+                return None
+
+        found = await asyncio.gather(*(_match_one(i) for i in instances)) if instances else []
+        target_ids = [iid for iid in found if iid]
+
+    # 按实例展示名稳定排序，保证每次切换队形时槽位顺序清晰一致
+    target_ids.sort(key=lambda iid: (str(inst_map[iid].display_name or inst_map[iid].slug or iid).lower(), iid))
+    total = len(target_ids)
+    if total == 0:
+        return {
+            "ok": False,
+            "success": False,
+            "formation": formation,
+            "updated": 0,
+            "failed": 0,
+            "error": "未找到匹配的追随中 Bot",
+            "results": [],
+        }
+
+    async def _apply_one(idx: int, iid: str) -> dict:
+        inst = inst_map[iid]
+        bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+        client = pool.get_client(bot_id) if pool is not None else None
+        if client is None or not getattr(client, "is_connected", False):
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": "Bot 当前未连接 WS"}
+        params: dict[str, Any] = {
+            "bot_id": bot_id,
+            "formation": formation,
+            "formation_index": idx,
+            "formation_total": total,
+        }
+        if body.formation_spacing is not None:
+            params["formation_spacing"] = max(0.8, min(6.0, float(body.formation_spacing)))
+        try:
+            resp = await client._send_request("follow_player_config", params, timeout=5.0)
+            ok = isinstance(resp, dict) and resp.get("success", True) is not False
+            err = "" if ok else str((resp or {}).get("error") or (resp or {}).get("reason") or "切换队形失败")
+            return {"instance_id": iid, "bot_id": bot_id, "ok": ok, "error": err, "slot": idx, "total": total}
+        except Exception as exc:
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": str(exc)}
+
+    results = list(await asyncio.gather(*(_apply_one(idx, iid) for idx, iid in enumerate(target_ids))))
+    updated = sum(1 for r in results if r["ok"])
+    failed = len(results) - updated
+    await coord.sync_now()
+    return {
+        "ok": updated > 0 or failed == 0,
+        "success": updated > 0 or failed == 0,
+        "formation": formation,
+        "formation_spacing": body.formation_spacing,
+        "updated": updated,
+        "failed": failed,
+        "results": results,
+    }
+
+
+@router.post("/follow/batch-stop")
+async def app_follow_batch_stop(
+    body: AppFollowBatchStopRequest,
+    db: Session = Depends(get_db),
+    _user=Depends(require_admin),
+):
+    """批量停止追随：完成后立即触发协调器让组内剩余 Bot 自动补位重排。"""
+    import asyncio
+
+    from vmtools_next.core.follow_coordinator import get_follow_coordinator
+    from vmtools_next.main import get_pool_for_engine
+
+    coord = get_follow_coordinator()
+    pool = get_pool_for_engine("rust_afk")
+    instances = _load_rust_instances(db)
+    inst_map = {i.instance_id: i for i in instances}
+
+    want_ids = list(dict.fromkeys(str(i).strip() for i in (body.instance_ids or []) if str(i).strip()))
+    filter_player = str(body.player or "").strip().lower()
+
+    target_ids: list[str]
+    if want_ids:
+        target_ids = want_ids
+    else:
+        async def _check_one(inst: MccInstanceModel) -> Optional[str]:
+            bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+            client = pool.get_client(bot_id) if pool is not None else None
+            if client is None or not getattr(client, "is_connected", False):
+                return None
+            try:
+                resp = await client._send_request("follow_player_status", {"bot_id": bot_id}, timeout=2.0)
+                if not isinstance(resp, dict) or not resp.get("enabled"):
+                    return None
+                if filter_player and str(resp.get("player") or "").strip().lower() != filter_player:
+                    return None
+                return inst.instance_id
+            except Exception:
+                return None
+
+        found = await asyncio.gather(*(_check_one(i) for i in instances)) if instances else []
+        target_ids = [iid for iid in found if iid]
+
+    async def _stop_one(iid: str) -> dict:
+        inst = inst_map.get(iid)
+        if inst is None:
+            return {"instance_id": iid, "ok": False, "error": "实例不存在或不是 Rust Bot"}
+        bot_id = str(inst.bot_id or inst.slug or inst.instance_id)
+        client = pool.get_client(bot_id) if pool is not None else None
+        if client is None or not getattr(client, "is_connected", False):
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": "Bot 当前未连接 WS"}
+        try:
+            resp = await client._send_request("follow_player_stop", {"bot_id": bot_id}, timeout=6.0)
+            _update_follow_feeder(iid, bot_id, pool, "follow_player_stop", {}, resp)
+            ok = isinstance(resp, dict) and resp.get("success", True) is not False
+            err = "" if ok else str((resp or {}).get("error") or "停止失败")
+            return {"instance_id": iid, "bot_id": bot_id, "ok": ok, "error": err}
+        except Exception as exc:
+            return {"instance_id": iid, "bot_id": bot_id, "ok": False, "error": str(exc)}
+
+    results = list(await asyncio.gather(*(_stop_one(iid) for iid in target_ids))) if target_ids else []
+    stopped = sum(1 for r in results if r["ok"])
+    failed = len(results) - stopped
+    await coord.sync_now()
+    return {
+        "ok": True,
+        "success": True,
+        "stopped": stopped,
+        "failed": failed,
+        "results": results,
+    }

@@ -41,6 +41,7 @@ fun FeatureHubScreen(
     onBack: () -> Unit,
     onOpenProjection: () -> Unit,
     onOpenAutoTrade: () -> Unit,
+    onOpenFollowPlayer: () -> Unit = {},
     onOpenWarehouse: () -> Unit,
     onOpenMapArt: () -> Unit,
     onOpenTaskManage: () -> Unit = {},
@@ -100,6 +101,15 @@ fun FeatureHubScreen(
             title = "自动交易",
             subtitle = "村民自动交易 · 开关 / 运行状态 / 参数",
             onClick = onOpenAutoTrade,
+        )
+        Spacer(Modifier.height(8.dp))
+        FeatureEntryCard(
+            iconRes = R.drawable.ic_nav_profile,
+            iconBg = VmColors.InfoBg,
+            iconFg = VmColors.Info,
+            title = "自动追随",
+            subtitle = "管理被追随玩家 · 多 Bot 骑乘追随 · 蹲下防滞空传送",
+            onClick = onOpenFollowPlayer,
         )
 
         Spacer(Modifier.height(10.dp))

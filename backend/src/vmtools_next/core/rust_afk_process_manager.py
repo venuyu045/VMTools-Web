@@ -182,6 +182,17 @@ class RustAfkProcessManager(MineflayerProcessManager):
                 _profile = "normal"
             _enable_world = "0" if _profile in ("afk", "ultra_afk") else "1"
             _status_ms = "15000" if _profile == "ultra_afk" else ("10000" if _profile == "afk" else "5000")
+            # 自动 /afk 与 /afkfarm 默认关闭，仅在 afk.yaml 或插件开关显式开启时启用
+            _auto_afk = False
+            _auto_afkfarm = False
+            _auto_afk_super = False
+            try:
+                from vmtools_next.core.afk_config import get_afk_plugin_defaults
+                _auto_afk = bool(get_afk_plugin_defaults("auto_afk").get("apply_on_spawn", False))
+                _auto_afkfarm = bool(get_afk_plugin_defaults("auto_afkfarm").get("apply_on_spawn", False))
+                _auto_afk_super = bool(get_afk_plugin_defaults("auto_afk_super").get("apply_on_spawn", False))
+            except Exception:
+                pass
             cmd = [
                 bin_path,
                 "--ws-port", str(ws_port),
@@ -197,8 +208,9 @@ class RustAfkProcessManager(MineflayerProcessManager):
                 "--status-interval", _status_ms,
                 "--fold-replacement-chars", "1",
                 "--fold-min-run", "3",
-                "--auto-afk", "1",
-                "--auto-afkfarm", "1",
+                "--auto-afk", "1" if _auto_afk else "0",
+                "--auto-afkfarm", "1" if _auto_afkfarm else "0",
+                "--auto-afk-super", "1" if _auto_afk_super else "0",
             ]
             if auth_server_url:
                 cmd += ["--auth-server-url", auth_server_url]

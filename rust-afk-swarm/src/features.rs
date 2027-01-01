@@ -1,6 +1,6 @@
 //! 极简实体追踪、自动攻击、背包管理与挂机插件热控模块。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +11,18 @@ use crate::varint::{read_f64, read_i16, read_u32, read_uuid, read_varint, write_
 
 /// 实体追踪上限（防高密度主城内存膨胀；每实体仅存约 48 字节）。
 const MAX_TRACKED_ENTITIES: usize = 512;
+
+/// 判断实体名是否为可乘坐的船 / 竹筏（含箱船与箱筏）。
+pub fn is_boat_entity_name(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    n.ends_with("_boat") || n.ends_with("_raft") || n == "boat" || n == "raft"
+}
+
+/// 判断实体名是否为运输船 / 箱筏（原版仅 1 个乘客座位）。
+pub fn is_chest_boat_name(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    n.ends_with("_chest_boat") || n.ends_with("_chest_raft")
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackedEntity {
@@ -29,11 +41,14 @@ pub struct TrackedEntity {
 #[derive(Default)]
 pub struct EntityTracker {
     pub entities: HashMap<i32, TrackedEntity>,
+    /// 载具实体 ID -> 当前乘客实体 ID 列表（来自 `PLAY_SET_PASSENGERS`）。
+    pub passengers: HashMap<i32, Vec<i32>>,
 }
 
 impl EntityTracker {
     pub fn clear(&mut self) {
         self.entities.clear();
+        self.passengers.clear();
     }
 
     pub fn on_spawn(&mut self, payload: &[u8]) {
@@ -55,11 +70,12 @@ impl EntityTracker {
         if self.entities.len() >= MAX_TRACKED_ENTITIES && !self.entities.contains_key(&id) {
             let new_is_player = name == "player";
             if new_is_player {
-                // 玩家实体优先保留（追随玩家功能依赖目标实体持续存在），只驱逐非玩家普通实体
+                // 玩家实体优先保留（追随玩家功能依赖目标实体持续存在）：先驱逐非敌对非玩家，其次任意非玩家
                 if let Some(evict) = self
                     .entities
                     .iter()
                     .find(|(_, e)| !e.hostile && e.name != "player")
+                    .or_else(|| self.entities.iter().find(|(_, e)| e.name != "player"))
                     .map(|(k, _)| *k)
                 {
                     self.entities.remove(&evict);
@@ -221,16 +237,98 @@ impl EntityTracker {
         }
     }
 
-    pub fn on_destroy(&mut self, payload: &[u8]) {
+    pub fn on_destroy(&mut self, payload: &[u8]) -> Vec<i32> {
+        let mut removed = Vec::new();
         let mut c = 0usize;
-        let Ok(cnt) = read_varint(payload, &mut c) else { return };
+        let Ok(cnt) = read_varint(payload, &mut c) else {
+            return removed;
+        };
         if cnt <= 0 {
-            return;
+            return removed;
         }
         for _ in 0..cnt.min(4096) {
             let Ok(id) = read_varint(payload, &mut c) else { break };
             self.entities.remove(&id);
+            self.passengers.remove(&id);
+            removed.push(id);
         }
+        if !removed.is_empty() && !self.passengers.is_empty() {
+            self.passengers.retain(|_, list| {
+                list.retain(|pid| !removed.contains(pid));
+                !list.is_empty()
+            });
+        }
+        removed
+    }
+
+    /// 记录 `PLAY_SET_PASSENGERS` (0x6d) 上报的载具乘客列表（空列表立即删除，避免内存堆积）。
+    pub fn set_vehicle_passengers(&mut self, vehicle_id: i32, passenger_ids: Vec<i32>) {
+        if passenger_ids.is_empty() {
+            self.passengers.remove(&vehicle_id);
+            return;
+        }
+        if self.passengers.len() >= MAX_TRACKED_ENTITIES && !self.passengers.contains_key(&vehicle_id) {
+            return;
+        }
+        self.passengers.insert(vehicle_id, passenger_ids);
+    }
+
+    /// 获取指定载具当前已知乘客数。
+    pub fn passenger_count(&self, vehicle_id: i32) -> usize {
+        self.passengers.get(&vehicle_id).map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// 扫描附近船/竹筏实体（按距离升序），附带座位占用与自身乘坐标记。
+    pub fn scan_nearby_boats(
+        &self,
+        px: f64,
+        py: f64,
+        pz: f64,
+        radius: f64,
+        self_entity_id: Option<i32>,
+    ) -> Vec<Value> {
+        let clamped_range = if radius.is_finite() {
+            radius.clamp(1.0, 32.0)
+        } else {
+            8.0
+        };
+        let max_sq = clamped_range * clamped_range;
+        let mut list: Vec<(f64, Value)> = self
+            .entities
+            .values()
+            .filter(|e| is_boat_entity_name(e.name))
+            .filter_map(|e| {
+                let dsq = (e.x - px).powi(2) + (e.y - py).powi(2) + (e.z - pz).powi(2);
+                if !dsq.is_finite() || dsq > max_sq {
+                    return None;
+                }
+                let is_chest = is_chest_boat_name(e.name);
+                let max_seats = if is_chest { 1usize } else { 2usize };
+                let plist = self.passengers.get(&e.id);
+                let pcount = plist.map(|v| v.len()).unwrap_or(0);
+                let self_riding = self_entity_id
+                    .map(|sid| plist.map(|v| v.contains(&sid)).unwrap_or(false))
+                    .unwrap_or(false);
+                Some((
+                    dsq,
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "is_chest_boat": is_chest,
+                        "distance": (dsq.sqrt() * 100.0).round() / 100.0,
+                        "x": (e.x * 100.0).round() / 100.0,
+                        "y": (e.y * 100.0).round() / 100.0,
+                        "z": (e.z * 100.0).round() / 100.0,
+                        "passenger_count": pcount,
+                        "max_seats": max_seats,
+                        "is_full": pcount >= max_seats,
+                        "self_riding": self_riding,
+                    }),
+                ))
+            })
+            .collect();
+        list.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        list.into_iter().take(32).map(|(_, v)| v).collect()
     }
 
     pub fn pick_target(
@@ -425,6 +523,9 @@ pub struct InventoryState {
     pub state_id: i32,
     pub slots: HashMap<i16, InvSlot>,
     pub component_partial: bool,
+    /// 因 `PLAY_WINDOW_ITEMS` 在带自定义组件槽位处提前中断而未能解析内容的槽位集合。
+    /// 这些槽位在收到单槽 `PLAY_SET_SLOT` 更新前属于"未知状态"，不能当成空槽！
+    pub unknown_slots: HashSet<i16>,
     /// 是否已收到过一次 window_id=0 的完整背包内容（`PLAY_WINDOW_ITEMS`）。
     /// 追随功能的"空手"判断必须等它为 true，避免把尚未同步的背包误判为空。
     pub synced: bool,
@@ -442,6 +543,7 @@ impl InventoryState {
         self.slots.clear();
         self.state_id = 0;
         self.component_partial = false;
+        self.unknown_slots.clear();
         self.synced = false;
     }
 
@@ -467,16 +569,20 @@ impl InventoryState {
         match parse_slot_header(payload, &mut c, slot) {
             ParsedSlot::Empty => {
                 self.slots.remove(&slot);
+                self.unknown_slots.remove(&slot);
             }
             ParsedSlot::Clean(it) => {
                 self.slots.insert(slot, it);
+                self.unknown_slots.remove(&slot);
             }
             ParsedSlot::WithComponents(it) => {
                 self.slots.insert(slot, it);
+                self.unknown_slots.remove(&slot);
                 self.component_partial = true;
             }
             ParsedSlot::Truncated => {
                 self.component_partial = true;
+                self.unknown_slots.insert(slot);
             }
         }
     }
@@ -491,21 +597,29 @@ impl InventoryState {
         let Ok(count) = read_varint(payload, &mut c) else { return };
         self.state_id = state_id;
         self.component_partial = false;
+        self.unknown_slots.clear();
         let mut parsed = HashMap::new();
-        for idx in 0..count.max(0).min(128) {
+        let capped = count.max(0).min(128);
+        for idx in 0..capped {
             match parse_slot_header(payload, &mut c, idx as i16) {
                 ParsedSlot::Empty => {}
                 ParsedSlot::Clean(it) => {
                     parsed.insert(idx as i16, it);
                 }
                 ParsedSlot::WithComponents(it) => {
-                    // 先记录本槽真实物品名和数量，再安全停止扫尾，防止跨过未知长度组件读偏后续槽位
+                    // 先记录本槽真实物品名和数量，再把后续未能解码的槽位标为未知，防止把未知槽误判为空手！
                     parsed.insert(idx as i16, it);
                     self.component_partial = true;
+                    for unk in (idx + 1)..capped {
+                        self.unknown_slots.insert(unk as i16);
+                    }
                     break;
                 }
                 ParsedSlot::Truncated => {
                     self.component_partial = true;
+                    for unk in idx..capped {
+                        self.unknown_slots.insert(unk as i16);
+                    }
                     break;
                 }
             }
@@ -561,6 +675,11 @@ impl InventoryState {
 
     pub fn offhand_item(&self) -> Option<&InvSlot> {
         self.slots.get(&45).filter(|s| s.count > 0)
+    }
+
+    #[inline]
+    pub fn is_slot_unknown(&self, slot: i16) -> bool {
+        self.unknown_slots.contains(&slot)
     }
 
     /// 在背包（优先快捷栏 36..=44，再主背包 9..=35）中挑选可用于搭桥/填水的普通实心非下落方块。
@@ -1163,11 +1282,132 @@ mod tests {
     }
 
     #[test]
+    fn test_window_items_component_marks_following_slots_unknown_and_set_slot_clears() {
+        let mut inv = InventoryState::default();
+        let mut p = Vec::new();
+        write_varint(0, &mut p); // window_id
+        write_varint(1, &mut p); // state_id
+        write_varint(46, &mut p); // 0..45
+        for idx in 0..=36 {
+            write_varint(0, &mut p); // empty
+            let _ = idx;
+        }
+        // slot 37: 带组件的物品（模拟 leather_helmet）
+        write_varint(1, &mut p); // count
+        write_varint(100, &mut p); // item_id
+        write_varint(1, &mut p); // added components
+        write_varint(0, &mut p); // removed components
+        inv.on_window_items(&p);
+        assert!(inv.synced);
+        assert!(inv.component_partial);
+        assert!(!inv.is_slot_unknown(36));
+        assert!(!inv.is_slot_unknown(37));
+        assert!(inv.is_slot_unknown(38));
+        assert!(inv.is_slot_unknown(40));
+        assert!(inv.is_slot_unknown(45));
+
+        // 服务端后续单槽包同步 slot 40 为空 -> 仅清除 40 的未知标记
+        let mut s40 = Vec::new();
+        write_varint(0, &mut s40);
+        write_varint(2, &mut s40);
+        s40.extend_from_slice(&40i16.to_be_bytes());
+        write_varint(0, &mut s40); // empty
+        inv.on_set_slot(&s40);
+        assert!(!inv.is_slot_unknown(40));
+        assert!(inv.is_slot_unknown(38));
+        assert!(inv.is_slot_unknown(41));
+    }
+
+    #[test]
     fn test_combat_mode_validation() {
         assert!(CombatConfig::is_valid_mode("off"));
         assert!(CombatConfig::is_valid_mode("nearest"));
         assert!(CombatConfig::is_valid_mode("whitelist"));
         assert!(CombatConfig::is_valid_mode("all"));
         assert!(!CombatConfig::is_valid_mode("invalid"));
+    }
+
+    #[test]
+    fn test_boat_detection_passengers_and_scan() {
+        assert!(is_boat_entity_name("oak_boat"));
+        assert!(is_boat_entity_name("minecraft:spruce_chest_boat"));
+        assert!(is_boat_entity_name("bamboo_raft"));
+        assert!(is_boat_entity_name("bamboo_chest_raft"));
+        assert!(!is_boat_entity_name("minecart"));
+        assert!(!is_boat_entity_name("villager"));
+        assert!(is_chest_boat_name("oak_chest_boat"));
+        assert!(is_chest_boat_name("bamboo_chest_raft"));
+        assert!(!is_chest_boat_name("oak_boat"));
+
+        let mut t = EntityTracker::default();
+        // entity 10: oak_boat at (2, 64, 0) - 2 passengers (full)
+        t.entities.insert(
+            10,
+            TrackedEntity {
+                id: 10,
+                type_id: 90,
+                name: "oak_boat",
+                hostile: false,
+                x: 2.0,
+                y: 64.0,
+                z: 0.0,
+                uuid: None,
+            },
+        );
+        // entity 11: bamboo_chest_raft at (4, 64, 0) - empty
+        t.entities.insert(
+            11,
+            TrackedEntity {
+                id: 11,
+                type_id: 8,
+                name: "bamboo_chest_raft",
+                hostile: false,
+                x: 4.0,
+                y: 64.0,
+                z: 0.0,
+                uuid: None,
+            },
+        );
+        // entity 12: villager at (1, 64, 0) - ignored
+        t.entities.insert(
+            12,
+            TrackedEntity {
+                id: 12,
+                type_id: 145,
+                name: "villager",
+                hostile: false,
+                x: 1.0,
+                y: 64.0,
+                z: 0.0,
+                uuid: None,
+            },
+        );
+        t.set_vehicle_passengers(10, vec![99, 100]);
+        let boats = t.scan_nearby_boats(0.0, 64.0, 0.0, 8.0, Some(99));
+        assert_eq!(boats.len(), 2);
+        assert_eq!(boats[0]["id"], 10);
+        assert_eq!(boats[0]["is_full"], true);
+        assert_eq!(boats[0]["max_seats"], 2);
+        assert_eq!(boats[0]["self_riding"], true);
+        assert_eq!(boats[1]["id"], 11);
+        assert_eq!(boats[1]["is_chest_boat"], true);
+        assert_eq!(boats[1]["max_seats"], 1);
+        assert_eq!(boats[1]["is_full"], false);
+        assert_eq!(boats[1]["self_riding"], false);
+
+        // 销毁乘客 99 后应自动从载具乘客列表移除
+        let mut destroy = Vec::new();
+        write_varint(1, &mut destroy);
+        write_varint(99, &mut destroy);
+        t.on_destroy(&destroy);
+        assert_eq!(t.passenger_count(10), 1);
+
+        // 销毁船 10 后应清理其乘客记录
+        let mut destroy_boat = Vec::new();
+        write_varint(1, &mut destroy_boat);
+        write_varint(10, &mut destroy_boat);
+        t.on_destroy(&destroy_boat);
+        assert_eq!(t.passenger_count(10), 0);
+        assert_eq!(t.scan_nearby_boats(0.0, 64.0, 0.0, 8.0, None).len(), 1);
     }
 }

@@ -1,5 +1,6 @@
 //! rust-afk-swarm 入口：极简无头 Minecraft 挂机 Swarm 守护进程。
 
+mod auto_eat;
 mod blocks_ops;
 mod bot;
 mod config;
@@ -9,6 +10,7 @@ mod mc_blocks_263;
 mod mc_data_263;
 mod nbt_text;
 mod pathfinder;
+mod physics;
 mod printer;
 mod protocol;
 mod schematic;

@@ -52,10 +52,18 @@ pub struct BotConfig {
     /// 启动后自动追随的玩家名（留空表示不自动追随，可在运行期通过 RPC 开启）
     #[serde(default)]
     pub follow_player: String,
+    /// 饿了自动吃背包/副手食物（默认开启）
+    #[serde(default = "default_auto_eat")]
+    pub auto_eat: bool,
+    /// 自动进食触发饥饿值阈值（food <= auto_eat_start_at 时触发，默认 16）
+    #[serde(default = "default_auto_eat_start_at")]
+    pub auto_eat_start_at: i32,
 }
 
 fn default_max_chunks() -> usize { 256 }
 fn default_chunk_retention_radius() -> i32 { 6 }
+fn default_auto_eat() -> bool { true }
+fn default_auto_eat_start_at() -> i32 { 16 }
 
 fn default_mc_port() -> u16 { 25565 }
 fn default_auth() -> String { "offline".to_string() }
@@ -303,6 +311,13 @@ pub fn parse_args() -> Result<AppArgs, String> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let auto_eat = !matches!(map.get("auto_eat").map(String::as_str), Some("0") | Some("false"));
+    let auto_eat_start_at = map
+        .get("auto_eat_start")
+        .or_else(|| map.get("auto_eat_start_at"))
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(16)
+        .clamp(1, 19);
 
     let bot_cfg = BotConfig {
         bot_id,
@@ -327,6 +342,8 @@ pub fn parse_args() -> Result<AppArgs, String> {
         max_chunks,
         chunk_retention_radius,
         follow_player,
+        auto_eat,
+        auto_eat_start_at,
     };
     bot_cfg.validate()?;
 
@@ -374,6 +391,8 @@ mod tests {
             max_chunks: 256,
             chunk_retention_radius: 6,
             follow_player: String::new(),
+            auto_eat: true,
+            auto_eat_start_at: 16,
         }
     }
 

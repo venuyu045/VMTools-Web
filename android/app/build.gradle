@@ -11,8 +11,8 @@ android {
         applicationId "com.vmtools.app"
         minSdk 26
         targetSdk 34
-        versionCode 18
-        versionName "0.10.3"
+        versionCode 21
+        versionName "0.10.6"
     }
 
     buildTypes {

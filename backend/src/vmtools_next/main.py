@@ -379,6 +379,10 @@ async def lifespan(app: FastAPI):
     _bluemap_monitor = BlueMapMonitor()
     await _bluemap_monitor.start()
 
+    # 8.6 多 Bot 自动追随编队协调器（槽位自动重排 + 实时坐标/足迹共享 + 快照缓存）
+    from vmtools_next.core.follow_coordinator import start_follow_coordinator
+    await start_follow_coordinator()
+
     # 9. Periodic broadcast task + MCP 连接对账（兜底补连）
     import asyncio
     broadcast_task = asyncio.create_task(_periodic_broadcast())
@@ -415,6 +419,8 @@ async def lifespan(app: FastAPI):
         await _wh_rescan.stop()
     from vmtools_next.core.follow_player_feeder import stop_all_follow_feeders
     stop_all_follow_feeders()
+    from vmtools_next.core.follow_coordinator import stop_follow_coordinator
+    await stop_follow_coordinator()
     from vmtools_next.core.scheduled_task_scheduler import get_scheduled_task_scheduler
     _sts = get_scheduled_task_scheduler()
     if _sts:

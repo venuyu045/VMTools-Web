@@ -44,17 +44,17 @@ class AutoAfkPluginsConfig(BaseModel):
     """三个挂机内置插件的默认配置（DB plugin_states 优先级更高）。"""
 
     auto_afk: dict[str, Any] = Field(default_factory=lambda: {
-        "apply_on_spawn": True,
+        "apply_on_spawn": False,
         "delay_ms": 6000,
     })
     auto_afkfarm: dict[str, Any] = Field(default_factory=lambda: {
-        "apply_on_spawn": True,
+        "apply_on_spawn": False,
         "delay_ms": 6000,
         "ensure_enabled": True,
         "max_reenable_attempts": 2,
     })
     auto_afk_super: dict[str, Any] = Field(default_factory=lambda: {
-        "apply_on_spawn": True,
+        "apply_on_spawn": False,
         "delay_ms": 6000,
         "confirm_delay_ms": 6000,
     })

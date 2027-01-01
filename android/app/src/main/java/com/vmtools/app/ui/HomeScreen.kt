@@ -71,6 +71,7 @@ fun HomeScreen(
     onOpenProjection: () -> Unit = {},
     onOpenWarehouse: (String?) -> Unit = {},
     onOpenAutoTrade: () -> Unit = {},
+    onOpenFollowPlayer: () -> Unit = {},
     onOpenMf: () -> Unit,
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
@@ -129,6 +130,7 @@ fun HomeScreen(
                 onOpenProjection = onOpenProjection,
                 onOpenWarehouse = onOpenWarehouse,
                 onOpenAutoTrade = onOpenAutoTrade,
+                onOpenFollowPlayer = onOpenFollowPlayer,
                 onOpenMf = onOpenMf,
                 onOpenMcc = onOpenMcc,
                 onOpenTasks = onOpenTasks,
@@ -151,6 +153,7 @@ private fun HomeContent(
     onOpenProjection: () -> Unit,
     onOpenWarehouse: (String?) -> Unit,
     onOpenAutoTrade: () -> Unit,
+    onOpenFollowPlayer: () -> Unit,
     onOpenMf: () -> Unit,
     onOpenMcc: () -> Unit,
     onOpenTasks: () -> Unit,
@@ -361,6 +364,27 @@ private fun HomeContent(
                 title = "自动交易",
                 sub = if (data.quick.autoTradeRunning > 0) "${data.quick.autoTradeRunning} 交易中" else "配置/状态",
                 onClick = onOpenAutoTrade,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_nav_profile,
+                iconBg = VmColors.InfoBg,
+                iconFg = VmColors.Info,
+                title = "自动追随",
+                sub = "被追随者/Bot",
+                onClick = onOpenFollowPlayer,
+            )
+            QuickCard(
+                modifier = Modifier.weight(1f),
+                iconRes = R.drawable.ic_nav_manage,
+                iconBg = VmColors.AccentSoft,
+                iconFg = VmColors.AccentDeep,
+                title = "全部功能",
+                sub = "任务/玩家/监控",
+                onClick = onOpenHub,
             )
         }
 

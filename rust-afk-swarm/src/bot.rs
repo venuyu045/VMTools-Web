@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio::time::{interval, sleep, sleep_until, timeout, Instant};
 
+use crate::auto_eat::{handle_offline_auto_eat_rpc, AutoEatConfig, AutoEatRuntime};
 use crate::blocks_ops::{
     compute_look_yaw_pitch, encode_block_dig, encode_block_place, encode_chunk_batch_received,
     encode_entity_action, encode_look, encode_player_input, encode_position,
@@ -31,13 +32,16 @@ use crate::blocks_ops::{
 };
 use crate::config::BotConfig;
 use crate::features::{
-    write_attack_packet, write_block_dig_action, write_held_item_packet, write_window_click_basic,
-    AfkPluginsState, CombatConfig, EntityTracker, IceboatRaceState, InventoryState, OpenWindowState,
+    is_boat_entity_name, is_chest_boat_name, write_attack_packet, write_block_dig_action,
+    write_held_item_packet, write_window_click_basic, AfkPluginsState, CombatConfig, EntityTracker,
+    IceboatRaceState, InventoryState, OpenWindowState,
 };
 use crate::follow::{
-    apply_external_update, build_status_json, follow_tick_step, handle_offline_rpc, FollowRuntime,
-    FollowSettings, PlayerRegistry,
+    apply_external_update, apply_swarm_sync, build_status_json, build_status_json_opts,
+    follow_tick_step_with_physics, handle_offline_rpc, FollowRuntime, FollowSettings,
+    PlayerRegistry,
 };
+use crate::physics::PlayerPhysics;
 use crate::mc_blocks_263::block_by_name;
 use crate::nbt_text::parse_anonymous_nbt_text;
 use crate::pathfinder::{find_path, step_yaw_pitch, PathConfig, PathGoal, PathStep};
@@ -398,6 +402,7 @@ struct PersistentState {
     combat: CombatConfig,
     plugins: AfkPluginsState,
     follow: FollowSettings,
+    auto_eat: AutoEatConfig,
     auth_session: Option<AuthSession>,
 }
 
@@ -427,6 +432,7 @@ pub async fn run_bot_loop(
             confirm_delay_ms: cfg.confirm_delay_ms.max(500),
         },
         follow: FollowSettings::from_player_config(&cfg.follow_player),
+        auto_eat: AutoEatConfig::from_flags(cfg.auto_eat, cfg.auto_eat_start_at),
         auth_session: None,
     };
 
@@ -564,6 +570,7 @@ async fn handle_offline_cmd(
                 "auto_afkfarm": { "enabled": persist.plugins.auto_afkfarm, "delay_ms": persist.plugins.afk_delay_ms, "pending": false },
                 "auto_afk_super": { "enabled": persist.plugins.auto_afk_super, "confirm_delay_ms": persist.plugins.confirm_delay_ms, "pending": false },
                 "auto_respawn": { "enabled": persist.plugins.auto_respawn },
+                "auto_eat": { "enabled": persist.auto_eat.enabled, "start_at": persist.auto_eat.start_at, "eating": false },
             }));
         }
         BotCmd::ConfigurePlugins {
@@ -586,8 +593,10 @@ async fn handle_offline_cmd(
             let _ = reply.send(Err("bot disconnected or reconnecting".to_string()));
         }
         BotCmd::GenericRpc { method, params, reply } => {
-            // 断线重连等待期间仍允许查询/设置追随配置（跟随配置会跨重连保留）
+            // 断线重连等待期间仍允许查询/设置追随与自动进食配置（跨重连保留）
             if let Some(res) = handle_offline_rpc(&method, &params, &mut persist.follow) {
+                let _ = reply.send(res);
+            } else if let Some(res) = handle_offline_auto_eat_rpc(&method, &params, &mut persist.auto_eat) {
                 let _ = reply.send(res);
             }
             // 其余 RPC 保持原语义：直接丢弃 reply，WS 侧返回 disconnected/reconnecting
@@ -727,6 +736,10 @@ async fn run_single_session(
     }
     let mut controls = ControlState::default();
     let mut active_path: Option<(Vec<PathStep>, usize)> = None;
+    let mut physics = PlayerPhysics::default();
+    let mut auto_eat_rt = AutoEatRuntime::default();
+    let mut current_health: f32 = 20.0;
+    let mut current_food: i32 = 20;
     let mut printer = PrinterEngine::new(PrinterConfig::default());
     let mut villager_trade = VillagerTradeStateMachine::default();
     let mut servux = ServuxState::default();
@@ -746,12 +759,10 @@ async fn run_single_session(
     status_tick.tick().await;
     let mut combat_tick = interval(Duration::from_millis(250));
     combat_tick.tick().await;
-    let mut action_tick = interval(Duration::from_millis(120));
+    let mut action_tick = interval(Duration::from_millis(50));
     action_tick.tick().await;
     let mut servux_tick = interval(Duration::from_millis(50));
     servux_tick.tick().await;
-    let mut follow_tick = interval(Duration::from_millis(100));
-    follow_tick.tick().await;
     let mut last_attack_at = Instant::now() - Duration::from_secs(10);
     let fold_repl_chat_prefix = std::env::var("VMT_RUST_AFK_CHAT_PREFIX")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -966,6 +977,13 @@ async fn run_single_session(
                             entities.clear();
                             world.clear();
                             active_path = None;
+                            controls.sneak = false;
+                            villager_trade.in_vehicle = false;
+                            villager_trade.vehicle_id = None;
+                            physics.reset_velocity();
+                            auto_eat_rt.on_respawn();
+                            current_health = 20.0;
+                            current_food = 20;
                             follow_rt.on_respawn();
                             respawn_sent = false;
                         }
@@ -1021,6 +1039,9 @@ async fn run_single_session(
                                     + (pos.y - prev_pos.1).powi(2)
                                     + (pos.z - prev_pos.2).powi(2))
                                 .sqrt();
+                                if jumped > 0.05 {
+                                    physics.reset_velocity();
+                                }
                                 if jumped > 3.0 {
                                     active_path = None;
                                     let was_moving = controls.forward
@@ -1041,6 +1062,24 @@ async fn run_single_session(
                                     }
                                     follow_rt.last_replan_at = None;
                                     follow_rt.last_path_goal = None;
+                                    follow_rt.last_tpask_at = None;
+                                    follow_rt.in_formation_settled = false;
+                                    follow_rt.consecutive_path_failures = 0;
+                                    follow_rt.path_failed_since = None;
+                                    follow_rt.partial_best_dist = None;
+                                    follow_rt.partial_progress_at = None;
+                                    follow_rt.floating_ticks = 0;
+                                    if follow_rt.sprinting {
+                                        follow_rt.sprinting = false;
+                                        if let Some(eid) = self_entity_id {
+                                            let _ = stream
+                                                .send_packet(
+                                                    pkt::PLAY_ENTITY_ACTION,
+                                                    &encode_entity_action(eid, 2, 0),
+                                                )
+                                                .await;
+                                        }
+                                    }
                                 }
                                 let mut s = status.write().await;
                                 s.position = pos.clone();
@@ -1052,7 +1091,45 @@ async fn run_single_session(
                         pkt::PLAY_REL_ENTITY_MOVE | pkt::PLAY_ENTITY_MOVE_LOOK => entities.on_stepped_move(&payload),
                         pkt::PLAY_SYNC_ENTITY_POSITION => entities.on_sync_position(&payload),
                         pkt::PLAY_ENTITY_TELEPORT => entities.on_teleport(&payload),
-                        pkt::PLAY_ENTITY_DESTROY => entities.on_destroy(&payload),
+                        pkt::PLAY_ENTITY_DESTROY => {
+                            let removed_ids = entities.on_destroy(&payload);
+                            if !removed_ids.is_empty() {
+                                if persist.follow.enabled {
+                                    let riding_id = follow_rt.riding_target_id;
+                                    let vehicle_id = if villager_trade.in_vehicle {
+                                        villager_trade.vehicle_id
+                                    } else {
+                                        None
+                                    };
+                                    let hit_riding = riding_id
+                                        .map(|id| removed_ids.contains(&id))
+                                        .unwrap_or(false)
+                                        || vehicle_id
+                                            .map(|id| removed_ids.contains(&id))
+                                            .unwrap_or(false);
+                                    if hit_riding {
+                                        follow_rt.was_riding_target = false;
+                                        follow_rt.riding_target_id = None;
+                                        follow_rt.riding_vehicle_id = None;
+                                        follow_rt.riding_since = None;
+                                        villager_trade.in_vehicle = false;
+                                        villager_trade.vehicle_id = None;
+                                        follow_rt.dismount_count += 1;
+                                        follow_rt.dismounted_at = Some(std::time::Instant::now());
+                                        follow_rt.request_unmount_sneak("target_entity_destroyed");
+                                        active_path = None;
+                                    }
+                                }
+                                if villager_trade.in_vehicle {
+                                    if let Some(vid) = villager_trade.vehicle_id {
+                                        if removed_ids.contains(&vid) {
+                                            villager_trade.in_vehicle = false;
+                                            villager_trade.vehicle_id = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         pkt::PLAY_PLAYER_INFO => {
                             player_registry.on_player_info(&payload);
                         }
@@ -1088,7 +1165,7 @@ async fn run_single_session(
                             }
                         }
                         pkt::PLAY_SET_PASSENGERS => {
-                            update_passengers_state(&payload, self_entity_id, &mut villager_trade);
+                            update_passengers_state(&payload, self_entity_id, &mut entities, &mut villager_trade);
                         }
                         pkt::PLAY_TRADE_LIST => {
                             villager_trade.on_trade_list(&payload);
@@ -1169,6 +1246,13 @@ async fn run_single_session(
                         pkt::PLAY_UPDATE_HEALTH => {
                             let mut c = 0;
                             if let (Ok(h), Ok(f)) = (read_f32(&payload, &mut c), read_varint(&payload, &mut c)) {
+                                if let Ok(sat) = read_f32(&payload, &mut c) {
+                                    if sat.is_finite() {
+                                        auto_eat_rt.food_saturation = sat.max(0.0);
+                                    }
+                                }
+                                current_health = h;
+                                current_food = f;
                                 {
                                     let mut s = status.write().await;
                                     s.health = h;
@@ -1393,6 +1477,7 @@ async fn run_single_session(
                             "auto_afkfarm": { "enabled": persist.plugins.auto_afkfarm, "delay_ms": persist.plugins.afk_delay_ms, "pending": afk_pending_farm },
                             "auto_afk_super": { "enabled": persist.plugins.auto_afk_super, "confirm_delay_ms": persist.plugins.confirm_delay_ms, "pending": afk_pending_super },
                             "auto_respawn": { "enabled": persist.plugins.auto_respawn },
+                            "auto_eat": { "enabled": persist.auto_eat.enabled, "start_at": persist.auto_eat.start_at, "eating": auto_eat_rt.is_eating() },
                         }));
                     }
                     Some(BotCmd::ConfigurePlugins {
@@ -1502,6 +1587,11 @@ async fn run_single_session(
                             &mut iceboat,
                             &mut persist.follow,
                             &mut follow_rt,
+                            &mut persist.auto_eat,
+                            &mut auto_eat_rt,
+                            current_food,
+                            current_health,
+                            &mut physics,
                             &player_registry,
                         )
                         .await;
@@ -1568,38 +1658,11 @@ async fn run_single_session(
                 }
             }
 
-            _ = follow_tick.tick(), if state == ConnState::Play && persist.follow.enabled => {
-                let now = std::time::Instant::now();
-                follow_tick_step(
-                    &cfg.bot_id,
-                    &real_name,
-                    &current_dimension,
-                    &persist.follow,
-                    &mut follow_rt,
-                    &player_registry,
-                    &entities,
-                    &world,
-                    &mut inventory,
-                    &villager_trade,
-                    &mut pos,
-                    &mut yaw,
-                    &mut pitch,
-                    &mut controls,
-                    &mut active_path,
-                    &mut stream,
-                    self_entity_id,
-                    ws_tx,
-                    now,
-                )
-                .await
-                .map_err(|e| transient(e, play_started_at))?;
-            }
-
             _ = sleep_until(last_rx_at + READ_TIMEOUT) => {
                 return Err(transient("读取协议包超时 (90s 无数据)".to_string(), play_started_at));
             }
 
-            _ = combat_tick.tick(), if state == ConnState::Play && persist.combat.mode != "off" => {
+            _ = combat_tick.tick(), if state == ConnState::Play && persist.combat.mode != "off" && !auto_eat_rt.is_eating() => {
                 // guard 守护模式：偏离锚点超出 guard_radius 时自动回归
                 if persist.combat.mode == "guard" {
                     if let Some((gx, gy, gz)) = persist.combat.guard_pos {
@@ -1644,28 +1707,135 @@ async fn run_single_session(
             }
 
             _ = action_tick.tick(), if state == ConnState::Play => {
-                // 1) A* 路径逐步推进（发送 position_look 包并同步内存坐标）
-                if let Some((ref steps, ref mut idx)) = active_path {
-                    if *idx < steps.len() {
-                        let st = &steps[*idx];
-                        let (tx, ty, tz) = (st.x as f64 + 0.5, st.y as f64, st.z as f64 + 0.5);
-                        let (nyaw, npitch) = step_yaw_pitch((pos.x, pos.y, pos.z), (tx, ty, tz));
-                        pos.x = tx;
-                        pos.y = ty;
-                        pos.z = tz;
+                // 0) 追随状态机与 20Hz action_tick 合拍运行：确保每 50ms tick 至多 1 帧移动 + 1 次 PLAY_TICK_END
+                let mut follow_sent_tick_end = false;
+                if persist.follow.enabled {
+                    follow_rt.pause_interact = auto_eat_rt.is_eating();
+                    let now = std::time::Instant::now();
+                    follow_sent_tick_end = follow_tick_step_with_physics(
+                        &cfg.bot_id,
+                        &real_name,
+                        &current_dimension,
+                        &persist.follow,
+                        &mut follow_rt,
+                        &player_registry,
+                        &entities,
+                        &world,
+                        &mut inventory,
+                        &mut villager_trade,
+                        &mut physics,
+                        &mut pos,
+                        &mut yaw,
+                        &mut pitch,
+                        &mut controls,
+                        &mut active_path,
+                        &mut stream,
+                        self_entity_id,
+                        ws_tx,
+                        now,
+                    )
+                    .await
+                    .map_err(|e| transient(e, play_started_at))?;
+                }
+
+                // 0.5) 自动进食（非阻塞 20Hz 状态机：副手 / 快捷栏 / 主背包）
+                let ae_now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Ok(Some((ate_item, ate_source))) = auto_eat_rt
+                    .tick(
+                        &persist.auto_eat,
+                        &current_game_mode,
+                        open_window.window_id.is_some(),
+                        current_food,
+                        current_health,
+                        ae_now_ms,
+                        yaw,
+                        pitch,
+                        &mut block_seq,
+                        &mut inventory,
+                        &mut stream,
+                        std::time::Instant::now(),
+                    )
+                    .await
+                {
+                    emit_event(
+                        ws_tx,
+                        &cfg.bot_id,
+                        "auto_eat",
+                        json!({ "item": ate_item, "source": ate_source, "food": current_food, "health": current_health }),
+                    );
+                }
+
+                // 1) A* 路径与自由物理步进（优先走完整 MC 玩家物理引擎：AABB 碰撞 + 重力 + 摩擦 + 跳跃抛物线 + 跨半砖）
+                let want_sprint = persist.follow.enabled
+                    && !auto_eat_rt.is_eating()
+                    && active_path.is_some()
+                    && follow_rt.last_distance.map(|d| d > 3.5).unwrap_or(false)
+                    && !follow_sent_tick_end;
+                if want_sprint != follow_rt.sprinting {
+                    if let Some(eid) = self_entity_id {
+                        let act = if want_sprint { 1 } else { 2 };
+                        let _ = stream
+                            .send_packet(
+                                pkt::PLAY_ENTITY_ACTION,
+                                &encode_entity_action(eid, act, 0),
+                            )
+                            .await;
+                    }
+                    follow_rt.sprinting = want_sprint;
+                }
+                if !follow_sent_tick_end {
+                    let moved_res = if world.enabled && world.loaded_chunk_count() > 0 && active_path.is_some() {
+                        step_along_path_with_physics(
+                            &world,
+                            &mut pos,
+                            &mut active_path,
+                            &mut physics,
+                            follow_rt.sprinting,
+                        )
+                    } else if world.enabled
+                        && world.loaded_chunk_count() > 0
+                        && active_path.is_none()
+                        && !villager_trade.in_vehicle
+                        && (controls.forward
+                            || controls.backward
+                            || controls.left
+                            || controls.right
+                            || controls.jump
+                            || !physics.on_ground
+                            || !PlayerPhysics::has_support_below(&world, pos.x, pos.y, pos.z))
+                    {
+                        if physics.step_tick(&world, &mut pos, yaw, &controls, controls.sprint) {
+                            Some((yaw, pitch, physics.on_ground, physics.horizontal_collision))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let step_speed = if follow_rt.sprinting { 0.275 } else { 0.215 };
+                        advance_along_path(&mut pos, &mut active_path, step_speed)
+                            .map(|(y, p, og)| (y, p, og, false))
+                    };
+                    if let Some((nyaw, npitch, on_ground, horiz_col)) = moved_res {
                         yaw = nyaw;
                         pitch = npitch;
-                        let mv = encode_position_look(pos.x, pos.y, pos.z, yaw, pitch, movement_flags(true, false));
+                        let mv = encode_position_look(
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            yaw,
+                            pitch,
+                            movement_flags(on_ground, horiz_col),
+                        );
                         let _ = stream.send_packet(pkt::PLAY_POSITION_LOOK, &mv).await;
                         send_tick_end_best_effort(&mut stream).await;
-                        *idx += 1;
                         let mut s = status.write().await;
                         s.position = pos.clone();
                         s.yaw = yaw;
                         s.pitch = pitch;
-                        s.action = "moving".to_string();
-                    } else {
-                        active_path = None;
+                        s.action = if active_path.is_some() { "moving".to_string() } else { s.action.clone() };
+                    } else if active_path.is_none() && status.read().await.action == "moving" {
                         status.write().await.action = "afk".to_string();
                     }
                 }
@@ -1698,7 +1868,7 @@ async fn run_single_session(
                     .unwrap_or(0);
                 if printer.status_json().get("state").and_then(|v| v.as_str()) == Some("reconciling") {
                     printer.finish_reconcile(now_ms);
-                } else if printer.status_json().get("state").and_then(|v| v.as_str()) == Some("running") {
+                } else if !auto_eat_rt.is_eating() && printer.status_json().get("state").and_then(|v| v.as_str()) == Some("running") {
                     let held_name = inventory
                         .slots
                         .get(&(36 + inventory.held_slot as i16))
@@ -1859,15 +2029,145 @@ async fn run_single_session(
     }
 }
 
-/// 解析 MC 26.3 `packet_set_passengers` (0x6d)，维护 Bot 载具/矿车骑乘状态。
+/// 通过完整 MC 物理引擎沿着 A* 路径航点推进 1 个 20Hz tick（50ms）。
+fn step_along_path_with_physics(
+    world: &WorldState,
+    pos: &mut Position,
+    active_path: &mut Option<(Vec<PathStep>, usize)>,
+    physics: &mut PlayerPhysics,
+    sprinting: bool,
+) -> Option<(f32, f32, bool, bool)> {
+    let mut finished = false;
+    let mut out = None;
+    if let Some((ref steps, ref mut idx)) = active_path {
+        // 跳过已经到达的航点
+        while *idx < steps.len() {
+            let st = &steps[*idx];
+            let tx = st.x as f64 + 0.5;
+            let ty = st.y as f64;
+            let tz = st.z as f64 + 0.5;
+            let hd = ((tx - pos.x).powi(2) + (tz - pos.z).powi(2)).sqrt();
+            if hd < 0.45 && (ty - pos.y).abs() < 0.75 {
+                *idx += 1;
+            } else {
+                break;
+            }
+        }
+        if *idx >= steps.len() {
+            finished = true;
+        } else {
+            let st = &steps[*idx];
+            let tx = st.x as f64 + 0.5;
+            let ty = st.y as f64;
+            let tz = st.z as f64 + 0.5;
+            let prefer_jump = matches!(st.action, crate::pathfinder::MoveAction::JumpUp)
+                || (ty - pos.y > 0.6);
+            let (nyaw, npitch, need_jump) =
+                physics.steer_toward((pos.x, pos.y, pos.z), (tx, ty, tz), prefer_jump);
+            let mut ctrl = ControlState::default();
+            ctrl.forward = true;
+            ctrl.jump = need_jump;
+            physics.step_tick(world, pos, nyaw, &ctrl, sprinting);
+            out = Some((nyaw, npitch, physics.on_ground, physics.horizontal_collision));
+        }
+    }
+    if finished {
+        *active_path = None;
+    }
+    out
+}
+
+/// 沿 A* 路径做平滑子格插值移动（50ms/tick：普通步行 0.215 格/tick = 4.30 格/s，疾跑 0.275 格/tick = 5.50 格/s）。
+///
+/// 具备平地拐角前瞻（corner lookahead），避免每个方块中心都刹停一次造成锯齿顿挫。
+/// 返回 `Some((yaw, pitch, on_ground))` 表示本 tick 产生了位置更新；路径走完自动清空为 `None`。
+fn advance_along_path(
+    pos: &mut Position,
+    active_path: &mut Option<(Vec<PathStep>, usize)>,
+    max_horiz_step: f64,
+) -> Option<(f32, f32, bool)> {
+    let mut result = None;
+    let mut finished = false;
+    if let Some((ref steps, ref mut idx)) = active_path {
+        let mut budget = max_horiz_step.max(0.05);
+        let mut last_yaw_pitch: Option<(f32, f32)> = None;
+        let mut on_ground = true;
+        let mut moved_any = false;
+
+        while *idx < steps.len() && budget > 1e-4 {
+            let st = &steps[*idx];
+            let tx = st.x as f64 + 0.5;
+            let ty = st.y as f64;
+            let tz = st.z as f64 + 0.5;
+            let dx = tx - pos.x;
+            let dz = tz - pos.z;
+            let dy = ty - pos.y;
+            let hd = (dx * dx + dz * dz).sqrt();
+            if hd < 0.06 && dy.abs() < 0.06 {
+                *idx += 1;
+                continue;
+            }
+            let (nyaw, npitch) = step_yaw_pitch((pos.x, pos.y, pos.z), (tx, ty, tz));
+            last_yaw_pitch = Some((nyaw, npitch));
+            moved_any = true;
+
+            if hd <= budget && dy.abs() <= 0.6 {
+                pos.x = tx;
+                pos.y = ty;
+                pos.z = tz;
+                budget -= hd;
+                on_ground = dy.abs() <= 0.05;
+                *idx += 1;
+                // 若下一航点高度变化较大（跳跃/下落），本 tick 止步以免穿模
+                if let Some(next) = steps.get(*idx) {
+                    if (next.y as f64 - pos.y).abs() > 0.15 {
+                        break;
+                    }
+                }
+            } else {
+                let horiz_ratio = if hd > 1e-6 {
+                    (budget / hd).min(1.0)
+                } else {
+                    1.0
+                };
+                pos.x += dx * horiz_ratio;
+                pos.z += dz * horiz_ratio;
+                if dy > 0.05 {
+                    // 平滑上跳（约 3~4 tick 登上一格台阶），避免瞬移 y 触发反作弊拉回
+                    pos.y += dy.min(0.42);
+                    on_ground = false;
+                } else if dy < -0.05 {
+                    pos.y += dy.max(-0.55);
+                    on_ground = false;
+                } else {
+                    pos.y = ty;
+                    on_ground = true;
+                }
+                break;
+            }
+        }
+        if moved_any {
+            if let Some((nyaw, npitch)) = last_yaw_pitch {
+                result = Some((nyaw, npitch, on_ground));
+            }
+        }
+        if *idx >= steps.len() {
+            finished = true;
+        }
+    }
+    if finished {
+        *active_path = None;
+    }
+    result
+}
+
+/// 解析 MC 26.3 `packet_set_passengers` (0x6d)，维护载具乘客表与 Bot 骑乘状态。
 fn update_passengers_state(
     payload: &[u8],
     self_entity_id: Option<i32>,
+    entities: &mut EntityTracker,
     villager_trade: &mut VillagerTradeStateMachine,
 ) {
-    let Some(my_id) = self_entity_id else {
-        return;
-    };
     let mut c = 0usize;
     let Ok(vehicle_id) = read_varint(payload, &mut c) else {
         return;
@@ -1875,21 +2175,27 @@ fn update_passengers_state(
     let Ok(count) = read_varint(payload, &mut c) else {
         return;
     };
+    let capped = count.max(0).min(128) as usize;
+    let mut passenger_ids = Vec::with_capacity(capped);
     let mut contains_self = false;
-    for _ in 0..count.max(0).min(128) {
+    for _ in 0..capped {
         let Ok(pid) = read_varint(payload, &mut c) else {
             break;
         };
-        if pid == my_id {
+        if self_entity_id == Some(pid) {
             contains_self = true;
         }
+        passenger_ids.push(pid);
     }
-    if contains_self {
-        villager_trade.in_vehicle = true;
-        villager_trade.vehicle_id = Some(vehicle_id);
-    } else if villager_trade.vehicle_id == Some(vehicle_id) {
-        villager_trade.in_vehicle = false;
-        villager_trade.vehicle_id = None;
+    entities.set_vehicle_passengers(vehicle_id, passenger_ids);
+    if self_entity_id.is_some() {
+        if contains_self {
+            villager_trade.in_vehicle = true;
+            villager_trade.vehicle_id = Some(vehicle_id);
+        } else if villager_trade.vehicle_id == Some(vehicle_id) {
+            villager_trade.in_vehicle = false;
+            villager_trade.vehicle_id = None;
+        }
     }
 }
 
@@ -2006,7 +2312,17 @@ where
                     pkt::PLAY_REL_ENTITY_MOVE | pkt::PLAY_ENTITY_MOVE_LOOK => entities.on_stepped_move(&payload),
                     pkt::PLAY_SYNC_ENTITY_POSITION => entities.on_sync_position(&payload),
                     pkt::PLAY_ENTITY_TELEPORT => entities.on_teleport(&payload),
-                    pkt::PLAY_ENTITY_DESTROY => entities.on_destroy(&payload),
+                    pkt::PLAY_ENTITY_DESTROY => {
+                        let removed_ids = entities.on_destroy(&payload);
+                        if !removed_ids.is_empty() && villager_trade.in_vehicle {
+                            if let Some(vid) = villager_trade.vehicle_id {
+                                if removed_ids.contains(&vid) {
+                                    villager_trade.in_vehicle = false;
+                                    villager_trade.vehicle_id = None;
+                                }
+                            }
+                        }
+                    }
                     pkt::PLAY_HELD_ITEM_SLOT => inventory.on_held_item(&payload),
                     pkt::PLAY_OPEN_WINDOW => {
                         let _ = open_window.on_open_window(&payload);
@@ -2038,7 +2354,7 @@ where
                         }
                     }
                     pkt::PLAY_SET_PASSENGERS => {
-                        update_passengers_state(&payload, self_entity_id, villager_trade);
+                        update_passengers_state(&payload, self_entity_id, entities, villager_trade);
                     }
                     pkt::PLAY_UPDATE_TIME => time_state.on_update_time(&payload),
                     pkt::PLAY_MAP_CHUNK => {
@@ -2177,6 +2493,11 @@ async fn handle_generic_rpc(
     iceboat: &mut IceboatRaceState,
     follow_settings: &mut FollowSettings,
     follow_rt: &mut FollowRuntime,
+    auto_eat_cfg: &mut AutoEatConfig,
+    auto_eat_rt: &mut AutoEatRuntime,
+    current_food: i32,
+    current_health: f32,
+    physics: &mut PlayerPhysics,
     player_registry: &PlayerRegistry,
 ) -> Result<serde_json::Value, String> {
     use serde_json::Value;
@@ -3153,6 +3474,269 @@ async fn handle_generic_rpc(
             let r = pf64("radius", villager_trade.config.scan_radius);
             Ok(villager_trade.scan_nearby(entities.entities.values(), pos.x, pos.y, pos.z, r))
         }
+        // ── 附近船只识别与上下船 ──
+        "scan_nearby_boats" => {
+            let r = pf64("radius", 8.0);
+            let boats = entities.scan_nearby_boats(pos.x, pos.y, pos.z, r, self_entity_id);
+            let current_vehicle_name = villager_trade
+                .vehicle_id
+                .and_then(|vid| entities.entities.get(&vid).map(|e| e.name));
+            let in_boat = current_vehicle_name
+                .map(is_boat_entity_name)
+                .unwrap_or(false);
+            Ok(json!({
+                "success": true,
+                "in_vehicle": villager_trade.in_vehicle,
+                "vehicle_id": villager_trade.vehicle_id,
+                "current_vehicle_name": current_vehicle_name,
+                "in_boat": in_boat,
+                "count": boats.len(),
+                "boats": boats,
+            }))
+        }
+        "mount_boat" => {
+            require_play()?;
+            let r = pf64("radius", 6.0).clamp(1.0, 32.0);
+            let requested_id = params
+                .get("entity_id")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32);
+
+            // 若已在载具中：是目标船直接返回成功，否则提示先下船
+            if villager_trade.in_vehicle {
+                let cur_vid = villager_trade.vehicle_id;
+                let cur_name = cur_vid
+                    .and_then(|vid| entities.entities.get(&vid).map(|e| e.name))
+                    .unwrap_or("");
+                if requested_id.is_none() && is_boat_entity_name(cur_name) {
+                    return Ok(json!({
+                        "ok": true,
+                        "success": true,
+                        "already_riding": true,
+                        "vehicle_id": cur_vid,
+                        "boat_name": cur_name,
+                    }));
+                }
+                if requested_id.is_some() && requested_id == cur_vid {
+                    return Ok(json!({
+                        "ok": true,
+                        "success": true,
+                        "already_riding": true,
+                        "vehicle_id": cur_vid,
+                        "boat_name": cur_name,
+                    }));
+                }
+                return Ok(json!({
+                    "ok": false,
+                    "success": false,
+                    "reason": "ALREADY_IN_VEHICLE",
+                    "vehicle_id": cur_vid,
+                    "boat_name": cur_name,
+                }));
+            }
+
+            let target_boat = if let Some(eid) = requested_id {
+                let Some(e) = entities.entities.get(&eid) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "success": false,
+                        "reason": "BOAT_NOT_FOUND",
+                        "entity_id": eid,
+                    }));
+                };
+                if !is_boat_entity_name(e.name) {
+                    return Ok(json!({
+                        "ok": false,
+                        "success": false,
+                        "reason": "NOT_BOAT",
+                        "entity_id": eid,
+                        "entity_name": e.name,
+                    }));
+                }
+                let max_seats = if is_chest_boat_name(e.name) { 1usize } else { 2usize };
+                if entities.passenger_count(e.id) >= max_seats {
+                    return Ok(json!({
+                        "ok": false,
+                        "success": false,
+                        "reason": "BOAT_FULL",
+                        "entity_id": eid,
+                        "boat_name": e.name,
+                    }));
+                }
+                e.clone()
+            } else {
+                let max_sq = r * r;
+                let mut candidates: Vec<(f64, bool, crate::features::TrackedEntity)> = entities
+                    .entities
+                    .values()
+                    .filter(|e| is_boat_entity_name(e.name))
+                    .filter_map(|e| {
+                        let dsq = (e.x - pos.x).powi(2) + (e.y - pos.y).powi(2) + (e.z - pos.z).powi(2);
+                        if !dsq.is_finite() || dsq > max_sq {
+                            return None;
+                        }
+                        let max_seats = if is_chest_boat_name(e.name) { 1usize } else { 2usize };
+                        let full = entities.passenger_count(e.id) >= max_seats;
+                        Some((dsq, full, e.clone()))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                if candidates.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "success": false,
+                        "reason": "NO_BOAT",
+                    }));
+                }
+                match candidates.into_iter().find(|(_, full, _)| !*full) {
+                    Some((_, _, e)) => e,
+                    None => {
+                        return Ok(json!({
+                            "ok": false,
+                            "success": false,
+                            "reason": "BOAT_FULL",
+                        }));
+                    }
+                }
+            };
+
+            let dist = ((target_boat.x - pos.x).powi(2)
+                + (target_boat.y - pos.y).powi(2)
+                + (target_boat.z - pos.z).powi(2))
+            .sqrt();
+            // 潜行态右键或上船瞬间都会下船，先确保松开 Shift
+            if controls.sneak {
+                controls.sneak = false;
+                let _ = stream
+                    .send_packet(
+                        pkt::PLAY_PLAYER_INPUT,
+                        &encode_player_input(controls.to_input_flags()),
+                    )
+                    .await;
+            }
+            let (nyaw, npitch) = compute_look_yaw_pitch(
+                (pos.x, pos.y + 1.62, pos.z),
+                (target_boat.x, target_boat.y + 0.35, target_boat.z),
+            );
+            *yaw = nyaw;
+            *pitch = npitch;
+            let _ = stream
+                .send_packet(
+                    pkt::PLAY_LOOK,
+                    &encode_look(*yaw, *pitch, movement_flags(true, false)),
+                )
+                .await;
+            stream
+                .send_packet(
+                    pkt::PLAY_USE_ENTITY,
+                    &encode_use_entity_interact(target_boat.id, 0, false),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = stream.send_packet(pkt::PLAY_PUNCH, &[]).await;
+            send_tick_end_best_effort(stream).await;
+
+            let mut no_chat = None;
+            let mounted = pump_play_until(
+                stream,
+                Duration::from_millis(1500),
+                self_entity_id,
+                pos,
+                yaw,
+                pitch,
+                world,
+                entities,
+                inventory,
+                open_window,
+                villager_trade,
+                servux,
+                time_state,
+                &mut no_chat,
+                |_, _, vt, _, _| vt.in_vehicle,
+            )
+            .await?;
+            if mounted {
+                let vid = villager_trade.vehicle_id.unwrap_or(target_boat.id);
+                let vname = entities
+                    .entities
+                    .get(&vid)
+                    .map(|e| e.name)
+                    .unwrap_or(target_boat.name);
+                return Ok(json!({
+                    "ok": true,
+                    "success": true,
+                    "vehicle_id": vid,
+                    "boat_name": vname,
+                    "distance": (dist * 100.0).round() / 100.0,
+                }));
+            }
+            Ok(json!({
+                "ok": false,
+                "success": false,
+                "reason": "MOUNT_TIMEOUT",
+                "entity_id": target_boat.id,
+                "boat_name": target_boat.name,
+                "distance": (dist * 100.0).round() / 100.0,
+            }))
+        }
+        "dismount_vehicle" | "dismount_boat" => {
+            require_play()?;
+            if !villager_trade.in_vehicle {
+                return Ok(json!({
+                    "ok": true,
+                    "success": true,
+                    "already_dismounted": true,
+                    "in_vehicle": false,
+                }));
+            }
+            controls.sneak = true;
+            stream
+                .send_packet(
+                    pkt::PLAY_PLAYER_INPUT,
+                    &encode_player_input(controls.to_input_flags()),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            send_tick_end_best_effort(stream).await;
+
+            let mut no_chat = None;
+            let dismounted = pump_play_until(
+                stream,
+                Duration::from_millis(1200),
+                self_entity_id,
+                pos,
+                yaw,
+                pitch,
+                world,
+                entities,
+                inventory,
+                open_window,
+                villager_trade,
+                servux,
+                time_state,
+                &mut no_chat,
+                |_, _, vt, _, _| !vt.in_vehicle,
+            )
+            .await;
+
+            // 无论成功或超时，始终松开潜行，避免 Bot 一直卡在潜行姿态
+            controls.sneak = false;
+            let _ = stream
+                .send_packet(
+                    pkt::PLAY_PLAYER_INPUT,
+                    &encode_player_input(controls.to_input_flags()),
+                )
+                .await;
+            let _ = dismounted?;
+
+            Ok(json!({
+                "ok": !villager_trade.in_vehicle,
+                "success": !villager_trade.in_vehicle,
+                "in_vehicle": villager_trade.in_vehicle,
+                "vehicle_id": villager_trade.vehicle_id,
+                "reason": if villager_trade.in_vehicle { "DISMOUNT_TIMEOUT" } else { "OK" },
+            }))
+        }
         "villager_mount_nearest_minecart" => {
             require_play()?;
             if villager_trade.in_vehicle {
@@ -3794,6 +4378,8 @@ async fn handle_generic_rpc(
                 .and_then(Value::as_f64);
             let interact = params.get("interact_interval_ms").and_then(Value::as_u64);
             let replan = params.get("replan_interval_ms").and_then(Value::as_u64);
+            let same_player = !follow_settings.player.is_empty()
+                && follow_settings.player.eq_ignore_ascii_case(&player);
             follow_settings.start(&player, distance, interact, replan)?;
             let tpask = params
                 .get("tpask")
@@ -3801,7 +4387,23 @@ async fn handle_generic_rpc(
                 .and_then(Value::as_bool);
             let tpask_interval = params.get("tpask_interval_ms").and_then(Value::as_u64);
             follow_settings.configure_tpask(tpask, tpask_interval);
-            follow_rt.reset_all();
+            let ext_pos = params
+                .get("use_external_pos")
+                .or_else(|| params.get("external_pos"))
+                .and_then(Value::as_bool);
+            follow_settings.configure_external_pos(ext_pos);
+            let form = params.get("formation").and_then(Value::as_str);
+            let form_idx = params
+                .get("formation_index")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let form_total = params
+                .get("formation_total")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let form_spacing = params.get("formation_spacing").and_then(Value::as_f64);
+            follow_settings.configure_formation(form, form_idx, form_total, form_spacing)?;
+            follow_rt.reset_for_new_target(same_player);
             follow_rt.state = "starting".to_string();
             *active_path = None;
             if in_play {
@@ -3883,16 +4485,46 @@ async fn handle_generic_rpc(
             Ok(st)
         }
         "follow_player_stop" | "follow_stop" => {
+            let was_sprinting = follow_rt.sprinting;
+            let was_riding = follow_rt.was_riding_target || villager_trade.in_vehicle;
             follow_settings.stop();
             follow_rt.reset_all();
             follow_rt.state = "stopped".to_string();
             *active_path = None;
             if in_play {
-                let was = controls.forward || controls.backward || controls.left || controls.right;
+                if was_riding {
+                    // 停追随前若正骑在玩家头上/叠罗汉，先发一次 shift 解除骑乘避免挂在空中
+                    controls.sneak = true;
+                    let _ = stream
+                        .send_packet(
+                            pkt::PLAY_PLAYER_INPUT,
+                            &encode_player_input(controls.to_input_flags()),
+                        )
+                        .await;
+                    let _ = stream.send_packet(pkt::PLAY_TICK_END, &[]).await;
+                    villager_trade.in_vehicle = false;
+                    villager_trade.vehicle_id = None;
+                }
+                if was_sprinting {
+                    if let Some(eid) = self_entity_id {
+                        let _ = stream
+                            .send_packet(
+                                pkt::PLAY_ENTITY_ACTION,
+                                &encode_entity_action(eid, 2, 0),
+                            )
+                            .await;
+                    }
+                }
+                let was = controls.forward
+                    || controls.backward
+                    || controls.left
+                    || controls.right
+                    || controls.sneak;
                 controls.forward = false;
                 controls.backward = false;
                 controls.left = false;
                 controls.right = false;
+                controls.sneak = false;
                 if was {
                     let _ = stream
                         .send_packet(
@@ -3915,7 +4547,107 @@ async fn handle_generic_rpc(
                 std::time::Instant::now(),
             ))
         }
-        "follow_player_status" | "follow_status" => {
+        "follow_player_config" | "follow_config" => {
+            let prev_riding = follow_settings.formation.is_riding_mode();
+            let form = params.get("formation").and_then(Value::as_str);
+            let form_idx = params
+                .get("formation_index")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let form_total = params
+                .get("formation_total")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let form_spacing = params.get("formation_spacing").and_then(Value::as_f64);
+            let changed =
+                follow_settings.configure_formation(form, form_idx, form_total, form_spacing)?;
+            if let Some(d) = params
+                .get("distance")
+                .or_else(|| params.get("stop_distance"))
+                .and_then(Value::as_f64)
+            {
+                if d.is_finite() {
+                    follow_settings.stop_distance = d.clamp(1.0, 6.0);
+                }
+            }
+            let tpask = params
+                .get("tpask")
+                .or_else(|| params.get("use_tpask"))
+                .and_then(Value::as_bool);
+            let tpask_interval = params.get("tpask_interval_ms").and_then(Value::as_u64);
+            follow_settings.configure_tpask(tpask, tpask_interval);
+            let ext_pos = params
+                .get("use_external_pos")
+                .or_else(|| params.get("external_pos"))
+                .and_then(Value::as_bool);
+            follow_settings.configure_external_pos(ext_pos);
+            if changed {
+                *active_path = None;
+                follow_rt.last_replan_at = None;
+                follow_rt.last_path_goal = None;
+                follow_rt.in_formation_settled = false;
+                // 从叠罗汉坐头实时切换到行走队形时，若正骑在目标头上则先蹲下下来再归队
+                if prev_riding && !follow_settings.formation.is_riding_mode() {
+                    if follow_rt.was_riding_target || villager_trade.in_vehicle {
+                        follow_rt.was_riding_target = false;
+                        follow_rt.riding_target_id = None;
+                        follow_rt.riding_vehicle_id = None;
+                        follow_rt.riding_since = None;
+                        villager_trade.in_vehicle = false;
+                        villager_trade.vehicle_id = None;
+                        follow_rt.request_unmount_sneak("formation_switched");
+                    }
+                }
+            }
+            // 支持编队协调器下发队友看到的实时 MC 实体坐标、朝向与足迹轨迹
+            if let Some(lp) = params.get("leader_pos").and_then(Value::as_object) {
+                if let (Some(lx), Some(ly), Some(lz)) = (
+                    lp.get("x").and_then(Value::as_f64),
+                    lp.get("y").and_then(Value::as_f64),
+                    lp.get("z").and_then(Value::as_f64),
+                ) {
+                    let lplayer = params.get("leader_player").and_then(Value::as_str);
+                    let ldim = params
+                        .get("leader_dimension")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string());
+                    let lhead = params.get("leader_heading").and_then(Value::as_array).and_then(|a| {
+                        if a.len() >= 2 {
+                            Some((a[0].as_f64()?, a[1].as_f64()?))
+                        } else {
+                            None
+                        }
+                    });
+                    let ltrail: Option<Vec<[f64; 3]>> = params
+                        .get("leader_trail")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|it| {
+                                    let p = it.as_array()?;
+                                    if p.len() >= 3 {
+                                        Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        });
+                    apply_swarm_sync(
+                        follow_settings,
+                        follow_rt,
+                        lplayer,
+                        lx,
+                        ly,
+                        lz,
+                        lhead,
+                        ltrail.as_deref(),
+                        ldim,
+                        dimension,
+                        std::time::Instant::now(),
+                    );
+                }
+            }
             follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
             Ok(build_status_json(
                 follow_settings,
@@ -3928,6 +4660,26 @@ async fn handle_generic_rpc(
                 self_entity_id,
                 std::time::Instant::now(),
             ))
+        }
+        "follow_player_status" | "follow_status" => {
+            follow_rt.last_bot_pos = Some((pos.x, pos.y, pos.z));
+            let compact = params.get("compact").and_then(Value::as_bool).unwrap_or(false);
+            let mut st = build_status_json_opts(
+                follow_settings,
+                follow_rt,
+                real_name,
+                dimension,
+                world.enabled,
+                player_registry,
+                entities,
+                self_entity_id,
+                std::time::Instant::now(),
+                compact,
+            );
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("physics".into(), physics.status_json());
+            }
+            Ok(st)
         }
         "follow_player_update" | "follow_update" => {
             let x = params
@@ -3973,12 +4725,37 @@ async fn handle_generic_rpc(
                 now,
             );
             if let Some(obj) = st.as_object_mut() {
-                obj.insert("applied".into(), json!(applied));
+                let active_applied = applied && follow_settings.use_external_pos;
+                obj.insert("applied".into(), json!(active_applied));
                 if !applied {
                     obj.insert("reason".into(), json!("dimension_mismatch"));
+                } else if !follow_settings.use_external_pos {
+                    obj.insert("reason".into(), json!("external_pos_disabled"));
                 }
             }
             Ok(st)
+        }
+
+        // ── 自动进食（副手 / 快捷栏 / 主背包） ──
+        "auto_eat_status" => Ok(auto_eat_rt.status_json(auto_eat_cfg, inventory, current_food, current_health)),
+        "auto_eat_configure" => {
+            auto_eat_cfg.apply_params(params);
+            Ok(auto_eat_rt.status_json(auto_eat_cfg, inventory, current_food, current_health))
+        }
+        "auto_eat_start" => {
+            auto_eat_cfg.apply_params(params);
+            auto_eat_cfg.enabled = true;
+            Ok(auto_eat_rt.status_json(auto_eat_cfg, inventory, current_food, current_health))
+        }
+        "auto_eat_stop" => {
+            auto_eat_cfg.enabled = false;
+            Ok(auto_eat_rt.status_json(auto_eat_cfg, inventory, current_food, current_health))
+        }
+        "eat_now" => {
+            require_play()?;
+            auto_eat_rt.force_eat_once = true;
+            auto_eat_rt.next_allowed_at = None;
+            Ok(auto_eat_rt.status_json(auto_eat_cfg, inventory, current_food, current_health))
         }
 
         other => Err(format!("Unknown method: {other}")),

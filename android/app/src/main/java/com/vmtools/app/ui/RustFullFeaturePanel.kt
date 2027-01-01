@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vmtools.app.data.ApiResult
 import com.vmtools.app.data.MfBotItem
+import com.vmtools.app.data.RustBoatScanResult
 import com.vmtools.app.data.RustBotApi
 import com.vmtools.app.data.RustFollowStatus
 import com.vmtools.app.data.RustMemoryInfo
@@ -76,6 +77,7 @@ fun RustFullFeaturePanel(
     // 折叠展开状态（默认仅展开「内存与集群」，保证手机端整洁不杂乱）
     var expandSwarm by remember(instanceId) { mutableStateOf(true) }
     var expandMove by remember(instanceId) { mutableStateOf(false) }
+    var expandBoat by remember(instanceId) { mutableStateOf(false) }
     var expandFollow by remember(instanceId) { mutableStateOf(false) }
     var expandBlock by remember(instanceId) { mutableStateOf(false) }
     var expandPrinter by remember(instanceId) { mutableStateOf(false) }
@@ -94,10 +96,17 @@ fun RustFullFeaturePanel(
     var sneakOn by remember(instanceId) { mutableStateOf(false) }
     var moveResult by remember(instanceId) { mutableStateOf<String?>(null) }
 
+    // 2.2 附近船只识别与上下船
+    var boatScanRadius by remember(instanceId) { mutableStateOf("8") }
+    var boatScan by remember(instanceId) { mutableStateOf<RustBoatScanResult?>(null) }
+    var selectedBoatId by remember(instanceId) { mutableStateOf<Int?>(null) }
+    var boatMsg by remember(instanceId) { mutableStateOf<String?>(null) }
+
     // 2.5 自动追随玩家（坐到头上）
     var followPlayer by remember(instanceId) { mutableStateOf("") }
     var followDistance by remember(instanceId) { mutableStateOf("2.0") }
     var followUseTpask by remember(instanceId) { mutableStateOf(true) }
+    var followUseExternalPos by remember(instanceId) { mutableStateOf(false) }
     var followStatus by remember(instanceId) { mutableStateOf<RustFollowStatus?>(null) }
     var followMsg by remember(instanceId) { mutableStateOf<String?>(null) }
 
@@ -387,6 +396,156 @@ fun RustFullFeaturePanel(
 
         Spacer(Modifier.height(8.dp))
 
+        // ── 2.2 附近船只识别与上下船 ──
+        VmExpandableCard(
+            title = "上船 / 载具控制",
+            subtitle = "识别旁边船只与竹筏 · 查看空位 · 一键坐上去或下船",
+            expanded = expandBoat,
+            onToggle = { expandBoat = !expandBoat },
+            badge = boatScan?.let { st ->
+                when {
+                    st.inBoat -> "在船上"
+                    st.inVehicle -> "在载具中"
+                    st.boats.isNotEmpty() -> "${st.boats.size} 艘船"
+                    else -> "无船"
+                }
+            },
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RustCoordField("扫描半径", boatScanRadius, Modifier.weight(0.65f), allowDecimal = true) {
+                    boatScanRadius = it
+                }
+                OutlinedPillButton(
+                    text = "扫描附近船",
+                    onClick = {
+                        val r = boatScanRadius.trim().toDoubleOrNull()?.coerceIn(1.0, 32.0) ?: 8.0
+                        runRpc("扫描附近船", {
+                            RustBotApi.scanNearbyBoats(session.baseUrl, session.token, instanceId, r)
+                        }) { res ->
+                            boatScan = res
+                            val selectable = res.boats.firstOrNull { !it.isFull && !it.selfRiding }
+                                ?: res.boats.firstOrNull()
+                            if (selectedBoatId == null || res.boats.none { it.entityId == selectedBoatId }) {
+                                selectedBoatId = selectable?.entityId
+                            }
+                            boatMsg = if (res.boats.isEmpty()) {
+                                "半径 ${formatOneDecimal(r)} 格内未检测到船或竹筏"
+                            } else {
+                                "检测到 ${res.boats.size} 艘船/竹筏（空位 ${res.boats.count { !it.isFull }} 艘）"
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    enabled = !busy,
+                    fontSize = 12,
+                    verticalPadding = 8.dp,
+                )
+            }
+
+            val bs = boatScan
+            if (bs != null) {
+                Spacer(Modifier.height(8.dp))
+                ThinDivider()
+                Spacer(Modifier.height(4.dp))
+                val rideStatus = when {
+                    bs.inBoat -> "已坐在船上（${boatNameZh(bs.currentVehicleName)} #${bs.vehicleId ?: "—"}）"
+                    bs.inVehicle -> "已乘坐其他载具（${bs.currentVehicleName.ifBlank { "未知" }} #${bs.vehicleId ?: "—"}）"
+                    else -> "未乘坐载具"
+                }
+                InfoRow("当前状态", rideStatus, valueColor = if (bs.inVehicle) VmColors.Success else VmColors.Ink)
+
+                if (bs.boats.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("选择目标船只（留空或未选时自动选最近空位船）", fontSize = 11.sp, color = VmColors.Muted)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        bs.boats.forEach { b ->
+                            val seatText = when {
+                                b.selfRiding -> "当前乘坐"
+                                b.isFull -> "已满 ${b.passengerCount}/${b.maxSeats}"
+                                else -> "${b.passengerCount}/${b.maxSeats} 空"
+                            }
+                            val distText = b.distance?.let { " ${formatOneDecimal(it)}m" } ?: ""
+                            VmFilterChip(
+                                text = "${boatNameZh(b.name)} #${b.entityId}$distText · $seatText",
+                                selected = selectedBoatId == b.entityId,
+                                enabled = !busy,
+                                onClick = {
+                                    selectedBoatId = if (selectedBoatId == b.entityId) null else b.entityId
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillButton(
+                    text = if (selectedBoatId != null) "坐上选中船" else "坐上最近船",
+                    onClick = {
+                        val r = boatScanRadius.trim().toDoubleOrNull()?.coerceIn(1.0, 32.0) ?: 8.0
+                        val targetId = selectedBoatId
+                        runRpc("上船", {
+                            RustBotApi.mountBoat(session.baseUrl, session.token, instanceId, targetId, r)
+                        }) { res ->
+                            val vid = res.optInt("vehicle_id", targetId ?: 0)
+                            val bname = boatNameZh(res.optString("boat_name", ""))
+                            val already = res.optBoolean("already_riding", false)
+                            boatMsg = if (already) {
+                                "Bot 已在 $bname #$vid 上"
+                            } else {
+                                "已坐上 $bname #$vid"
+                            }
+                            scope.launch {
+                                val refreshed = withContext(Dispatchers.IO) {
+                                    RustBotApi.scanNearbyBoats(session.baseUrl, session.token, instanceId, r)
+                                }
+                                if (refreshed is ApiResult.Ok) boatScan = refreshed.data
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    bg = VmColors.Accent,
+                    fg = VmColors.White,
+                    enabled = !busy,
+                    fontSize = 12,
+                    verticalPadding = 8.dp,
+                )
+                SoftPillButton(
+                    text = "下船",
+                    onClick = {
+                        val r = boatScanRadius.trim().toDoubleOrNull()?.coerceIn(1.0, 32.0) ?: 8.0
+                        runRpc("下船", {
+                            RustBotApi.dismountBoat(session.baseUrl, session.token, instanceId)
+                        }) { res ->
+                            val already = res.optBoolean("already_dismounted", false)
+                            boatMsg = if (already) "当前未在载具上" else "已下船"
+                            scope.launch {
+                                val refreshed = withContext(Dispatchers.IO) {
+                                    RustBotApi.scanNearbyBoats(session.baseUrl, session.token, instanceId, r)
+                                }
+                                if (refreshed is ApiResult.Ok) boatScan = refreshed.data
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(0.7f),
+                    fg = VmColors.Danger,
+                    bg = VmColors.DangerBg,
+                    enabled = !busy,
+                    fontSize = 12,
+                )
+            }
+            if (!boatMsg.isNullOrBlank()) {
+                ResultPreviewBox(boatMsg.orEmpty())
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
         // ── 2.5 自动追随玩家（坐到头上） ──
         VmExpandableCard(
             title = "自动追随玩家（坐到头上）",
@@ -442,6 +601,7 @@ fun RustFullFeaturePanel(
                             followStatus = st
                             if (st.player.isNotBlank()) followPlayer = st.player
                             followUseTpask = st.useTpask
+                            followUseExternalPos = st.useExternalPos
                             followMsg = followStatusSummary(st)
                         }
                     },
@@ -454,10 +614,17 @@ fun RustFullFeaturePanel(
             Spacer(Modifier.height(6.dp))
             VmSwitchRow(
                 title = "视野外使用 /tpask 传送",
-                subtitle = "目标不在实体视野时定期发送 /tpask 玩家名，等待目标接受传送",
+                subtitle = "目标离开视野或瞬移后先蹲下恢复站立再发送 /tpask",
                 checked = followUseTpask,
                 enabled = !busy,
                 onCheckedChange = { followUseTpask = it },
+            )
+            VmSwitchRow(
+                title = "允许地图网站远距引导",
+                subtitle = "默认关闭：只用游戏内实时实体坐标，避免地图延迟导致原地打转",
+                checked = followUseExternalPos,
+                enabled = !busy,
+                onCheckedChange = { followUseExternalPos = it },
             )
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -472,12 +639,13 @@ fun RustFullFeaturePanel(
                         val dist = followDistance.trim().toDoubleOrNull()?.coerceIn(1.0, 6.0) ?: 2.0
                         runRpc("开始追随", {
                             RustBotApi.followPlayerStart(
-                                session.baseUrl, session.token, instanceId, name, dist, followUseTpask,
+                                session.baseUrl, session.token, instanceId, name, dist, followUseTpask, followUseExternalPos,
                             )
                         }) { st ->
                             followStatus = st
                             followPlayer = st.player.ifBlank { name }
                             followUseTpask = st.useTpask
+                            followUseExternalPos = st.useExternalPos
                             followMsg = followStatusSummary(st)
                         }
                     },
@@ -523,7 +691,39 @@ fun RustFullFeaturePanel(
                         "(${Math.round(st.targetX)}, ${Math.round(st.targetY)}, ${Math.round(st.targetZ)})",
                     )
                 }
-                InfoRow("右键/上车/掉落", "${st.interactAttempts} / ${st.mountCount} / ${st.dismountCount}")
+                InfoRow("当前队形", "${followFormationText(st.formation)}（#${st.formationIndex + 1}/${st.formationTotal} · 间距 ${formatOneDecimal(st.formationSpacing)}格）")
+                if (st.enabled) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "stack" to "叠罗汉",
+                            "trail" to "沿路一字",
+                            "crowd" to "簇拥环绕",
+                            "line" to "横排",
+                            "v_shape" to "V字",
+                        ).forEach { (key, label) ->
+                            VmFilterChip(
+                                text = label,
+                                selected = st.formation.equals(key, ignoreCase = true),
+                                enabled = !busy,
+                                onClick = {
+                                    runRpc("切换队形", {
+                                        RustBotApi.followPlayerConfig(
+                                            session.baseUrl, session.token, instanceId, formation = key,
+                                        )
+                                    }) { next ->
+                                        followStatus = next
+                                        followMsg = followStatusSummary(next)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                InfoRow("右键/上车/掉落/下蹲恢复", "${st.interactAttempts} / ${st.mountCount} / ${st.dismountCount} / ${st.unmountSneakCount}")
                 InfoRow(
                     "tpask 请求",
                     if (st.useTpask) "${st.tpaskAttempts} 次（每 ${st.tpaskIntervalMs}ms 重试）"
@@ -1147,12 +1347,15 @@ private fun followStateLabel(state: String): String = when (state.trim().lowerca
     "target_offline" -> "目标已离开在线列表"
     "target_out_of_range" -> "目标超出视野（等待外部坐标）"
     "tpask_requested" -> "已发 /tpask 等待目标接受"
+    "unmounting_sneak" -> "目标瞬移，先蹲下（Shift）恢复站立"
+    "unmounting_stand" -> "已松开蹲下，等待起身准备传送"
     "target_entity_missing" -> "等待目标实体进入视野"
     "waiting_inventory" -> "等待背包同步"
     "switching_hand" -> "切换空手"
     "clearing_hand" -> "腾空主手"
     "no_empty_slot" -> "背包已满，无法空手"
     "in_range_waiting" -> "已到两格内，等待右键"
+    "in_formation" -> "已在队形槽位到位"
     "interacting" -> "右键目标中"
     "riding" -> "已坐在目标头上"
     "dismounted" -> "掉落，重新追上去"
@@ -1169,10 +1372,19 @@ private fun followStateLabel(state: String): String = when (state.trim().lowerca
     else -> state
 }
 
+private fun followFormationText(key: String): String = when (key.trim().lowercase()) {
+    "stack" -> "叠罗汉坐头"
+    "trail" -> "沿路一字"
+    "crowd" -> "簇拥环绕"
+    "line" -> "横排并列"
+    "v_shape" -> "V字雁行"
+    else -> key.ifBlank { "叠罗汉坐头" }
+}
+
 private fun followSourceLabel(source: String): String = when (source.trim().lowercase()) {
-    "entity" -> "目标实体实时坐标"
+    "entity" -> "游戏内实时实体坐标"
     "external" -> "外部坐标（BlueMap）"
-    "last_known" -> "最后已知坐标"
+    "last_known" -> "最后实体坐标（短暂保留）"
     "none", "" -> "—"
     else -> source
 }
@@ -1190,6 +1402,37 @@ private fun followStatusSummary(st: RustFollowStatus): String {
     if (st.useTpask) sb.append(" · tpask ").append(st.tpaskAttempts).append(" 次")
     if (st.lastError.isNotBlank()) sb.append("\n提示：").append(st.lastError)
     return sb.toString()
+}
+
+private fun boatNameZh(raw: String): String {
+    val n = raw.trim().removePrefix("minecraft:").lowercase()
+    return when (n) {
+        "oak_boat" -> "橡木船"
+        "oak_chest_boat" -> "橡木运输船"
+        "spruce_boat" -> "云杉木船"
+        "spruce_chest_boat" -> "云杉木运输船"
+        "birch_boat" -> "白桦木船"
+        "birch_chest_boat" -> "白桦木运输船"
+        "jungle_boat" -> "丛林木船"
+        "jungle_chest_boat" -> "丛林木运输船"
+        "acacia_boat" -> "金合欢木船"
+        "acacia_chest_boat" -> "金合欢木运输船"
+        "cherry_boat" -> "樱花木船"
+        "cherry_chest_boat" -> "樱花木运输船"
+        "dark_oak_boat" -> "深色橡木船"
+        "dark_oak_chest_boat" -> "深色橡木运输船"
+        "pale_oak_boat" -> "苍白橡木船"
+        "pale_oak_chest_boat" -> "苍白橡木运输船"
+        "mangrove_boat" -> "红树木船"
+        "mangrove_chest_boat" -> "红树木运输船"
+        "poplar_boat" -> "杨木船"
+        "poplar_chest_boat" -> "杨木运输船"
+        "bamboo_raft" -> "竹筏"
+        "bamboo_chest_raft" -> "运输竹筏"
+        "minecart" -> "矿车"
+        "" -> "船"
+        else -> raw
+    }
 }
 
 private fun formatOneDecimal(v: Double): String =
